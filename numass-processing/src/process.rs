@@ -707,14 +707,16 @@ fn event_end(pos: u16, size: u16) -> f64 {
 
 #[cfg(feature = "egui")]
 fn draw_process_events(events: &[NumassEvent], ui: &mut PlotUi) {
-    for (idx, (pos, event)) in events.iter().enumerate() {
+    for (pos, event) in events.iter() {
         match event {
             FrameEvent::Event {
                 channel,
                 amplitude,
                 size,
             } => {
-                let name = format!("ev #{idx} ch #{}", channel + 1);
+                // Имя по каналу, не по индексу события: записи легенды одного канала
+                // сливаются в один переключатель, который можно спрятать по умолчанию.
+                let name = format!("ev ch #{}", channel + 1);
                 let color = color_for_index(*channel as usize);
                 ui.vline(VLine::new(name.clone(), *pos as f64).color(color));
                 ui.vline(VLine::new(name.clone(), event_end(*pos, *size)).color(color));
