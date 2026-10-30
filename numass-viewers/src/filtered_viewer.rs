@@ -4,6 +4,8 @@ use egui::{Visuals, mutex::Mutex};
 use egui_plot::{Legend, PlotUi};
 
 use numass_processing::{
+    debug_egui::draw_egui,
+    debug_trace::DebugTrace,
     numass::protos::rsb_event,
     postprocess::{PostProcessParams, post_process_frame},
     preprocess::{
@@ -202,7 +204,7 @@ impl FilteredViewer {
         let mut indexes = vec![];
 
         for (time, frame) in waveforms {
-            let events = extract_frame(&processed[time], frame, &process.algorithm, &mut None)
+            let events = extract_frame(&processed[time], frame, &process.algorithm, None)
                 .and_then(|events| post_process_frame(events, postprocess, None))
                 .map_err(|err| err.to_string())?;
 
@@ -259,13 +261,16 @@ impl FilteredViewer {
         draw_raw_frame(&frame, plot_ui);
         draw_processed_frame(processed, plot_ui);
 
+        let mut trace = DebugTrace::default();
         let pipeline_result = extract_frame(
             processed,
             &frame,
             &self.process.algorithm,
-            &mut Some(plot_ui),
-        )
-        .and_then(|events| post_process_frame(events, &self.postprocess, Some(plot_ui)));
+            Some(&mut trace),
+        );
+        draw_egui(&trace, plot_ui);
+        let pipeline_result = pipeline_result
+            .and_then(|events| post_process_frame(events, &self.postprocess, Some(plot_ui)));
         let mut events = match pipeline_result {
             Ok(events) => events,
             Err(err) => return Some(err.to_string()),

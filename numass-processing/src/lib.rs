@@ -4,6 +4,8 @@ pub extern crate polars;
 pub mod histogram;
 pub mod viewer; // TODO: move to numass-processing with viewer feature
 
+#[cfg(feature = "egui")]
+pub mod debug_egui;
 pub mod debug_trace;
 pub mod error;
 pub mod postprocess;

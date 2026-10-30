@@ -4,16 +4,6 @@
 //! see [params](crate::process::ProcessParams) for details.
 //!
 
-#[cfg(feature = "egui")]
-use {
-    crate::{
-        types::{bin_time, nanosecond, nanoseconds},
-        utils::color_for_index,
-    },
-    egui::Color32,
-    egui_plot::{HLine, Line, MarkerShape, PlotUi, Points, VLine},
-};
-
 use numass::{NumassMeta, protos::rsb_event};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -23,13 +13,20 @@ use crate::{
         KEV_COEFF_AVERAGE, KEV_COEFF_FIRST_PEAK, KEV_COEFF_LIKHOVID, KEV_COEFF_LONGDIFF,
         KEV_COEFF_MAX, KEV_COEFF_TRAPEZIOD,
     },
+    debug_trace::{
+        DebugTrace, TraceColor, TraceCurve, TraceHLine, TraceStyle, channel_color,
+        trace_process_events,
+    },
     error::PipelineError,
     postprocess::PostProcessParams,
     preprocess::{
         PreprocessParams, ProcessedFrame, ProcessedPoint, StaticPointParams, apply_waveforms_with,
         extract_waveforms,
     },
-    types::{FrameEvent, NumassEvent, NumassEvents, NumassFrameFast, NumassWaveformsFast, TICK_NS},
+    types::{
+        FrameEvent, NumassEvent, NumassEvents, NumassFrameFast, NumassWaveformsFast, TICK_NS,
+        bin_time, nanosecond,
+    },
 };
 
 #[repr(C)]
@@ -225,7 +222,7 @@ pub trait Extract {
     fn extract(
         &self,
         input: &FrameIn<'_>,
-        #[cfg(feature = "egui")] ui: &mut Option<&mut PlotUi>,
+        trace: Option<&mut DebugTrace>,
     ) -> Result<Vec<NumassEvent>, PipelineError>;
 
     fn to_kev(&self, amplitude: f32, channel: u8) -> Result<f32, PipelineError>;
@@ -235,7 +232,7 @@ impl Extract for Algorithm {
     fn extract(
         &self,
         input: &FrameIn<'_>,
-        #[cfg(feature = "egui")] ui: &mut Option<&mut PlotUi>,
+        trace: Option<&mut DebugTrace>,
     ) -> Result<Vec<NumassEvent>, PipelineError> {
         match self {
             Algorithm::Max {} => extract_max(input),
@@ -248,21 +245,10 @@ impl Extract for Algorithm {
                 min_length,
                 skip,
                 reset_detection,
-            } => extract_trapezoid(
-                input,
-                *treshold,
-                *min_length,
-                skip,
-                reset_detection,
-                #[cfg(feature = "egui")]
-                ui,
-            ),
-            Algorithm::LongDiff { reset_detection } => extract_long_diff(
-                input,
-                reset_detection,
-                #[cfg(feature = "egui")]
-                ui,
-            ),
+            } => extract_trapezoid(input, *treshold, *min_length, skip, reset_detection, trace),
+            Algorithm::LongDiff { reset_detection } => {
+                extract_long_diff(input, reset_detection, trace)
+            }
             Algorithm::Average {} => extract_average(input),
         }
     }
@@ -301,13 +287,7 @@ pub fn extract_processed(
 ) -> Result<NumassEvents, PipelineError> {
     raw.iter()
         .map(|(time, frame)| {
-            let mut events = extract_frame(
-                &processed[time],
-                frame,
-                &process.algorithm,
-                #[cfg(feature = "egui")]
-                &mut None,
-            )?;
+            let mut events = extract_frame(&processed[time], frame, &process.algorithm, None)?;
             if process.convert_to_kev {
                 for (_, event) in events.iter_mut() {
                     if let FrameEvent::Event {
@@ -323,24 +303,20 @@ pub fn extract_processed(
         .collect()
 }
 
-/// События одного кадра. Общие маркеры событий рисует эта обёртка, не тело алгоритма.
+/// События одного кадра. Общие маркеры событий пишет эта обёртка, не тело алгоритма.
+/// `trace = None` — тот же проход, без записи геометрии.
 pub fn extract_frame(
     processed: &ProcessedFrame,
     raw: &NumassFrameFast<'_>,
     algorithm: &impl Extract,
-    #[cfg(feature = "egui")] ui: &mut Option<&mut PlotUi>,
+    mut trace: Option<&mut DebugTrace>,
 ) -> Result<Vec<NumassEvent>, PipelineError> {
     let input = FrameIn { processed, raw };
-    let mut events = algorithm.extract(
-        &input,
-        #[cfg(feature = "egui")]
-        ui,
-    )?;
+    let mut events = algorithm.extract(&input, trace.as_deref_mut())?;
     events.sort_by_key(|(pos, _)| *pos);
 
-    #[cfg(feature = "egui")]
-    if let Some(ui) = ui {
-        draw_process_events(&events, ui);
+    if let Some(trace) = trace {
+        trace_process_events(&events, trace);
     }
 
     Ok(events)
@@ -474,16 +450,19 @@ fn extract_trapezoid(
     min_length: u16,
     skip: &Option<SkipOption>,
     reset_detection: &HWResetParams,
-    #[cfg(feature = "egui")] ui: &mut Option<&mut PlotUi>,
+    trace: Option<&mut DebugTrace>,
 ) -> Result<Vec<NumassEvent>, PipelineError> {
     let min_length = min_length as usize;
     let threshold = treshold as f32;
     let reset = detect_reset(input.raw, reset_detection);
     let mut bad_frame = reset.is_some();
 
-    #[cfg(feature = "egui")]
-    if let Some(ui) = ui {
-        ui.hline(HLine::new("TRIGGER".to_string(), treshold as f64).color(Color32::WHITE));
+    if let Some(trace) = trace {
+        trace.hline(
+            TraceHLine::new(treshold as f64)
+                .named("TRIGGER")
+                .color(TraceColor::WHITE),
+        );
     }
 
     let mut events = Vec::new();
@@ -575,7 +554,7 @@ fn overflow_event(
 fn extract_long_diff(
     input: &FrameIn<'_>,
     reset_detection: &HWResetParams,
-    #[cfg(feature = "egui")] ui: &mut Option<&mut PlotUi>,
+    mut trace: Option<&mut DebugTrace>,
 ) -> Result<Vec<NumassEvent>, PipelineError> {
     const WINDOW: usize = 12;
     let reset = detect_reset(input.raw, reset_detection);
@@ -594,19 +573,23 @@ fn extract_long_diff(
             let head = samples[..WINDOW].iter().sum::<f32>() / WINDOW as f32;
             let tail = samples[last_idx - WINDOW..last_idx].iter().sum::<f32>() / WINDOW as f32;
 
-            #[cfg(feature = "egui")]
-            if let Some(ui) = ui {
+            if let Some(trace) = trace.as_deref_mut() {
                 let x_end = bin_time(last_idx).get::<nanosecond>();
                 let name = format!("range ch #{}", channel + 1);
-                ui.line(
-                    Line::new(name.clone(), vec![[0.0, head as f64], [x_end, head as f64]])
-                        .color(color_for_index(channel as usize))
-                        .style(egui_plot::LineStyle::Dashed { length: 10.0 }),
+                let color = channel_color(channel as usize);
+                trace.curve(
+                    TraceCurve::new(vec![[0.0, head as f64], [x_end, head as f64]])
+                        .named(name.clone())
+                        .channel(channel)
+                        .style(TraceStyle::Dashed)
+                        .color(color),
                 );
-                ui.line(
-                    Line::new(name, vec![[0.0, tail as f64], [x_end, tail as f64]])
-                        .color(color_for_index(channel as usize))
-                        .style(egui_plot::LineStyle::Dashed { length: 10.0 }),
+                trace.curve(
+                    TraceCurve::new(vec![[0.0, tail as f64], [x_end, tail as f64]])
+                        .named(name)
+                        .channel(channel)
+                        .style(TraceStyle::Dashed)
+                        .color(color),
                 );
             }
 
@@ -699,59 +682,6 @@ where
         .map(|(idx, _)| idx)
 }
 
-#[cfg(feature = "egui")]
-/// Конец события: позиция (нс) плюс длина в отсчётах АЦП (бин → время).
-fn event_end(pos: u16, size: u16) -> f64 {
-    (nanoseconds(pos as f64) + bin_time(size as usize)).get::<nanosecond>()
-}
-
-#[cfg(feature = "egui")]
-fn draw_process_events(events: &[NumassEvent], ui: &mut PlotUi) {
-    for (pos, event) in events.iter() {
-        match event {
-            FrameEvent::Event {
-                channel,
-                amplitude,
-                size,
-            } => {
-                // Имя по каналу, не по индексу события: записи легенды одного канала
-                // сливаются в один переключатель, который можно спрятать по умолчанию.
-                let name = format!("ev ch #{}", channel + 1);
-                let color = color_for_index(*channel as usize);
-                ui.vline(VLine::new(name.clone(), *pos as f64).color(color));
-                ui.vline(VLine::new(name.clone(), event_end(*pos, *size)).color(color));
-                ui.points(
-                    Points::new(name, vec![[*pos as f64, *amplitude as f64]])
-                        .color(color)
-                        .shape(MarkerShape::Diamond)
-                        .filled(false)
-                        .radius(10.0_f32),
-                );
-            }
-            FrameEvent::Reset { size } => {
-                ui.vline(VLine::new("RESET", *pos as f64).color(Color32::WHITE));
-                ui.vline(VLine::new("RESET", event_end(*pos, *size)).color(Color32::WHITE));
-            }
-            FrameEvent::Overflow { channel, size } => {
-                let color = color_for_index(*channel as usize);
-                let style = egui_plot::LineStyle::Dashed { length: 10.0 };
-                let name = format!("overflow ch #{}", channel + 1);
-                ui.vline(
-                    VLine::new(name.clone(), *pos as f64)
-                        .color(color)
-                        .style(style),
-                );
-                ui.vline(
-                    VLine::new(name, event_end(*pos, *size))
-                        .color(color)
-                        .style(style),
-                );
-            }
-            FrameEvent::Frame { .. } => {}
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -771,14 +701,7 @@ mod tests {
         let raw_samples = [0i16; 4];
         let raw = BTreeMap::from([(0u8, raw_samples.as_slice())]);
 
-        let events = extract_frame(
-            &processed,
-            &raw,
-            &Algorithm::Average {},
-            #[cfg(feature = "egui")]
-            &mut None,
-        )
-        .unwrap();
+        let events = extract_frame(&processed, &raw, &Algorithm::Average {}, None).unwrap();
 
         let (pos, event) = &events[0];
         assert_eq!(*pos, 0);
@@ -896,8 +819,7 @@ mod tests {
             &Algorithm::LongDiff {
                 reset_detection: HWResetParams::default(),
             },
-            #[cfg(feature = "egui")]
-            &mut None,
+            None,
         );
         let err = events.expect_err("short frame must fail");
         assert!(matches!(err, PipelineError::Data(_)), "{err}");
@@ -924,14 +846,7 @@ mod tests {
         ]);
         let raw = BTreeMap::from([(0u8, [0i16; 2].as_slice()), (1u8, [0i16; 2].as_slice())]);
 
-        let events = extract_frame(
-            &processed,
-            &raw,
-            &Algorithm::Max {},
-            #[cfg(feature = "egui")]
-            &mut None,
-        )
-        .unwrap();
+        let events = extract_frame(&processed, &raw, &Algorithm::Max {}, None).unwrap();
 
         assert_eq!(events.len(), 1);
         assert!(matches!(events[0].1, FrameEvent::Event { channel: 1, .. }));
@@ -964,8 +879,7 @@ mod tests {
                     size: 4,
                 },
             },
-            #[cfg(feature = "egui")]
-            &mut None,
+            None,
         )
         .unwrap();
 
@@ -1057,5 +971,66 @@ mod tests {
         };
         let decoded = HistParams::from_query_string(&params.to_query_string()).unwrap();
         assert_eq!(params, decoded);
+    }
+
+    /// След не меняет события. Trapezoid пишет именованную горизонталь порога.
+    #[test]
+    fn recording_trace_matches_noop_and_keeps_trigger() {
+        use crate::debug_trace::DebugTrace;
+
+        let waveform = vec![0i16, 0, 50, 50, 50, 0];
+        let frame = BTreeMap::from([(0u8, waveform.as_slice())]);
+        let processed = apply_frame(&frame, &[]).unwrap();
+        let algorithm = Algorithm::Trapezoid {
+            treshold: 10,
+            min_length: 2,
+            skip: None,
+            reset_detection: HWResetParams {
+                window: 2,
+                treshold: 800,
+                size: 4,
+            },
+        };
+
+        let silent = extract_frame(&processed, &frame, &algorithm, None).unwrap();
+        let mut trace = DebugTrace::default();
+        let recorded = extract_frame(&processed, &frame, &algorithm, Some(&mut trace)).unwrap();
+
+        assert_eq!(format!("{silent:?}"), format!("{recorded:?}"));
+        assert!(!trace.is_empty());
+        assert!(
+            trace
+                .hlines
+                .iter()
+                .flatten()
+                .any(|line| line.name.as_deref() == Some("TRIGGER") && line.y == 10.0)
+        );
+        assert!(trace.vlines.is_some());
+    }
+
+    #[test]
+    fn long_diff_trace_records_range_without_changing_events() {
+        use crate::debug_trace::{DebugTrace, TraceStyle};
+
+        let waveform = vec![0i16; 16];
+        let frame = BTreeMap::from([(0u8, waveform.as_slice())]);
+        let mut processed = apply_frame(&frame, &[]).unwrap();
+        processed.get_mut(&0).unwrap().samples[12..].fill(48.0);
+        let algorithm = Algorithm::LongDiff {
+            reset_detection: HWResetParams::default(),
+        };
+
+        let silent = extract_frame(&processed, &frame, &algorithm, None).unwrap();
+        let mut trace = DebugTrace::default();
+        let recorded = extract_frame(&processed, &frame, &algorithm, Some(&mut trace)).unwrap();
+
+        assert_eq!(format!("{silent:?}"), format!("{recorded:?}"));
+        let curves = trace.curves.as_ref().expect("range curves");
+        assert_eq!(curves.len(), 2);
+        assert!(curves.iter().all(|curve| {
+            curve.name.as_deref() == Some("range ch #1")
+                && curve.style == Some(TraceStyle::Dashed)
+                && curve.channel == Some(0)
+        }));
     }
 }

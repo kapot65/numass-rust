@@ -8,6 +8,8 @@ use eframe::egui;
 use egui::mutex::Mutex;
 use egui_plot::{Legend, Plot};
 
+use numass_processing::debug_egui::draw_egui;
+use numass_processing::debug_trace::DebugTrace;
 use numass_processing::histogram::{HistogramParams, PointHistogram};
 use numass_processing::preprocess::{PreprocessParams, apply_frame, draw_processed_frame};
 use numass_processing::process::{Algorithm, ProcessParams, extract_frame};
@@ -229,10 +231,9 @@ fn main() {
                                         // no-GUI обработка: ошибка скрипта — паника, как раньше.
                                         let processed =
                                             apply_frame(&frame, &steps).expect("preprocess");
-                                        let events = extract_frame(
-                                            &processed, &frame, &algorithm, &mut None,
-                                        )
-                                        .expect("process");
+                                        let events =
+                                            extract_frame(&processed, &frame, &algorithm, None)
+                                                .expect("process");
 
                                         events.into_iter().for_each(|(_, event)| {
                                             if let FrameEvent::Event {
@@ -568,8 +569,10 @@ impl eframe::App for MyEguiApp {
                             // TODO: показать в UI, когда скрипт-шаг появится здесь.
                             let processed = apply_frame(&frame_fast, &steps).expect("preprocess");
                             draw_processed_frame(&processed, plot_ui);
-                            extract_frame(&processed, &frame_fast, &algorithm, &mut Some(plot_ui))
+                            let mut trace = DebugTrace::default();
+                            extract_frame(&processed, &frame_fast, &algorithm, Some(&mut trace))
                                 .expect("process");
+                            draw_egui(&trace, plot_ui);
                         }
                     });
             });

@@ -562,14 +562,8 @@ fn extract_frame(
         return Err(PyKeyError::new_err(frame.time));
     };
     Ok(FrameEvents {
-        inner: crate::process::extract_frame(
-            &processed.inner,
-            &raw,
-            &algorithm,
-            #[cfg(feature = "egui")]
-            &mut None,
-        )
-        .map_err(pipeline_error)?,
+        inner: crate::process::extract_frame(&processed.inner, &raw, &algorithm, None)
+            .map_err(pipeline_error)?,
     })
 }
 

@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::types::{FrameEvent, NumassEvent, bin_time, nanosecond, nanoseconds};
+
 /// Цвет в линейном RGB, каждая компонента в `0..=1`.
 ///
 /// Не sRGB и не `Color32`: перевод в байты и в строку plotly делает адаптер.
@@ -323,6 +325,81 @@ impl DebugTrace {
         entry.timestamp = timestamp;
         self.stdout.get_or_insert_with(Vec::new).push(entry);
     }
+}
+
+/// Общие маркеры событий кадра. Не зависит от алгоритма: вызывающий пишет
+/// их после сортировки, адаптер только рисует.
+pub fn trace_process_events(events: &[NumassEvent], trace: &mut DebugTrace) {
+    for (pos, event) in events {
+        match event {
+            FrameEvent::Event {
+                channel,
+                amplitude,
+                size,
+            } => {
+                // Имя по каналу: записи легенды одного канала сливаются в один
+                // переключатель.
+                let name = format!("ev ch #{}", channel + 1);
+                let color = channel_color(*channel as usize);
+                trace.vline(
+                    TraceVLine::new(*pos as f64)
+                        .named(name.clone())
+                        .channel(*channel)
+                        .color(color),
+                );
+                trace.vline(
+                    TraceVLine::new(event_end(*pos, *size))
+                        .named(name.clone())
+                        .channel(*channel)
+                        .color(color),
+                );
+                trace.markers(
+                    TraceMarkers::new(vec![[*pos as f64, *amplitude as f64]])
+                        .named(name)
+                        .channel(*channel)
+                        .shape(TraceMarker::Diamond)
+                        .filled(false)
+                        .color(color),
+                );
+            }
+            FrameEvent::Reset { size } => {
+                trace.vline(
+                    TraceVLine::new(*pos as f64)
+                        .named("RESET")
+                        .color(TraceColor::WHITE),
+                );
+                trace.vline(
+                    TraceVLine::new(event_end(*pos, *size))
+                        .named("RESET")
+                        .color(TraceColor::WHITE),
+                );
+            }
+            FrameEvent::Overflow { channel, size } => {
+                let name = format!("overflow ch #{}", channel + 1);
+                let color = channel_color(*channel as usize);
+                trace.vline(
+                    TraceVLine::new(*pos as f64)
+                        .named(name.clone())
+                        .channel(*channel)
+                        .style(TraceStyle::Dashed)
+                        .color(color),
+                );
+                trace.vline(
+                    TraceVLine::new(event_end(*pos, *size))
+                        .named(name)
+                        .channel(*channel)
+                        .style(TraceStyle::Dashed)
+                        .color(color),
+                );
+            }
+            FrameEvent::Frame { .. } => {}
+        }
+    }
+}
+
+/// Конец события: позиция (нс) плюс длина в отсчётах АЦП.
+fn event_end(pos: u16, size: u16) -> f64 {
+    (nanoseconds(pos as f64) + bin_time(size as usize)).get::<nanosecond>()
 }
 
 /// Линейный RGB из HSV. Копия `ecolor::rgb_from_hsv`: hue заворачивается, s и
