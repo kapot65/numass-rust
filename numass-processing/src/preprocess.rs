@@ -21,15 +21,6 @@ use crate::{
     utils::correct_frame_time,
 };
 
-#[cfg(feature = "egui")]
-use {
-    crate::{
-        types::{ProcessedWaveform, nanosecond},
-        utils::color_for_index,
-    },
-    egui_plot::{Line, LineStyle, PlotUi},
-};
-
 /// Размер блока, который будет вырезан, если в нем обнаружены проблемы (в нс)
 pub const CUTOFF_BIN_SIZE: u64 = 1_000_000_000;
 
@@ -635,40 +626,6 @@ pub fn waveforms_fast_copy(waveforms: NumassWaveformsFast) -> NumassWaveforms {
         .collect::<BTreeMap<_, _>>()
 }
 
-#[cfg(feature = "egui")]
-pub fn draw_raw_frame(frame: &NumassFrameFast<'_>, ui: &mut PlotUi) {
-    for (channel, waveform) in frame {
-        let points: Vec<[f64; 2]> = ProcessedWaveform::from(*waveform).into();
-        ui.line(
-            Line::new(format!("ch #{}", channel + 1), points)
-                .color(color_for_index(*channel as usize))
-                .style(LineStyle::Dashed { length: 10.0 }),
-        );
-    }
-}
-
-#[cfg(feature = "egui")]
-pub fn draw_processed_frame(frame: &ProcessedFrame, ui: &mut PlotUi) {
-    for (channel, samples) in frame {
-        let points = samples
-            .samples
-            .iter()
-            .enumerate()
-            .map(|(idx, amplitude)| {
-                [
-                    bin_time(idx + samples.delay).get::<nanosecond>(),
-                    *amplitude as f64,
-                ]
-            })
-            .collect::<Vec<_>>();
-        ui.line(
-            Line::new(format!("pre ch #{}", channel + 1), points)
-                .color(color_for_index(*channel as usize)),
-        );
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{error::PipelineError, script::ScriptError};

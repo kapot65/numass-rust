@@ -5,12 +5,11 @@ use egui_plot::{Legend, PlotUi};
 
 use numass_processing::{
     debug_egui::draw_egui,
-    debug_trace::DebugTrace,
+    debug_trace::{DebugTrace, trace_processed_frame, trace_raw_frame},
     numass::protos::rsb_event,
     postprocess::{PostProcessParams, post_process_frame},
     preprocess::{
-        PreprocessParams, PreprocessStep, ProcessedPoint, draw_processed_frame, draw_raw_frame,
-        extract_waveforms, frame_to_waveform,
+        PreprocessParams, PreprocessStep, ProcessedPoint, extract_waveforms, frame_to_waveform,
     },
     process::{ProcessParams, convert_to_kev, extract_frame},
     storage::load_point,
@@ -258,16 +257,12 @@ impl FilteredViewer {
             return None;
         };
 
-        draw_raw_frame(&frame, plot_ui);
-        draw_processed_frame(processed, plot_ui);
-
         let mut trace = DebugTrace::default();
-        let pipeline_result = extract_frame(
-            processed,
-            &frame,
-            &self.process.algorithm,
-            Some(&mut trace),
-        );
+        trace_raw_frame(&frame, &mut trace);
+        trace_processed_frame(processed, &mut trace);
+
+        let pipeline_result =
+            extract_frame(processed, &frame, &self.process.algorithm, Some(&mut trace));
         let pipeline_result = pipeline_result
             .and_then(|events| post_process_frame(events, &self.postprocess, Some(&mut trace)));
         draw_egui(&trace, plot_ui);

@@ -397,6 +397,43 @@ pub fn trace_process_events(events: &[NumassEvent], trace: &mut DebugTrace) {
     }
 }
 
+/// Сырой кадр: пунктир, имя `ch #N`. Общая геометрия, не шаг алгоритма.
+pub fn trace_raw_frame(frame: &crate::types::NumassFrameFast<'_>, trace: &mut DebugTrace) {
+    for (channel, waveform) in frame {
+        let points: Vec<[f64; 2]> = crate::types::ProcessedWaveform::from(*waveform).into();
+        trace.curve(
+            TraceCurve::new(points)
+                .named(format!("ch #{}", channel + 1))
+                .channel(*channel)
+                .style(TraceStyle::Dashed)
+                .color(channel_color(*channel as usize)),
+        );
+    }
+}
+
+/// Обработанный кадр: сплошная линия `pre ch #N`, x сдвинут на delay канала.
+pub fn trace_processed_frame(frame: &crate::preprocess::ProcessedFrame, trace: &mut DebugTrace) {
+    for (channel, samples) in frame {
+        let points = samples
+            .samples
+            .iter()
+            .enumerate()
+            .map(|(idx, amplitude)| {
+                [
+                    bin_time(idx + samples.delay).get::<nanosecond>(),
+                    *amplitude as f64,
+                ]
+            })
+            .collect::<Vec<_>>();
+        trace.curve(
+            TraceCurve::new(points)
+                .named(format!("pre ch #{}", channel + 1))
+                .channel(*channel)
+                .color(channel_color(*channel as usize)),
+        );
+    }
+}
+
 /// Маркеры событий после постпроцесса. Квадрат, залитый — в отличие от ромба
 /// извлечения. Имя включает индекс: после слияния порядок в кадре меняется.
 pub fn trace_postprocess_events(events: &[NumassEvent], trace: &mut DebugTrace) {
