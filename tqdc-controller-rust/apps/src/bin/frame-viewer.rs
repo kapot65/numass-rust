@@ -117,6 +117,9 @@ fn main() {
     let packet_rate_bg = Arc::new(Mutex::new(0.0f64));
     let packet_rate = Arc::clone(&packet_rate_bg);
 
+    let trigger_rate_bg = Arc::new(Mutex::new(0.0f64));
+    let trigger_rate = Arc::clone(&trigger_rate_bg);
+
     std::thread::spawn(move || {
         let tqdc_address = SocketAddr::new(tqdc_ip, TQDC_STREAM_PORT);
 
@@ -179,6 +182,7 @@ fn main() {
                         let counts = Arc::clone(&counts);
 
                         let count_rate_bg = Arc::clone(&count_rate_bg);
+                        let trigger_rate_bg = Arc::clone(&trigger_rate_bg);
                         let process_params = Arc::clone(&process_params);
                         let preprocess_params = Arc::clone(&preprocess_params);
                         let raw_frame_bg = Arc::clone(&raw_frame_bg);
@@ -193,12 +197,14 @@ fn main() {
 
                                 let mut channels = None;
                                 let mut raw_frame = None;
+                                let mut trigger_count = 0u64;
 
                                 fragments_buf.iter().for_each(|(_, fragments)| {
                                     let fragments = fragments.values().collect::<Vec<_>>();
                                     if let Ok(combined) =
                                         MStreamTriggerAndUserData::try_from(&fragments[..])
                                     {
+                                        trigger_count += 1;
                                         let data_blocks = combined.extract_data_blocks();
                                         let frame: NumassFrameFast = data_blocks
                                             .iter()
@@ -270,6 +276,9 @@ fn main() {
                                 *count_rate_bg.lock() = counts.clone();
                                 counts.clear();
 
+                                *trigger_rate_bg.lock() =
+                                    trigger_count as f64 / (elapsed_ms as f64 / 1000.0);
+
                                 fragments_buf.clear();
                             });
 
@@ -294,6 +303,7 @@ fn main() {
                 histogram,
                 count_rate,
                 packet_rate,
+                trigger_rate,
                 process_params: process_params_ui,
                 process_params_edit: ProcessParams {
                     algorithm: algorithm.clone(),
@@ -303,9 +313,7 @@ fn main() {
                 preprocess_edit: preprocess_initial,
                 histogram_edit: histogram_initial,
                 hist_bound: bound_min..=bound_max,
-
                 algo_hidden_seeded: false,
-
                 params_open: true,
                 params_width: PARAMS_MIN_WIDTH,
                 signals_frac: 0.5,
@@ -358,6 +366,8 @@ struct MyEguiApp {
     raw_frame: Arc<Mutex<Option<NumassFrame>>>,
     count_rate: Arc<Mutex<BTreeMap<u8, f64>>>,
     packet_rate: Arc<Mutex<f64>>,
+    /// Rate of reassembled waveform messages ("triggers") per second.
+    trigger_rate: Arc<Mutex<f64>>,
     process_params: Arc<Mutex<ProcessParams>>,
     process_params_edit: ProcessParams,
     preprocess_params: Arc<Mutex<PreprocessParams>>,
@@ -365,7 +375,6 @@ struct MyEguiApp {
     histogram_edit: HistogramParams,
     /// Slider limits for the histogram edges, from `--hist-bound-min/max`.
     hist_bound: std::ops::RangeInclusive<f32>,
-
     /// Legend seeds applied once on the first frame with data: processing
 
     /// results start hidden, raw channels visible (opposite of filtered viewer).
@@ -657,6 +666,8 @@ impl MyEguiApp {
                         ui.label(format!("ch {}: {count_rate:>8.2} Hz", ch_num + 1));
                     }
                 }
+                let trigger_rate = *self.trigger_rate.lock();
+                ui.label(format!("triggers: {trigger_rate:>8.2} Hz"));
                 let packet_rate = *self.packet_rate.lock();
                 ui.label(format!("packets: {packet_rate:>8.2} Hz"));
             });
