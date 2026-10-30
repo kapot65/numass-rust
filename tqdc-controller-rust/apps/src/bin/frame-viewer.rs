@@ -30,12 +30,15 @@ static GLOBAL: Jemalloc = Jemalloc;
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 struct Args {
+    /// IP of the TQDC board to stream data from.
     #[arg(long, default_value_t = BOARD_IP)]
     tqdc_ip: std::net::IpAddr,
 
+    /// Initial left edge of the histogram range.
     #[arg(long, default_value_t = 25.0)]
     hist_min: f32,
 
+    /// Initial right edge of the histogram range.
     #[arg(long, default_value_t = 400.0)]
     hist_max: f32,
 
@@ -47,16 +50,20 @@ struct Args {
     #[arg(long, default_value_t = HISTOGRAM_MAX)]
     hist_bound_max: f32,
 
+    /// Initial number of histogram bins (clamped to 10..=2000).
     #[arg(long, default_value_t = 400)]
     hist_bins: usize,
 
-    /// graphics refresh rate in Hz
+    /// Graphics refresh rate in Hz.
     #[arg(long, default_value_t = 1.0)]
     refresh_rate: f32,
 
+    /// Amplitude above which events are counted into the rates. Editable on
+    /// the fly on the params panel.
     #[arg(long, default_value_t = 25.0)]
     count_threshold: f32,
 
+    /// Extraction algorithm for the incoming frames.
     #[command(subcommand)]
     algorithm: Option<Algorithm>,
 }
@@ -435,7 +442,7 @@ fn show_plot(ui: &mut egui::Ui, id: impl egui::AsIdSalt, plot: impl FnOnce(&mut 
 /// stable (merged per channel in the legend), so they can be hidden by default.
 fn processing_hidden_items(channels: &BTreeMap<u8, ProcessedWaveform>) -> Vec<egui::Id> {
     let mut ids: Vec<egui::Id> = Vec::new();
-    for (num, _) in channels {
+    for num in channels.keys() {
         let ch = *num as usize + 1;
         ids.extend([
             egui::Id::new(format!("pre ch #{ch}")),
