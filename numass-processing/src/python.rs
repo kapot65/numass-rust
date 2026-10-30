@@ -302,6 +302,19 @@ where
     Ok(value)
 }
 
+/// Записывает сериализованное значение обратно в переданный словарь.
+/// Старые ключи, которых в значении нет, удаляются: пустой `{}` становится следом.
+fn fill_dict(py: Python<'_>, dict: &Py<PyDict>, value: &impl serde::Serialize) -> PyResult<()> {
+    let bound = dict.bind(py);
+    bound.clear();
+    let filled = json_to_py(py, &serde_json::to_value(value).map_err(serde_error)?)?;
+    let filled = filled.bind(py).cast::<PyDict>()?;
+    for (key, item) in filled.iter() {
+        bound.set_item(key, item)?;
+    }
+    Ok(())
+}
+
 /// Протокольная точка. Данные кадров лежат здесь; следующие шаги только ссылаются на них.
 #[cfg_attr(feature = "stubgen", pyo3_stub_gen::derive::gen_stub_pyclass)]
 #[pyclass(module = "numass_processing")]
@@ -548,23 +561,39 @@ fn extract_processed(
     })
 }
 
-/// Те же аргументы, что `process::extract_frame`, без egui.
+/// Те же аргументы, что `process::extract_frame`.
+///
+/// `trace` — словарь [`DebugTrace`]. `{}` принимается и возвращается
+/// заполненным; `None` и пропущенный аргумент след не пишут.
 #[cfg_attr(feature = "stubgen", pyo3_stub_gen::derive::gen_stub_pyfunction)]
+#[cfg_attr(not(feature = "stubgen"), pyo3_stub_gen_derive::remove_gen_stub)]
 #[pyfunction]
+#[pyo3(signature = (processed, frame, algorithm, trace = None))]
 fn extract_frame(
     py: Python<'_>,
     processed: &ProcessedFrame,
     frame: &Frame,
     algorithm: Algorithm,
+    #[gen_stub(override_type(
+        type_repr = "dict[str, typing.Any] | None = None",
+        imports = ("typing")
+    ))]
+    trace: Option<Py<PyDict>>,
 ) -> PyResult<FrameEvents> {
     let point = frame.point.borrow(py);
     let Some(raw) = frame_at(&point.inner, frame.time) else {
         return Err(PyKeyError::new_err(frame.time));
     };
-    Ok(FrameEvents {
-        inner: crate::process::extract_frame(&processed.inner, &raw, &algorithm, None)
-            .map_err(pipeline_error)?,
-    })
+    let mut owned = match trace.as_ref() {
+        Some(trace) => Some(parse_json_dict(py, trace.bind(py))?),
+        None => None,
+    };
+    let events = crate::process::extract_frame(&processed.inner, &raw, &algorithm, owned.as_mut())
+        .map_err(pipeline_error)?;
+    if let (Some(trace), Some(owned)) = (trace, owned) {
+        fill_dict(py, &trace, &owned)?;
+    }
+    Ok(FrameEvents { inner: events })
 }
 
 /// Те же аргументы, что `process::convert_to_kev`. Ошибка канала вне калибровки — `ValueError`.
@@ -627,12 +656,32 @@ fn post_process(
     Ok(NumassEvents { inner: amplitudes })
 }
 
-/// Те же аргументы, что `postprocess::post_process_frame`, без egui.
+/// Те же аргументы, что `postprocess::post_process_frame`.
+///
+/// `trace` — как у `extract_frame`: пустой словарь заполняется, `None` не пишет.
 #[cfg_attr(feature = "stubgen", pyo3_stub_gen::derive::gen_stub_pyfunction)]
+#[cfg_attr(not(feature = "stubgen"), pyo3_stub_gen_derive::remove_gen_stub)]
 #[pyfunction]
-fn post_process_frame(events: &FrameEvents, params: PostProcessParams) -> PyResult<FrameEvents> {
-    Ok(FrameEvents {
-        inner: crate::postprocess::post_process_frame(events.inner.clone(), &params, None)
-            .map_err(pipeline_error)?,
-    })
+#[pyo3(signature = (events, params, trace = None))]
+fn post_process_frame(
+    py: Python<'_>,
+    events: &FrameEvents,
+    params: PostProcessParams,
+    #[gen_stub(override_type(
+        type_repr = "dict[str, typing.Any] | None = None",
+        imports = ("typing")
+    ))]
+    trace: Option<Py<PyDict>>,
+) -> PyResult<FrameEvents> {
+    let mut owned = match trace.as_ref() {
+        Some(trace) => Some(parse_json_dict(py, trace.bind(py))?),
+        None => None,
+    };
+    let events =
+        crate::postprocess::post_process_frame(events.inner.clone(), &params, owned.as_mut())
+            .map_err(pipeline_error)?;
+    if let (Some(trace), Some(owned)) = (trace, owned) {
+        fill_dict(py, &trace, &owned)?;
+    }
+    Ok(FrameEvents { inner: events })
 }

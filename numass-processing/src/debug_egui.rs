@@ -1,11 +1,16 @@
 //! Сброс [`DebugTrace`](crate::debug_trace::DebugTrace) в `egui_plot`.
 //!
 //! Толщина, радиус и длина штриха живут здесь: это свойства виджета, не следа.
+//! Записи следа разобраны без `..`: новое поле или вариант не соберётся с фичей
+//! `egui`, пока этот файл его не нарисует.
 
 use egui::{Color32, Rgba};
 use egui_plot::{HLine, Line, LineStyle, MarkerShape, PlotUi, Points, VLine};
 
-use crate::debug_trace::{DebugTrace, TraceColor, TraceMarker, TraceStyle, channel_color};
+use crate::debug_trace::{
+    DebugTrace, TraceColor, TraceCurve, TraceHLine, TraceLog, TraceMarker, TraceMarkers,
+    TraceStyle, TraceVLine, channel_color,
+};
 
 /// Линейный RGB следа в sRGB байты, тем же путём, что `Color32::from(Rgba)`.
 fn color32(color: TraceColor) -> Color32 {
@@ -35,55 +40,103 @@ fn marker_shape(shape: TraceMarker) -> (MarkerShape, f32) {
 }
 
 /// Рисует записанный след. Пустой след не трогает виджет.
+///
+/// Структуры следа разобраны без `..`: новое поле или вариант не соберётся,
+/// пока этот адаптер его не нарисует.
 pub fn draw_egui(trace: &DebugTrace, ui: &mut PlotUi) {
-    for curve in trace.curves.iter().flatten() {
-        let mut line = Line::new(curve.name.clone().unwrap_or_default(), curve.points.clone());
-        if let Some(color) = resolved(curve.color, curve.channel) {
+    let DebugTrace {
+        curves,
+        hlines,
+        vlines,
+        markers,
+        stdout,
+    } = trace;
+
+    for curve in curves.iter().flatten() {
+        let TraceCurve {
+            name,
+            channel,
+            style,
+            color,
+            points,
+        } = curve;
+        let mut line = Line::new(name.clone().unwrap_or_default(), points.clone());
+        if let Some(color) = resolved(*color, *channel) {
             line = line.color(color);
         }
-        if let Some(style) = line_style(curve.style) {
+        if let Some(style) = line_style(*style) {
             line = line.style(style);
         }
         ui.line(line);
     }
 
-    for line in trace.hlines.iter().flatten() {
-        let mut hline = HLine::new(line.name.clone().unwrap_or_default(), line.y);
-        if let Some(color) = resolved(line.color, line.channel) {
+    for line in hlines.iter().flatten() {
+        let TraceHLine {
+            name,
+            channel,
+            style,
+            color,
+            y,
+        } = line;
+        let mut hline = HLine::new(name.clone().unwrap_or_default(), *y);
+        if let Some(color) = resolved(*color, *channel) {
             hline = hline.color(color);
         }
-        if let Some(style) = line_style(line.style) {
+        if let Some(style) = line_style(*style) {
             hline = hline.style(style);
         }
         ui.hline(hline);
     }
 
-    for line in trace.vlines.iter().flatten() {
-        let mut vline = VLine::new(line.name.clone().unwrap_or_default(), line.x);
-        if let Some(color) = resolved(line.color, line.channel) {
+    for line in vlines.iter().flatten() {
+        let TraceVLine {
+            name,
+            channel,
+            style,
+            color,
+            x,
+        } = line;
+        let mut vline = VLine::new(name.clone().unwrap_or_default(), *x);
+        if let Some(color) = resolved(*color, *channel) {
             vline = vline.color(color);
         }
-        if let Some(style) = line_style(line.style) {
+        if let Some(style) = line_style(*style) {
             vline = vline.style(style);
         }
         ui.vline(vline);
     }
 
-    for markers in trace.markers.iter().flatten() {
-        let mut points = Points::new(
-            markers.name.clone().unwrap_or_default(),
-            markers.points.clone(),
-        );
-        if let Some(color) = resolved(markers.color, markers.channel) {
+    for group in markers.iter().flatten() {
+        let TraceMarkers {
+            name,
+            channel,
+            shape,
+            filled,
+            color,
+            points,
+        } = group;
+        let mut points = Points::new(name.clone().unwrap_or_default(), points.clone());
+        if let Some(color) = resolved(*color, *channel) {
             points = points.color(color);
         }
-        if let Some(shape) = markers.shape {
-            let (shape, radius) = marker_shape(shape);
+        if let Some(shape) = shape {
+            let (shape, radius) = marker_shape(*shape);
             points = points.shape(shape).radius(radius);
         }
-        if let Some(filled) = markers.filled {
-            points = points.filled(filled);
+        if let Some(filled) = filled {
+            points = points.filled(*filled);
         }
         ui.points(points);
+    }
+
+    // У графика нет консоли. Поле всё равно разобрано: смена TraceLog
+    // ломает этот адаптер, а не теряется молча.
+    note_logs(stdout);
+}
+
+fn note_logs(logs: &Option<Vec<TraceLog>>) {
+    for log in logs.iter().flatten() {
+        let TraceLog { message, timestamp } = log;
+        let _ = (message.as_str(), timestamp.as_deref());
     }
 }
