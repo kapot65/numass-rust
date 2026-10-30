@@ -303,7 +303,9 @@ fn main() {
                 preprocess_edit: preprocess_initial,
                 histogram_edit: histogram_initial,
                 hist_bound: bound_min..=bound_max,
-                draw_algorithm: false,
+
+                algo_hidden_seeded: false,
+
                 params_open: true,
                 params_width: PARAMS_MIN_WIDTH,
                 signals_frac: 0.5,
@@ -363,7 +365,12 @@ struct MyEguiApp {
     histogram_edit: HistogramParams,
     /// Slider limits for the histogram edges, from `--hist-bound-min/max`.
     hist_bound: std::ops::RangeInclusive<f32>,
-    draw_algorithm: bool,
+
+    /// Legend seeds applied once on the first frame with data: processing
+
+    /// results start hidden, raw channels visible (opposite of filtered viewer).
+    algo_hidden_seeded: bool,
+
     params_open: bool,
     /// Params column width. Starts at [`PARAMS_MIN_WIDTH`], then follows the drag.
     params_width: f32,
@@ -403,6 +410,25 @@ fn show_plot(ui: &mut egui::Ui, id: impl egui::AsIdSalt, plot: impl FnOnce(&mut 
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
     plot(&mut plot_ui);
+}
+
+/// Legend ids seeded hidden: everything the processing draws on top of the raw
+/// channels — filtered waveforms, event marks and algorithm guides. Names are
+/// stable (merged per channel in the legend), so they can be hidden by default.
+fn processing_hidden_items(channels: &BTreeMap<u8, ProcessedWaveform>) -> Vec<egui::Id> {
+    let mut ids: Vec<egui::Id> = Vec::new();
+    for (num, _) in channels {
+        let ch = *num as usize + 1;
+        ids.extend([
+            egui::Id::new(format!("pre ch #{ch}")),
+            egui::Id::new(format!("ev ch #{ch}")),
+            egui::Id::new(format!("overflow ch #{ch}")),
+            egui::Id::new(format!("range ch #{ch}")),
+        ]);
+    }
+    // Guides drawn by the algorithms regardless of the channel.
+    ids.extend([egui::Id::new("TRIGGER"), egui::Id::new("RESET")]);
+    ids
 }
 
 /// Vertical drag handle centered on `x`. Returns how far it moved this frame.
@@ -476,8 +502,20 @@ impl eframe::App for MyEguiApp {
 
         show_column(ui, "signals", signals_rect, |ui| {
             show_plot(ui, "waveforms-gutter", |ui| {
+                // Поля легенды сеются один раз на первом кадре с данными:
+                // результаты обработки скрыты по умолчанию, сырые каналы
+                // видимы (зеркально filtered_viewer). Дальше работает легенда
+                // по умолчанию: выбор пользователя живёт в памяти плота
+                // (PlotMemory) и переживает любые отрисовки и тики данных.
+                let legend = if channels.is_empty() || self.algo_hidden_seeded {
+                    Legend::default()
+                } else {
+                    self.algo_hidden_seeded = true;
+                    Legend::default().hidden_items(processing_hidden_items(&channels))
+                };
+
                 Plot::new("waveforms")
-                    .legend(Legend::default())
+                    .legend(legend)
                     .x_axis_label("Time")
                     .y_axis_label("Amplitude, ADC")
                     .x_axis_formatter(|mark, _| format_time(nanoseconds(mark.value)))
@@ -493,9 +531,7 @@ impl eframe::App for MyEguiApp {
                             );
                         });
 
-                        if self.draw_algorithm
-                            && let Some(frame) = self.raw_frame.lock().clone()
-                        {
+                        if let Some(frame) = self.raw_frame.lock().clone() {
                             let frame_fast: NumassFrameFast = frame
                                 .iter()
                                 .map(|(ch_num, waveform)| (*ch_num, waveform.as_slice()))
@@ -612,8 +648,6 @@ impl MyEguiApp {
                     *self.histogram.lock() = PointHistogram::from(self.histogram_edit.clone());
                 }
 
-                ui.separator();
-                ui.checkbox(&mut self.draw_algorithm, "draw algorithm work");
                 ui.separator();
 
                 {
