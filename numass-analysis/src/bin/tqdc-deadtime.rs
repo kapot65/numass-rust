@@ -44,28 +44,24 @@ async fn main() {
                     let times = frames
                         .into_iter()
                         .flat_map(|(time, frame)| {
-                            let mut frame_times = extract_frame(
-                                &processed[&time],
-                                &frame,
-                                &TRAPEZOID_DEFAULT,
-                                &mut None,
-                            )
-                            .expect("process")
-                            .into_iter()
-                            .filter_map(|(_ev_time, event)| {
-                                if let FrameEvent::Event { .. } = event {
-                                    if precise {
-                                        Some(time + _ev_time as u64)
-                                    } else {
-                                        Some(time)
-                                    }
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect::<HashSet<_>>()
-                            .into_iter()
-                            .collect::<Vec<_>>();
+                            let mut frame_times =
+                                extract_frame(&processed[&time], &frame, &TRAPEZOID_DEFAULT, None)
+                                    .expect("process")
+                                    .into_iter()
+                                    .filter_map(|(_ev_time, event)| {
+                                        if let FrameEvent::Event { .. } = event {
+                                            if precise {
+                                                Some(time + _ev_time as u64)
+                                            } else {
+                                                Some(time)
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .collect::<HashSet<_>>()
+                                    .into_iter()
+                                    .collect::<Vec<_>>();
 
                             frame_times.sort();
                             frame_times
