@@ -1,0 +1,417 @@
+//! Отладочный след кадра: геометрия в координатах данных и сообщения stdout.
+//!
+//! Алгоритм пишет сюда и не знает, чем след рисуют. Адаптеры egui и plotly
+//! читают ту же структуру; Python передаёт пустой словарь и получает его
+//! обратно заполненным. Пустой [`DebugTrace`] сериализуется в `{}`.
+
+use serde::{Deserialize, Serialize};
+
+/// Цвет в линейном RGB, каждая компонента в `0..=1`.
+///
+/// Не sRGB и не `Color32`: перевод в байты и в строку plotly делает адаптер.
+/// [`channel_color`] повторяет hue egui (`idx * φ`, s = 0.85, v = 0.5), чтобы
+/// канал в двух бэкендах был одним цветом. Plotly раньше брал v = 0.66 —
+/// адаптер сдвинется к этому значению.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TraceColor {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+}
+
+impl TraceColor {
+    pub const WHITE: Self = Self {
+        r: 1.0,
+        g: 1.0,
+        b: 1.0,
+    };
+
+    pub const fn new(r: f32, g: f32, b: f32) -> Self {
+        Self { r, g, b }
+    }
+}
+
+/// Цвет канала. `idx` — номер канала, не порядковый номер кривой.
+pub fn channel_color(idx: usize) -> TraceColor {
+    let golden_ratio = (5.0_f32.sqrt() - 1.0) / 2.0;
+    let [r, g, b] = rgb_from_hsv((idx as f32 * golden_ratio, 0.85, 0.5));
+    TraceColor { r, g, b }
+}
+
+/// Стиль линии. Длина штриха — свойство виджета, в след не пишется.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceStyle {
+    Solid,
+    Dashed,
+    Dotted,
+}
+
+/// Форма маркера. Радиус и толщина обводки остаются у виджета.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceMarker {
+    Diamond,
+    Circle,
+    Square,
+}
+
+/// Кривая: осциллограмма, диапазон long-diff, связка слияния.
+///
+/// Обязательны только точки. Имя, канал, стиль и цвет пустые, если алгоритм
+/// их не задал; адаптер может взять цвет из канала.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TraceCurve {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<TraceStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<TraceColor>,
+    pub points: Vec<[f64; 2]>,
+}
+
+impl TraceCurve {
+    pub fn new(points: Vec<[f64; 2]>) -> Self {
+        Self {
+            name: None,
+            channel: None,
+            style: None,
+            color: None,
+            points,
+        }
+    }
+
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    pub fn channel(mut self, channel: u8) -> Self {
+        self.channel = Some(channel);
+        self
+    }
+
+    pub fn style(mut self, style: TraceStyle) -> Self {
+        self.style = Some(style);
+        self
+    }
+
+    pub fn color(mut self, color: TraceColor) -> Self {
+        self.color = Some(color);
+        self
+    }
+}
+
+/// Горизонталь: порог, уровень базы.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TraceHLine {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<TraceStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<TraceColor>,
+    pub y: f64,
+}
+
+impl TraceHLine {
+    pub fn new(y: f64) -> Self {
+        Self {
+            name: None,
+            channel: None,
+            style: None,
+            color: None,
+            y,
+        }
+    }
+
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    pub fn channel(mut self, channel: u8) -> Self {
+        self.channel = Some(channel);
+        self
+    }
+
+    pub fn style(mut self, style: TraceStyle) -> Self {
+        self.style = Some(style);
+        self
+    }
+
+    pub fn color(mut self, color: TraceColor) -> Self {
+        self.color = Some(color);
+        self
+    }
+}
+
+/// Вертикаль: границы события, reset, overflow.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TraceVLine {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<TraceStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<TraceColor>,
+    pub x: f64,
+}
+
+impl TraceVLine {
+    pub fn new(x: f64) -> Self {
+        Self {
+            name: None,
+            channel: None,
+            style: None,
+            color: None,
+            x,
+        }
+    }
+
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    pub fn channel(mut self, channel: u8) -> Self {
+        self.channel = Some(channel);
+        self
+    }
+
+    pub fn style(mut self, style: TraceStyle) -> Self {
+        self.style = Some(style);
+        self
+    }
+
+    pub fn color(mut self, color: TraceColor) -> Self {
+        self.color = Some(color);
+        self
+    }
+}
+
+/// Набор маркеров одной формы. `filled` отличает залитый квадрат постпроцесса
+/// от контурного круга слияния; радиус задаёт адаптер.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TraceMarkers {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<TraceMarker>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<TraceColor>,
+    pub points: Vec<[f64; 2]>,
+}
+
+impl TraceMarkers {
+    pub fn new(points: Vec<[f64; 2]>) -> Self {
+        Self {
+            name: None,
+            channel: None,
+            shape: None,
+            filled: None,
+            color: None,
+            points,
+        }
+    }
+
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    pub fn channel(mut self, channel: u8) -> Self {
+        self.channel = Some(channel);
+        self
+    }
+
+    pub fn shape(mut self, shape: TraceMarker) -> Self {
+        self.shape = Some(shape);
+        self
+    }
+
+    pub fn filled(mut self, filled: bool) -> Self {
+        self.filled = Some(filled);
+        self
+    }
+
+    pub fn color(mut self, color: TraceColor) -> Self {
+        self.color = Some(color);
+        self
+    }
+}
+
+/// Строка stdout. `timestamp` — произвольная строка (нс кадра, ISO-время);
+/// числового типа нет, чтобы пустой словарь Python не упирался в uom.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceLog {
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<String>,
+}
+
+impl TraceLog {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            timestamp: None,
+        }
+    }
+
+    pub fn at(mut self, timestamp: impl Into<String>) -> Self {
+        self.timestamp = Some(timestamp.into());
+        self
+    }
+}
+
+/// След одного прогона. Каждое поле отсутствует, пока в него ничего не писали:
+/// `DebugTrace::default()` и `{}` из Python — одно и то же.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DebugTrace {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curves: Option<Vec<TraceCurve>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hlines: Option<Vec<TraceHLine>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vlines: Option<Vec<TraceVLine>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markers: Option<Vec<TraceMarkers>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout: Option<Vec<TraceLog>>,
+}
+
+impl DebugTrace {
+    pub fn is_empty(&self) -> bool {
+        self.curves.as_ref().is_none_or(Vec::is_empty)
+            && self.hlines.as_ref().is_none_or(Vec::is_empty)
+            && self.vlines.as_ref().is_none_or(Vec::is_empty)
+            && self.markers.as_ref().is_none_or(Vec::is_empty)
+            && self.stdout.as_ref().is_none_or(Vec::is_empty)
+    }
+
+    pub fn curve(&mut self, curve: TraceCurve) {
+        self.curves.get_or_insert_with(Vec::new).push(curve);
+    }
+
+    pub fn hline(&mut self, line: TraceHLine) {
+        self.hlines.get_or_insert_with(Vec::new).push(line);
+    }
+
+    pub fn vline(&mut self, line: TraceVLine) {
+        self.vlines.get_or_insert_with(Vec::new).push(line);
+    }
+
+    pub fn markers(&mut self, markers: TraceMarkers) {
+        self.markers.get_or_insert_with(Vec::new).push(markers);
+    }
+
+    /// Сообщение в stdout следа. `timestamp` пустой, если строке не с чем
+    /// связаться (нет кадра, нет времени).
+    pub fn log(&mut self, message: impl Into<String>, timestamp: Option<String>) {
+        let mut entry = TraceLog::new(message);
+        entry.timestamp = timestamp;
+        self.stdout.get_or_insert_with(Vec::new).push(entry);
+    }
+}
+
+/// Линейный RGB из HSV. Копия `ecolor::rgb_from_hsv`: hue заворачивается, s и
+/// промежуточные компоненты — как у `Color32::from(Hsva)`.
+fn rgb_from_hsv((h, s, v): (f32, f32, f32)) -> [f32; 3] {
+    let h = (h.fract() + 1.0).fract();
+    let s = s.clamp(0.0, 1.0);
+    let f = h * 6.0 - (h * 6.0).floor();
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - f * s);
+    let t = v * (1.0 - (1.0 - f) * s);
+    match (h * 6.0).floor() as i32 % 6 {
+        0 => [v, t, p],
+        1 => [q, v, p],
+        2 => [p, v, t],
+        3 => [p, q, v],
+        4 => [t, p, v],
+        5 => [v, p, q],
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DebugTrace, TraceColor, TraceCurve, TraceHLine, TraceMarker, TraceMarkers, TraceStyle,
+        TraceVLine, channel_color,
+    };
+
+    #[test]
+    fn empty_trace_is_empty_object() {
+        let trace = DebugTrace::default();
+        assert!(trace.is_empty());
+        assert_eq!(serde_json::to_value(&trace).unwrap(), serde_json::json!({}));
+        assert_eq!(
+            serde_json::from_str::<DebugTrace>("{}").unwrap(),
+            DebugTrace::default()
+        );
+    }
+
+    #[test]
+    fn omitted_fields_stay_absent() {
+        let trace: DebugTrace = serde_json::from_str(r#"{"curves":[]}"#).unwrap();
+        assert_eq!(trace.curves, Some(vec![]));
+        assert!(trace.hlines.is_none());
+        assert!(trace.stdout.is_none());
+    }
+
+    #[test]
+    fn roundtrip_keeps_geometry_and_drops_unset_fields() {
+        let mut trace = DebugTrace::default();
+        trace.curve(
+            TraceCurve::new(vec![[0.0, 1.0], [8.0, 2.0]])
+                .named("pre ch #1")
+                .channel(0)
+                .style(TraceStyle::Dashed)
+                .color(channel_color(0)),
+        );
+        trace.hline(
+            TraceHLine::new(12.0)
+                .named("TRIGGER")
+                .color(TraceColor::WHITE),
+        );
+        trace.vline(TraceVLine::new(40.0).named("RESET"));
+        trace.markers(
+            TraceMarkers::new(vec![[40.0, 3.5]])
+                .named("ev ch #1")
+                .channel(0)
+                .shape(TraceMarker::Diamond)
+                .filled(false),
+        );
+        trace.log("overflow ch 2", Some("120".to_owned()));
+
+        let json = serde_json::to_value(&trace).unwrap();
+        assert!(json.get("curves").unwrap()[0].get("points").is_some());
+        assert!(json.get("hlines").unwrap()[0].get("channel").is_none());
+        assert_eq!(json["stdout"][0]["message"], "overflow ch 2");
+        assert_eq!(json["stdout"][0]["timestamp"], "120");
+        assert_eq!(serde_json::from_value::<DebugTrace>(json).unwrap(), trace);
+    }
+
+    #[test]
+    fn channel_color_is_stable_and_not_egui() {
+        let first = channel_color(0);
+        let second = channel_color(1);
+        assert_eq!(first, channel_color(0));
+        assert_ne!(first, second);
+        assert!((0.0..=1.0).contains(&first.r));
+        assert!((0.0..=1.0).contains(&first.g));
+        assert!((0.0..=1.0).contains(&first.b));
+    }
+}
