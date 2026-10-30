@@ -55,7 +55,7 @@ struct Args {
     refresh_rate: f32,
 
     #[arg(long, default_value_t = 25.0)]
-    count_rate_threshold: f32,
+    count_threshold: f32,
 
     #[command(subcommand)]
     algorithm: Option<Algorithm>,
@@ -70,7 +70,7 @@ fn main() {
         hist_bound_max,
         hist_bins,
         refresh_rate,
-        count_rate_threshold,
+        count_threshold,
         algorithm,
     } = Args::parse();
 
@@ -113,6 +113,9 @@ fn main() {
 
     let count_rate_bg = Arc::new(Mutex::new(BTreeMap::new()));
     let count_rate = Arc::clone(&count_rate_bg);
+
+    let count_threshold_bg = Arc::new(Mutex::new(count_threshold));
+    let count_threshold = Arc::clone(&count_threshold_bg);
 
     let packet_rate_bg = Arc::new(Mutex::new(0.0f64));
     let packet_rate = Arc::clone(&packet_rate_bg);
@@ -182,6 +185,7 @@ fn main() {
                         let counts = Arc::clone(&counts);
 
                         let count_rate_bg = Arc::clone(&count_rate_bg);
+                        let count_threshold_bg = Arc::clone(&count_threshold_bg);
                         let trigger_rate_bg = Arc::clone(&trigger_rate_bg);
                         let process_params = Arc::clone(&process_params);
                         let preprocess_params = Arc::clone(&preprocess_params);
@@ -194,6 +198,8 @@ fn main() {
 
                                 let algorithm = process_params.lock().algorithm.clone();
                                 let steps = preprocess_params.lock().steps.clone();
+                                // Порог читается один раз на окно обновления.
+                                let count_threshold = *count_threshold_bg.lock();
 
                                 let mut channels = None;
                                 let mut raw_frame = None;
@@ -226,7 +232,7 @@ fn main() {
                                                 channel, amplitude, ..
                                             } = event
                                             {
-                                                if amplitude > count_rate_threshold {
+                                                if amplitude > count_threshold {
                                                     *counts.entry(channel).or_insert(0.0f64) += 1.0;
                                                 }
                                                 histogram.add(channel, amplitude);
@@ -302,6 +308,7 @@ fn main() {
                 raw_frame,
                 histogram,
                 count_rate,
+                count_threshold,
                 packet_rate,
                 trigger_rate,
                 process_params: process_params_ui,
@@ -365,6 +372,8 @@ struct MyEguiApp {
     channels: Arc<Mutex<BTreeMap<u8, ProcessedWaveform>>>,
     raw_frame: Arc<Mutex<Option<NumassFrame>>>,
     count_rate: Arc<Mutex<BTreeMap<u8, f64>>>,
+    /// Live-editable amplitude threshold: events above it feed the count rate.
+    count_threshold: Arc<Mutex<f32>>,
     packet_rate: Arc<Mutex<f64>>,
     /// Rate of reassembled waveform messages ("triggers") per second.
     trigger_rate: Arc<Mutex<f64>>,
@@ -658,6 +667,17 @@ impl MyEguiApp {
                 }
 
                 ui.separator();
+
+                // Counts only events above this amplitude. The worker reads the
+                // slot on the next refresh window — change takes effect at once.
+                let mut count_threshold = *self.count_threshold.lock();
+                let threshold_resp = ui.add(
+                    egui::Slider::new(&mut count_threshold, self.hist_bound.clone())
+                        .text("count threshold"),
+                );
+                if threshold_resp.changed() {
+                    *self.count_threshold.lock() = count_threshold;
+                }
 
                 {
                     let count_rate_lock = self.count_rate.lock();
