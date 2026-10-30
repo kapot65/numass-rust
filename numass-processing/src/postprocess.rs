@@ -6,18 +6,17 @@
 
 use serde::{Deserialize, Serialize};
 
+use std::collections::HashSet;
+
 use crate::{
     constants::DETECTOR_BORDERS,
+    debug_trace::{
+        DebugTrace, TraceCurve, TraceMarker, TraceMarkers, TraceStyle, channel_color,
+        trace_postprocess_events,
+    },
     error::PipelineError,
     preprocess::{CUTOFF_BIN_SIZE, StaticPointParams},
     types::{FrameEvent, NumassEvent, NumassEvents, time_ns},
-};
-
-#[cfg(feature = "egui")]
-use {
-    crate::utils::color_for_index,
-    egui_plot::{Line, LineStyle, MarkerShape, PlotUi, Points},
-    std::collections::HashSet,
 };
 
 /// Игнорируемые каналы (1–7, нумерация как на детекторе).
@@ -175,17 +174,7 @@ pub fn post_process(
         // Первый `Err` останавливает сборку: кадры дальше не обрабатываются.
         amplitudes = amplitudes
             .into_iter()
-            .map(|(time, events)| {
-                Ok((
-                    time,
-                    post_process_frame(
-                        events,
-                        params,
-                        #[cfg(feature = "egui")]
-                        None,
-                    )?,
-                ))
-            })
+            .map(|(time, events)| Ok((time, post_process_frame(events, params, None)?)))
             .collect::<Result<NumassEvents, PipelineError>>()?;
     }
 
@@ -214,10 +203,11 @@ fn is_neighbour(ch_1: u8, ch_2: u8) -> bool {
 
 fn merge_splits(
     mut events: Vec<NumassEvent>,
-    #[cfg(feature = "egui")] ui: &mut Option<&mut PlotUi>,
+    mut trace: Option<&mut DebugTrace>,
 ) -> Vec<NumassEvent> {
-    #[cfg(feature = "egui")]
-    let mut merges = vec![];
+    // Пары слияния нужны только следу: без него не копим.
+    let mut merges = Vec::new();
+    let record = trace.is_some();
 
     let mut to_remove = vec![];
 
@@ -243,8 +233,7 @@ fn merge_splits(
                     if let (
                         _offset_past,
                         FrameEvent::Event {
-                            #[cfg(feature = "egui")]
-                                channel: channel_past,
+                            channel: channel_past,
                             amplitude: amplitude_past,
                             ..
                         },
@@ -252,9 +241,9 @@ fn merge_splits(
                     {
                         amplitude += amplitude_past;
                         to_remove.push(idx_past as usize);
-
-                        #[cfg(feature = "egui")]
-                        merges.push((idx, (channel_past, _offset_past, amplitude_past)));
+                        if record {
+                            merges.push((idx, (channel_past, _offset_past, amplitude_past)));
+                        }
                     }
                     idx_past -= 1;
                 }
@@ -265,8 +254,7 @@ fn merge_splits(
                         if let (
                             _offset_next,
                             FrameEvent::Event {
-                                #[cfg(feature = "egui")]
-                                    channel: channel_next,
+                                channel: channel_next,
                                 amplitude: amplitude_next,
                                 ..
                             },
@@ -274,9 +262,9 @@ fn merge_splits(
                         {
                             amplitude += amplitude_next;
                             to_remove.push(idx_next);
-
-                            #[cfg(feature = "egui")]
-                            merges.push((idx, (channel_next, _offset_next, amplitude_next)));
+                            if record {
+                                merges.push((idx, (channel_next, _offset_next, amplitude_next)));
+                            }
                         }
                         idx_next += 1;
                     }
@@ -296,21 +284,17 @@ fn merge_splits(
         idx += 1;
     }
 
-    #[cfg(feature = "egui")]
-    if let Some(ui) = ui {
+    if let Some(trace) = trace.as_deref_mut() {
         for (idx, (channel2, pos2, amplitude2)) in merges {
             if let (pos1, FrameEvent::Event { amplitude, .. }) = events[idx] {
-                ui.line(
-                    Line::new(
-                        "".to_owned(),
-                        vec![
-                            // TODO: check first arg
-                            [pos1 as f64, amplitude as f64],
-                            [pos2 as f64, amplitude2 as f64],
-                        ],
-                    )
-                    .color(color_for_index(channel2 as usize))
-                    .style(LineStyle::dotted_loose()),
+                trace.curve(
+                    TraceCurve::new(vec![
+                        [pos1 as f64, amplitude as f64],
+                        [pos2 as f64, amplitude2 as f64],
+                    ])
+                    .channel(channel2)
+                    .style(TraceStyle::Dotted)
+                    .color(channel_color(channel2 as usize)),
                 );
             }
         }
@@ -330,11 +314,12 @@ fn merge_splits(
 pub fn post_process_frame(
     mut events: Vec<NumassEvent>,
     params: &PostProcessParams,
-    #[cfg(feature = "egui")] mut ui: Option<&mut PlotUi>,
+    mut trace: Option<&mut DebugTrace>,
 ) -> Result<Vec<NumassEvent>, PipelineError> {
     if !params.merge_close_events {
-        #[cfg(feature = "egui")]
-        draw_postprocess_events(&events, &mut ui);
+        if let Some(trace) = trace {
+            trace_postprocess_events(&events, trace);
+        }
         return Ok(events);
     }
 
@@ -344,15 +329,12 @@ pub fn post_process_frame(
     }
 
     if params.merge_splits_first {
-        events = merge_splits(
-            events,
-            #[cfg(feature = "egui")]
-            &mut ui,
-        );
+        events = merge_splits(events, trace.as_deref_mut());
     }
 
-    #[cfg(feature = "egui")]
-    let mut merges = vec![];
+    // Пары слияния нужны только следу: без него не копим.
+    let mut merges = Vec::new();
+    let record = trace.is_some();
 
     let mut idx = 0;
     while idx < events.len() {
@@ -377,8 +359,9 @@ pub fn post_process_frame(
                 ) = events[idx_next]
                     && (params.ignore_borders || is_neighbour(channel, channel_next))
                 {
-                    #[cfg(feature = "egui")]
-                    merges.push((idx, (channel_next, _pos2, amplitude_next)));
+                    if record {
+                        merges.push((idx, (channel_next, _pos2, amplitude_next)));
+                    }
 
                     amplitude += amplitude_next;
                     events.remove(idx_next);
@@ -397,9 +380,7 @@ pub fn post_process_frame(
         idx += 1;
     }
 
-    #[cfg(feature = "egui")]
-    if let Some(ui) = ui.as_mut() {
-        // draw merged points first
+    if let Some(trace) = trace.as_deref_mut() {
         let merged_idxs = merges.iter().map(|(idx, _)| *idx).collect::<HashSet<_>>();
         for idx in merged_idxs {
             if let (
@@ -410,60 +391,73 @@ pub fn post_process_frame(
             ) = events[idx]
             {
                 let name = format!("merged ch #{}", channel + 1);
-                ui.points(
-                    Points::new(name, vec![[pos as f64, amplitude as f64]])
-                        .color(color_for_index(channel as usize))
-                        .shape(MarkerShape::Circle)
+                trace.markers(
+                    TraceMarkers::new(vec![[pos as f64, amplitude as f64]])
+                        .named(name)
+                        .channel(channel)
+                        .shape(TraceMarker::Circle)
                         .filled(false)
-                        .radius(10.0_f32),
+                        .color(channel_color(channel as usize)),
                 );
             }
         }
 
         for (idx, (channel2, pos2, amplitude2)) in merges {
             if let (pos1, FrameEvent::Event { amplitude, .. }) = events[idx] {
-                ui.line(
-                    Line::new(
-                        String::new(),
-                        vec![
-                            // TODO: add name
-                            [pos1 as f64, amplitude as f64],
-                            [pos2 as f64, amplitude2 as f64],
-                        ],
-                    )
-                    .color(color_for_index(channel2 as usize))
-                    .style(LineStyle::dotted_loose()),
+                trace.curve(
+                    TraceCurve::new(vec![
+                        [pos1 as f64, amplitude as f64],
+                        [pos2 as f64, amplitude2 as f64],
+                    ])
+                    .channel(channel2)
+                    .style(TraceStyle::Dotted)
+                    .color(channel_color(channel2 as usize)),
                 );
             }
         }
-    }
 
-    #[cfg(feature = "egui")]
-    draw_postprocess_events(&events, &mut ui);
+        trace_postprocess_events(&events, trace);
+    }
 
     Ok(events)
 }
 
-#[cfg(feature = "egui")]
-fn draw_postprocess_events(events: &[NumassEvent], ui: &mut Option<&mut PlotUi>) {
-    let Some(ui) = ui.as_mut() else {
-        return;
-    };
-    for (idx, (pos, event)) in events.iter().enumerate() {
-        if let FrameEvent::Event {
-            channel, amplitude, ..
-        } = event
-        {
-            ui.points(
-                Points::new(
-                    format!("post #{idx} ch #{}", channel + 1),
-                    vec![[*pos as f64, *amplitude as f64]],
-                )
-                .color(color_for_index(*channel as usize))
-                .shape(MarkerShape::Square)
-                .filled(true)
-                .radius(6.0_f32),
-            );
-        }
+#[cfg(test)]
+mod tests {
+    use super::{PostProcessParams, post_process_frame};
+    use crate::debug_trace::{DebugTrace, TraceStyle};
+    use crate::types::FrameEvent;
+
+    fn event(pos: u16, channel: u8, amplitude: f32) -> (u16, FrameEvent) {
+        (
+            pos,
+            FrameEvent::Event {
+                channel,
+                amplitude,
+                size: 1,
+            },
+        )
+    }
+
+    /// След не меняет слияние. Связка пишется только в записывающий след.
+    #[test]
+    fn merge_link_is_recorded_only_when_traced() {
+        let events = vec![event(0, 0, 10.0), event(8, 1, 4.0)];
+        let params = PostProcessParams {
+            merge_close_events: true,
+            ignore_borders: true,
+            ..PostProcessParams::default()
+        };
+
+        let silent = post_process_frame(events.clone(), &params, None).unwrap();
+        let mut trace = DebugTrace::default();
+        let recorded = post_process_frame(events, &params, Some(&mut trace)).unwrap();
+
+        assert_eq!(format!("{silent:?}"), format!("{recorded:?}"));
+        assert_eq!(silent.len(), 1);
+        let curves = trace.curves.as_ref().expect("merge link");
+        assert_eq!(curves.len(), 1);
+        assert_eq!(curves[0].style, Some(TraceStyle::Dotted));
+        assert_eq!(curves[0].points.len(), 2);
     }
 }

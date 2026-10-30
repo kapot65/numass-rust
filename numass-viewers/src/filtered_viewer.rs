@@ -268,9 +268,9 @@ impl FilteredViewer {
             &self.process.algorithm,
             Some(&mut trace),
         );
-        draw_egui(&trace, plot_ui);
         let pipeline_result = pipeline_result
-            .and_then(|events| post_process_frame(events, &self.postprocess, Some(plot_ui)));
+            .and_then(|events| post_process_frame(events, &self.postprocess, Some(&mut trace)));
+        draw_egui(&trace, plot_ui);
         let mut events = match pipeline_result {
             Ok(events) => events,
             Err(err) => return Some(err.to_string()),

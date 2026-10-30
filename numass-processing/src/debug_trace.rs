@@ -397,6 +397,26 @@ pub fn trace_process_events(events: &[NumassEvent], trace: &mut DebugTrace) {
     }
 }
 
+/// Маркеры событий после постпроцесса. Квадрат, залитый — в отличие от ромба
+/// извлечения. Имя включает индекс: после слияния порядок в кадре меняется.
+pub fn trace_postprocess_events(events: &[NumassEvent], trace: &mut DebugTrace) {
+    for (idx, (pos, event)) in events.iter().enumerate() {
+        if let FrameEvent::Event {
+            channel, amplitude, ..
+        } = event
+        {
+            trace.markers(
+                TraceMarkers::new(vec![[*pos as f64, *amplitude as f64]])
+                    .named(format!("post #{idx} ch #{}", channel + 1))
+                    .channel(*channel)
+                    .shape(TraceMarker::Square)
+                    .filled(true)
+                    .color(channel_color(*channel as usize)),
+            );
+        }
+    }
+}
+
 /// Конец события: позиция (нс) плюс длина в отсчётах АЦП.
 fn event_end(pos: u16, size: u16) -> f64 {
     (nanoseconds(pos as f64) + bin_time(size as usize)).get::<nanosecond>()

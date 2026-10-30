@@ -632,12 +632,7 @@ fn post_process(
 #[pyfunction]
 fn post_process_frame(events: &FrameEvents, params: PostProcessParams) -> PyResult<FrameEvents> {
     Ok(FrameEvents {
-        inner: crate::postprocess::post_process_frame(
-            events.inner.clone(),
-            &params,
-            #[cfg(feature = "egui")]
-            None,
-        )
-        .map_err(pipeline_error)?,
+        inner: crate::postprocess::post_process_frame(events.inner.clone(), &params, None)
+            .map_err(pipeline_error)?,
     })
 }
