@@ -93,14 +93,23 @@ pub(crate) fn completion_words() -> &'static [String] {
 
 /// Тайпчек исходника против [`SCRIPT_DEFS`].
 ///
-/// Пустой результат — ошибок нет. Сообщения несут подсказки по сигнатурам
-/// host-функций (рендер всей таблицы при опечатке, arity при незавершённом
-/// вызове) — см. тест `defs_typecheck_diagnostics_shapes`.
+/// Пустой результат — ошибок нет. Исходник проверяется с `--!strict`:
+/// без него чекер ulua не енфорсит синглтон-юнионы `style`/`shape`; номер
+/// строки диагностик сдвигается обратно к исходнику. Сообщения несут
+/// подсказки по сигнатурам host-функций (рендер всей таблицы при опечатке,
+/// arity при незавершённом вызове) — см. тест
+/// `defs_typecheck_diagnostics_shapes`.
 #[cfg(any(feature = "egui", test))]
 pub(crate) fn check_script(source: &str) -> Vec<TypeDiagnostic> {
-    ulua::check_with_definitions(source, SCRIPT_DEFS)
+    ulua::check_with_definitions(&format!("--!strict\n{source}"), SCRIPT_DEFS)
         .err()
         .unwrap_or_default()
+        .into_iter()
+        .map(|mut d| {
+            d.line = d.line.saturating_sub(1);
+            d
+        })
+        .collect()
 }
 
 /// Тайпчек-гейт для рантайма: `Err` с текстом диагностик, без исполнения скрипта.

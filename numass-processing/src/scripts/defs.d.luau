@@ -28,7 +28,9 @@ declare static_params: {
 
 -- След кадра, зеркало `DebugTrace`. Второй аргумент скрипта — таблица
 -- или nil: nil (пакетный прогон, вызов без следа) ничего не пишет. Поля с `?` можно
--- не задавать. Стиль и форма — строки snake_case.
+-- не задавать. Стиль и форма — юнионы фиксированных строк ниже (чекер
+-- ловит опечатки литералов на месте вызова); 0..=255 для channel держит
+-- рантайм.
 export type TraceColor = {
     r: number,
     g: number,
@@ -39,7 +41,7 @@ export type TraceCurve = {
     points: {{number}},
     name: string?,
     channel: number?,
-    style: string?,
+    style: ("solid" | "dashed" | "dotted")?,
     color: TraceColor?,
 }
 
@@ -47,7 +49,7 @@ export type TraceHLine = {
     y: number,
     name: string?,
     channel: number?,
-    style: string?,
+    style: ("solid" | "dashed" | "dotted")?,
     color: TraceColor?,
 }
 
@@ -55,7 +57,7 @@ export type TraceVLine = {
     x: number,
     name: string?,
     channel: number?,
-    style: string?,
+    style: ("solid" | "dashed" | "dotted")?,
     color: TraceColor?,
 }
 
@@ -63,7 +65,7 @@ export type TraceMarkers = {
     points: {{number}},
     name: string?,
     channel: number?,
-    shape: string?,
+    shape: ("diamond" | "circle" | "square")?,
     filled: boolean?,
     color: TraceColor?,
 }

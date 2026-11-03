@@ -543,6 +543,28 @@ fn defs_typecheck_diagnostics_shapes() {
             .any(|d| d.message.contains("expects 4 arguments"))
     );
 
+    // Инвариант 3: синглтон-юнионы `style`/`shape` в defs ловят опечатанные
+    // литералы статически; литералы из defs проходят.
+    let diags = check_script(
+        "return function(frame: Frame) host.curve(nil, { points = {}, style = \"dahsed\" }) end",
+    );
+    assert!(
+        diags.iter().any(|d| d.message.contains("dahsed")),
+        "diags: {diags:?}"
+    );
+    assert!(
+        check_script(
+            "return function(frame: Frame) host.curve(nil, { points = {}, style = \"dotted\" }) end",
+        )
+        .is_empty()
+    );
+    assert!(
+        check_script(
+            "return function(frame: Frame) host.markers(nil, { points = {}, shape = \"circle\" }) end",
+        )
+        .is_empty()
+    );
+
     // Стоимость одного вызова (front-end + builtins + defs парсятся каждый
     // раз — переиспользуемый `Checker` definitions не поддерживает):
     // ориентир для частоты проверки в виджете, включая wasm.
