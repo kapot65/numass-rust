@@ -210,8 +210,8 @@ pub enum PreprocessStep {
 /// Текст скрипта для шага [`PreprocessStep::Script`] — аналог
 /// [`PreprocessParams::average`]. Формат кадра и глобалы
 /// `static_params`/`host` описаны в подсказке редактора скриптов
-/// (widgets.rs) и в `scripts/defs.d.luau`.
-pub const AVERAGE_SCRIPT: &str = include_str!("scripts/average.luau");
+/// (widgets.rs) и в `script/luau/defs.d.luau`.
+pub const AVERAGE_SCRIPT: &str = include_str!("script/luau/average.luau");
 
 /// Упорядоченный список шагов waveform → waveform.
 #[cfg_attr(feature = "stubgen", pyo3_stub_gen::derive::gen_stub_pyclass)]

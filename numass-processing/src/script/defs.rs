@@ -7,9 +7,9 @@ use ulua::TypeDiagnostic;
 /// Definitions API скриптов preprocess-шага: типы `static_params`, `host`,
 /// кадра и канала. Единственный источник истины для тайпчека ([`check_script`]) и
 /// автодополнения ([`completion_words`]); подробности — в шапке
-/// `scripts/defs.d.luau`.
+/// `luau/defs.d.luau`.
 #[cfg(any(feature = "egui", test))]
-pub(crate) const SCRIPT_DEFS: &str = include_str!("../scripts/defs.d.luau");
+pub(crate) const SCRIPT_DEFS: &str = include_str!("luau/defs.d.luau");
 
 /// Разобранный [`SCRIPT_DEFS`]: глобалы с членами и объявленные типы.
 ///

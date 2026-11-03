@@ -564,7 +564,7 @@ mod tests {
         let task = ScriptTask {
             id: 11,
             steps: vec![PreprocessStep::Script {
-                source: include_str!("../../numass-processing/src/scripts/average.luau").into(),
+                source: include_str!("../../numass-processing/src/script/luau/average.luau").into(),
             }],
             frames: BTreeMap::from([(0, BTreeMap::from([(0, vec![100i16; 40])]))]),
             point: None,

@@ -105,7 +105,7 @@ fn host_is_installed_once_per_vm() {
         calls: Rc::new(Cell::new(0)),
     };
     let runtime = ScriptRuntime::compile(
-        include_str!("../scripts/tests/custom_hosts/host_is_installed_once_per_vm.luau"),
+        include_str!("luau/tests/custom_hosts/host_is_installed_once_per_vm.luau"),
         &host,
     )
     .unwrap();
@@ -132,7 +132,7 @@ fn host_is_installed_once_per_vm() {
 fn host_fir_refreshes_snapshot() {
     let samples: Vec<f32> = (0..16).map(|i| i as f32).collect();
     let channel = run_script(
-        include_str!("../scripts/tests/host_fir_refreshes_snapshot.luau"),
+        include_str!("luau/tests/host_fir_refreshes_snapshot.luau"),
         &PreprocessHost,
         samples.clone(),
         0,
@@ -153,7 +153,7 @@ fn host_fir_refreshes_snapshot() {
 fn host_fir_matches_native_fir() {
     let samples: Vec<f32> = (0..64).map(|i| (i * 7 % 23) as f32 - 11.0).collect();
     let channel = run_script(
-        include_str!("../scripts/tests/host_fir_matches_native_fir.luau"),
+        include_str!("luau/tests/host_fir_matches_native_fir.luau"),
         &PreprocessHost,
         samples.clone(),
         3,
@@ -170,7 +170,7 @@ fn host_fir_matches_native_fir() {
 fn host_lpf_matches_native_moving_average() {
     let samples: Vec<f32> = (0..48).map(|i| (i * 11 % 29) as f32 - 14.0).collect();
     let channel = run_script(
-        include_str!("../scripts/tests/host_lpf_matches_native_moving_average.luau"),
+        include_str!("luau/tests/host_lpf_matches_native_moving_average.luau"),
         &PreprocessHost,
         samples.clone(),
         3,
@@ -189,7 +189,7 @@ fn host_hpf_matches_native_high_pass() {
     let mut samples = drift.clone();
     samples[40] += 100.0;
     let channel = run_script(
-        include_str!("../scripts/tests/host_hpf_matches_native_high_pass.luau"),
+        include_str!("luau/tests/host_hpf_matches_native_high_pass.luau"),
         &PreprocessHost,
         samples.clone(),
         3,
@@ -213,7 +213,7 @@ fn host_hpf_matches_native_high_pass() {
 #[test]
 fn host_hpf_rejects_narrow_window() {
     let error = run_script(
-        include_str!("../scripts/tests/host_hpf_rejects_narrow_window.luau"),
+        include_str!("luau/tests/host_hpf_rejects_narrow_window.luau"),
         &PreprocessHost,
         vec![1.0, 2.0, 3.0],
         0,
@@ -228,7 +228,7 @@ fn host_hpf_rejects_narrow_window() {
 #[test]
 fn channel_length_change_between_points() {
     let runtime = ScriptRuntime::compile(
-        include_str!("../scripts/tests/channel_length_change_between_points.luau"),
+        include_str!("luau/tests/channel_length_change_between_points.luau"),
         &PreprocessHost,
     )
     .unwrap();
@@ -277,7 +277,7 @@ fn channel_length_change_between_points() {
 #[test]
 fn script_can_remove_channel() {
     let runtime = ScriptRuntime::compile(
-        include_str!("../scripts/tests/script_can_remove_channel.luau"),
+        include_str!("luau/tests/script_can_remove_channel.luau"),
         &PreprocessHost,
     )
     .unwrap();
@@ -305,7 +305,7 @@ fn script_can_drop_channel_by_nil() {
 #[test]
 fn removed_channel_does_not_leak_into_next_frame() {
     let runtime = ScriptRuntime::compile(
-        include_str!("../scripts/tests/removed_channel_does_not_leak.luau"),
+        include_str!("luau/tests/removed_channel_does_not_leak.luau"),
         &PreprocessHost,
     )
     .unwrap();
@@ -324,7 +324,7 @@ fn removed_channel_does_not_leak_into_next_frame() {
 #[test]
 fn host_remove_rejects_missing_channel() {
     let err = run_script(
-        include_str!("../scripts/tests/host_remove_rejects_missing_channel.luau"),
+        include_str!("luau/tests/host_remove_rejects_missing_channel.luau"),
         &PreprocessHost,
         vec![1.0],
         0,
@@ -346,7 +346,7 @@ fn host_trace_appends_geometry_and_keeps_existing() {
     };
 
     let runtime = ScriptRuntime::compile(
-        include_str!("../scripts/tests/host_trace_appends_geometry.luau"),
+        include_str!("luau/tests/host_trace_appends_geometry.luau"),
         &PreprocessHost,
     )
     .unwrap();
@@ -389,7 +389,7 @@ fn host_trace_appends_geometry_and_keeps_existing() {
 #[test]
 fn nil_trace_writes_nothing() {
     let channel = run_script(
-        include_str!("../scripts/tests/host_trace_appends_geometry.luau"),
+        include_str!("luau/tests/host_trace_appends_geometry.luau"),
         &PreprocessHost,
         vec![1.0, 2.0],
         0,
@@ -421,7 +421,7 @@ fn host_trace_rejects_bad_spec_even_without_trace() {
 #[test]
 fn script_can_trim_channel() {
     let channel = run_script(
-        include_str!("../scripts/tests/script_can_trim_channel.luau"),
+        include_str!("luau/tests/script_can_trim_channel.luau"),
         &PreprocessHost,
         vec![1.0, 2.0, 3.0],
         0,
@@ -457,7 +457,7 @@ fn host_refresh_updates_snapshot() {
     }
 
     let channel = run_script(
-        include_str!("../scripts/tests/custom_hosts/host_refresh_updates_snapshot.luau"),
+        include_str!("luau/tests/custom_hosts/host_refresh_updates_snapshot.luau"),
         &RawHost,
         vec![1.0, 2.0],
         0,
@@ -471,7 +471,7 @@ fn host_refresh_updates_snapshot() {
 #[test]
 fn empty_frame_is_passed_through() {
     let runtime = ScriptRuntime::compile(
-        include_str!("../scripts/tests/empty_frame_is_passed_through.luau"),
+        include_str!("luau/tests/empty_frame_is_passed_through.luau"),
         &PreprocessHost,
     )
     .unwrap();
@@ -647,15 +647,15 @@ fn hover_lines_cover_registered_ops() {
     assert_eq!(hovered, registered);
 }
 
-/// Прелюдия и все .luau-скрипты `src/scripts` (кроме `defs.d.luau` —
-/// это definitions, не скрипт) и `src/scripts/tests` проходят тайпчек
+/// Прелюдия и все .luau-скрипты `src/script/luau` (кроме `defs.d.luau` —
+/// это definitions, не скрипт) и `luau/tests` проходят тайпчек
 /// против [`SCRIPT_DEFS`]: каталоги сканируются, ручного списка нет —
 /// новый .luau попадает в проверку автоматически. Скрипты кастомных
-/// хостов (`host.mark`, `host.double`) живут в `scripts/tests/custom_hosts`:
+/// хостов (`host.mark`, `host.double`) живут в `luau/tests/custom_hosts`:
 /// их функции вне defs по построению.
 #[test]
 fn embedded_scripts_typecheck() {
-    let base = concat!(env!("CARGO_MANIFEST_DIR"), "/src/scripts");
+    let base = concat!(env!("CARGO_MANIFEST_DIR"), "/src/script/luau");
     let base = std::path::Path::new(base);
     let mut scripts: Vec<(String, String)> = std::fs::read_dir(base)
         .unwrap()

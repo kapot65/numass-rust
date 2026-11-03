@@ -15,7 +15,7 @@ use crate::preprocess::{ProcessedFrame, ProcessedPoint, StaticPointParams};
 /// Прелюдия: синхронизация таблицы-снимка и скрытого буфера канала.
 ///
 /// Обоснование Luau-стороны (JIT циклов `buffer.*`) — в шапке файла.
-const PRELUDE: &str = include_str!("../scripts/prelude.luau");
+const PRELUDE: &str = include_str!("luau/prelude.luau");
 
 /// Канал одного кадра: таблицы и скрытый буфер, переиспользуемые между кадрами.
 ///
