@@ -139,14 +139,27 @@ pub fn run_script_worker() {
     let on_message = Closure::wrap(Box::new(move |event: MessageEvent| {
         let bytes = event.data().unchecked_into::<js_sys::Uint8Array>().to_vec();
         let Ok(task) = rmp_serde::from_slice::<ScriptTask>(&bytes) else {
-            return; // битая задача: в протоколе это ошибка транспорта, не скрипта
+            // Битая задача — ошибка транспорта, не скрипта; воркер остаётся жив.
+            web_sys::console::error_1(&JsValue::from_str(&format!(
+                "script-worker: undecodable ScriptTask ({} bytes)",
+                bytes.len()
+            )));
+            return;
         };
         let reply = dispatch(task);
         // Именованная карта, не массив: поля со `skip_serializing_if`
         // (цвет, стиль) иначе сдвигают массив, и декодер читает `y`
         // как вариант enum. Браузер такой ответ молча выбрасывает.
-        if let Ok(payload) = rmp_serde::to_vec_named(&reply) {
-            let _ = scope_for_post.post_message(&js_sys::Uint8Array::from(&payload[..]));
+        match rmp_serde::to_vec_named(&reply) {
+            Ok(payload) => {
+                let _ = scope_for_post.post_message(&js_sys::Uint8Array::from(&payload[..]));
+            }
+            Err(err) => {
+                // Без ответа задача в главном модуле висит вечно.
+                web_sys::console::error_1(&JsValue::from_str(&format!(
+                    "script-worker: reply serialization failed: {err}"
+                )));
+            }
         }
     }) as Box<dyn FnMut(MessageEvent)>);
     scope.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
@@ -404,6 +417,12 @@ fn spawn_worker() -> Worker {
         with_state(|state| {
             let bytes = data.unchecked_into::<js_sys::Uint8Array>().to_vec();
             let Ok(reply) = rmp_serde::from_slice::<ScriptReply>(&bytes) else {
+                // Битый ответ не закрывает промис задачи — вечный спиннер;
+                // без лога ошибка transport-слоя была бы совсем невидимой.
+                web_sys::console::error_1(&JsValue::from_str(&format!(
+                    "script-worker: undecodable reply ({} bytes)",
+                    bytes.len()
+                )));
                 return;
             };
             if let Some(resolve) = state.pending.remove(&reply.id) {
