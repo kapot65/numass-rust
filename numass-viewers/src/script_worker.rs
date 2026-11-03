@@ -28,9 +28,12 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(target_arch = "wasm32")]
+use numass_processing::preprocess::ProcessedFrame;
 use numass_processing::{
+    debug_trace::DebugTrace,
     error::PipelineError,
-    preprocess::{PreprocessStep, ProcessedPoint, StaticPointParams},
+    preprocess::{PreprocessStep, ProcessedPoint, StaticPointParams, apply_frame_traced},
     types::NumassWaveformsFast,
 };
 
@@ -55,6 +58,9 @@ pub(crate) struct ScriptTask {
     pub(crate) frames: BTreeMap<u64, BTreeMap<u8, Vec<i16>>>,
     /// Параметры точки для глобала `static_params`.
     pub(crate) point: Option<StaticPointParams>,
+    /// След одного кадра. Пакетный прогон точки след не ведёт.
+    #[serde(default)]
+    pub(crate) trace: bool,
 }
 
 /// Ответ worker'а. `Err` — полнотекстовая ошибка шага.
@@ -62,6 +68,9 @@ pub(crate) struct ScriptTask {
 pub(crate) struct ScriptReply {
     pub(crate) id: u64,
     pub(crate) result: Result<ProcessedPoint, String>,
+    /// Заполнен только при [`ScriptTask::trace`]: след этого одного кадра.
+    #[serde(default)]
+    pub(crate) trace: Option<DebugTrace>,
 }
 
 /// Исполнить цепочку шагов, включая скриптовый шаг.
@@ -97,6 +106,7 @@ pub(crate) async fn apply_waveforms_with(
             // Копия кадров (в FAST-виде отсчеты заимствованы из точки).
             frames: waveforms.iter().map(copy_frame).collect(),
             point: point.cloned(),
+            trace: false,
         };
         let request = rmp_serde::to_vec(&task).expect("ScriptTask serialization");
         let reply_bytes = await_reply(task.id, &request).await;
@@ -132,8 +142,10 @@ pub fn run_script_worker() {
             return; // битая задача: в протоколе это ошибка транспорта, не скрипта
         };
         let reply = dispatch(task);
-        // Ok: ответ уходит; Err-serialization невозможен и не ожидается.
-        if let Ok(payload) = rmp_serde::to_vec(&reply) {
+        // Именованная карта, не массив: поля со `skip_serializing_if`
+        // (цвет, стиль) иначе сдвигают массив, и декодер читает `y`
+        // как вариант enum. Браузер такой ответ молча выбрасывает.
+        if let Ok(payload) = rmp_serde::to_vec_named(&reply) {
             let _ = scope_for_post.post_message(&js_sys::Uint8Array::from(&payload[..]));
         }
     }) as Box<dyn FnMut(MessageEvent)>);
@@ -161,6 +173,7 @@ pub(crate) fn dispatch(task: ScriptTask) -> ScriptReply {
             return ScriptReply {
                 id: task.id,
                 result: Err(format!("preprocess script: {diagnostics}")),
+                trace: None,
             };
         }
     }
@@ -180,6 +193,37 @@ pub(crate) fn dispatch(task: ScriptTask) -> ScriptReply {
         })
         .collect();
 
+    // След — один кадр. Несколько кадров в один DebugTrace не пишутся.
+    if task.trace {
+        let Some((_, frame)) = waveforms.iter().next() else {
+            return ScriptReply {
+                id: task.id,
+                result: Err("trace requested for an empty point".to_owned()),
+                trace: None,
+            };
+        };
+        if waveforms.len() != 1 {
+            return ScriptReply {
+                id: task.id,
+                result: Err("trace requested for more than one frame".to_owned()),
+                trace: None,
+            };
+        }
+        let mut trace = DebugTrace::default();
+        return match apply_frame_traced(frame, &task.steps, Some(&mut trace)) {
+            Ok(processed) => ScriptReply {
+                id: task.id,
+                result: Ok(BTreeMap::from([(0, processed)])),
+                trace: Some(trace),
+            },
+            Err(err) => ScriptReply {
+                id: task.id,
+                result: Err(err.to_string()),
+                trace: None,
+            },
+        };
+    }
+
     match numass_processing::preprocess::apply_waveforms_with(
         &waveforms,
         &task.steps,
@@ -188,12 +232,51 @@ pub(crate) fn dispatch(task: ScriptTask) -> ScriptReply {
         Ok(processed) => ScriptReply {
             id: task.id,
             result: Ok(processed),
+            trace: None,
         },
         Err(err) => ScriptReply {
             id: task.id,
             result: Err(err.to_string()),
+            trace: None,
         },
     }
+}
+
+/// Один кадр со следом скрипта, в воркере.
+///
+/// Натив вьюер зовёт `apply_frame_traced` напрямую: ждать воркер там нечего.
+/// wasm без скриптового шага тоже считается локально — Lua-throw нечему случиться.
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn apply_open_frame(
+    frame: &BTreeMap<u8, Vec<i16>>,
+    steps: &[PreprocessStep],
+) -> Result<(ProcessedFrame, DebugTrace), PipelineError> {
+    if !steps
+        .iter()
+        .any(|step| matches!(step, PreprocessStep::Script { .. }))
+    {
+        let fast = frame
+            .iter()
+            .map(|(channel, samples)| (*channel, samples.as_slice()))
+            .collect();
+        return Ok((
+            numass_processing::preprocess::apply_frame(&fast, steps)?,
+            DebugTrace::default(),
+        ));
+    }
+    let task = ScriptTask {
+        id: reserve_id(),
+        steps: steps.to_vec(),
+        frames: BTreeMap::from([(0, frame.clone())]),
+        point: None,
+        trace: true,
+    };
+    let request = rmp_serde::to_vec(&task).expect("ScriptTask serialization");
+    let reply_bytes = await_reply(task.id, &request).await;
+    let reply: ScriptReply = rmp_serde::from_slice(&reply_bytes).expect("ScriptReply decoding");
+    let processed = reply.result.map_err(PipelineError::Data)?;
+    let trace = reply.trace.unwrap_or_default();
+    Ok((processed.into_values().next().unwrap_or_default(), trace))
 }
 
 // ---------------------------------------------------------------------------
@@ -256,9 +339,10 @@ fn fail_worker(state: &mut ScriptWorkerState, message: &str) {
         .collect::<Vec<_>>();
     state.pending.clear();
     for (id, resolve) in dying {
-        let payload = rmp_serde::to_vec(&ScriptReply {
+        let payload = rmp_serde::to_vec_named(&ScriptReply {
             id,
             result: Err(message.to_owned()),
+            trace: None,
         })
         .expect("failure reply serialization");
         let payload = js_sys::Uint8Array::from(&payload[..]);
@@ -404,6 +488,7 @@ mod tests {
             }],
             frames: BTreeMap::from([(0, BTreeMap::from([(1, vec![0i16, 1, 2, 3])]))]),
             point: None,
+            trace: false,
         };
 
         let reply = dispatch(task);
@@ -423,6 +508,7 @@ mod tests {
             }],
             frames: BTreeMap::from([(0, BTreeMap::from([(0, vec![0i16, 1, 2, 3])]))]),
             point: None,
+            trace: false,
         };
 
         let reply = dispatch(task);
@@ -430,5 +516,64 @@ mod tests {
             panic!("type error must produce Err reply");
         };
         assert!(text.contains("preprocess script:"), "{text}");
+    }
+
+    /// След — один кадр: `trace: true` возвращает его рядом с обработанным кадром.
+    #[test]
+    fn dispatch_trace_returns_one_frame() {
+        let task = ScriptTask {
+            id: 3,
+            steps: vec![PreprocessStep::Script {
+                source: "return function(frame, trace) host.log(trace, { message = 'open' }) end"
+                    .into(),
+            }],
+            frames: BTreeMap::from([(5, BTreeMap::from([(0, vec![1i16, 2])]))]),
+            point: None,
+            trace: true,
+        };
+
+        let reply = dispatch(task);
+        assert!(reply.result.is_ok());
+        let trace = reply.trace.expect("trace of the open frame");
+        assert_eq!(trace.stdout.unwrap()[0].message, "open");
+    }
+
+    /// След с горизонталью переживает MessagePack: иначе web-вьюер получает
+    /// ответ и молча его выбрасывает, промис не закрывается, спиннер крутится.
+    #[test]
+    fn reply_with_hline_roundtrips_messagepack() {
+        let task = ScriptTask {
+            id: 11,
+            steps: vec![PreprocessStep::Script {
+                source: include_str!("../../numass-processing/src/scripts/average.luau").into(),
+            }],
+            frames: BTreeMap::from([(0, BTreeMap::from([(0, vec![100i16; 40])]))]),
+            point: None,
+            trace: true,
+        };
+
+        let reply = dispatch(task);
+        let bytes = rmp_serde::to_vec_named(&reply).expect("reply serializes");
+        let decoded: ScriptReply = rmp_serde::from_slice(&bytes).expect("reply decodes");
+        assert_eq!(decoded.trace.unwrap().hlines.unwrap()[0].y, 100.0);
+    }
+
+    /// Несколько кадров в один след не пишутся: это ошибка вызывающего.
+    #[test]
+    fn dispatch_trace_rejects_several_frames() {
+        let frame = BTreeMap::from([(0, vec![1i16])]);
+        let task = ScriptTask {
+            id: 4,
+            steps: vec![],
+            frames: BTreeMap::from([(0, frame.clone()), (1, frame)]),
+            point: None,
+            trace: true,
+        };
+
+        let reply = dispatch(task);
+        let Err(text) = reply.result else {
+            panic!("several frames must not share one trace")
+        };
+        assert!(text.contains("more than one frame"), "{text}");
     }
 }

@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, mem, ops::Range, path::PathBuf, sync::Arc};
 
 use egui::{Visuals, mutex::Mutex};
-use egui_plot::{Legend, PlotUi};
+use egui_plot::Legend;
 
 use numass_processing::{
     debug_egui::draw_egui,
@@ -9,7 +9,8 @@ use numass_processing::{
     numass::protos::rsb_event,
     postprocess::{PostProcessParams, post_process_frame},
     preprocess::{
-        PreprocessParams, PreprocessStep, ProcessedPoint, extract_waveforms, frame_to_waveform,
+        PreprocessParams, PreprocessStep, ProcessedFrame, ProcessedPoint, apply_frame_traced,
+        extract_waveforms, frame_to_waveform,
     },
     process::{ProcessParams, convert_to_kev, extract_frame},
     storage::load_point,
@@ -51,6 +52,35 @@ pub struct FilteredViewer {
     error: Arc<Mutex<Option<String>>>,
     /// Пока идёт репроцесс, повторные клики по apply игнорируются.
     reprocess_running: Arc<Mutex<bool>>,
+    /// След открытого кадра. Хранится один: смена кадра или шагов сбрасывает его.
+    /// Пока воркер считает кадр, график — индикатор загрузки.
+    /// Натив считает кадр сразу, слот ему не нужен.
+    #[cfg(target_arch = "wasm32")]
+    open: Arc<Mutex<OpenSlot>>,
+}
+
+/// Прогон одного открытого кадра со следом скрипта. Только wasm: там скрипт
+/// считается в воркере, и ответ приходит позже отрисовки.
+#[cfg(target_arch = "wasm32")]
+struct OpenSlot {
+    /// Время кадра и шаги, для которых запущен или уже готов прогон.
+    key: Option<(u64, Vec<PreprocessStep>)>,
+    /// Растёт при каждом новом запросе: ответ на старый запрос отбрасывается.
+    generation: u64,
+    pending: bool,
+    ready: Option<Result<(ProcessedFrame, DebugTrace), String>>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Default for OpenSlot {
+    fn default() -> Self {
+        Self {
+            key: None,
+            generation: 0,
+            pending: false,
+            ready: None,
+        }
+    }
 }
 
 impl FilteredViewer {
@@ -77,6 +107,8 @@ impl FilteredViewer {
                     current: 0,
                     error: Arc::new(Mutex::new(Some(err.to_string()))),
                     reprocess_running: Arc::new(Mutex::new(false)),
+                    #[cfg(target_arch = "wasm32")]
+                    open: Arc::new(Mutex::new(OpenSlot::default())),
                 };
             }
         };
@@ -93,6 +125,8 @@ impl FilteredViewer {
             current: 0,
             error: Arc::new(Mutex::new(None)),
             reprocess_running: Arc::new(Mutex::new(false)),
+            #[cfg(target_arch = "wasm32")]
+            open: Arc::new(Mutex::new(OpenSlot::default())),
         };
 
         // Первый прогон здесь и синхронизован await'ом: вьюер появится после
@@ -246,54 +280,124 @@ impl FilteredViewer {
         frame
     }
 
-    /// Отрисовка кадра + событий. Ошибка пайплайна (скрипт/данные) возвращается
-    /// текстом: `ui()` показывает её банером вместо паники.
-    fn plot_processed_frame(&self, plot_ui: &mut PlotUi<'_>, time: u64) -> Option<String> {
-        let frame = self.frame_at(time);
-        let processed = self.processed.lock();
-        // Репроцесс забирает слот до нового расчёта: индекс мог ещё указывать
-        // на кадр, которого в карте уже нет.
-        let Some(processed) = processed.get(&time) else {
-            return None;
-        };
+    /// Открытый кадр со следом скрипта.
+    ///
+    /// `Ok(None)` — воркер ещё считает, график заменяется индикатором загрузки.
+    /// Натив считает кадр сразу: индикатора нет. wasm без скриптового шага тоже
+    /// считает сразу — Lua-throw там нечему случиться.
+    fn open_frame(
+        &self,
+        time: u64,
+        ctx: &eframe::egui::Context,
+    ) -> Result<Option<(ProcessedFrame, DebugTrace)>, String> {
+        let steps = self.preprocess_params.steps.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = ctx;
+            let frame = self.frame_at(time);
+            let mut trace = DebugTrace::default();
+            let processed = apply_frame_traced(&frame, &steps, Some(&mut trace))
+                .map_err(|err| err.to_string())?;
+            return Ok(Some((processed, trace)));
+        }
 
-        let mut trace = DebugTrace::default();
-        trace_raw_frame(&frame, &mut trace);
-        trace_processed_frame(processed, &mut trace);
-
-        let pipeline_result =
-            extract_frame(processed, &frame, &self.process.algorithm, Some(&mut trace));
-        let pipeline_result = pipeline_result
-            .and_then(|events| post_process_frame(events, &self.postprocess, Some(&mut trace)));
-        draw_egui(&trace, plot_ui);
-        let mut events = match pipeline_result {
-            Ok(events) => events,
-            Err(err) => return Some(err.to_string()),
-        };
-
-        let mut kev_error = None;
-        if self.process.convert_to_kev {
-            events.iter_mut().for_each(|(_, event)| {
-                if kev_error.is_some() {
-                    return;
+        #[cfg(target_arch = "wasm32")]
+        {
+            if !steps
+                .iter()
+                .any(|step| matches!(step, PreprocessStep::Script { .. }))
+            {
+                let frame = self.frame_at(time);
+                let processed =
+                    apply_frame_traced(&frame, &steps, None).map_err(|err| err.to_string())?;
+                return Ok(Some((processed, DebugTrace::default())));
+            }
+            let mut slot = self.open.lock();
+            if slot.key.as_ref() == Some(&(time, steps.clone())) {
+                if let Some(ready) = slot.ready.clone() {
+                    return ready.map(Some);
                 }
+                // Ответ на прошлый кадр пришёл после смены: запрос повторяется.
+                if slot.pending {
+                    return Ok(None);
+                }
+            }
+            slot.generation += 1;
+            let generation = slot.generation;
+            slot.key = Some((time, steps.clone()));
+            slot.ready = None;
+            slot.pending = true;
+            drop(slot);
+
+            let frame = self
+                .frame_at(time)
+                .into_iter()
+                .map(|(channel, samples)| (channel, samples.to_vec()))
+                .collect();
+            let open = Arc::clone(&self.open);
+            let ctx = ctx.clone();
+            spawn(async move {
+                let reply = crate::script_worker::apply_open_frame(&frame, &steps).await;
+                let mut slot = open.lock();
+                slot.pending = false;
+                // Кадр сменился, пока считали: этот ответ уже не нужен.
+                if slot.generation == generation {
+                    slot.ready = Some(reply.map_err(|err| err.to_string()));
+                    ctx.request_repaint();
+                }
+            });
+            Ok(None)
+        }
+    }
+
+    /// Что показать вместо графика открытого кадра.
+    fn plot_of(&self, time: u64, ui: &mut eframe::egui::Ui) -> PlotOf {
+        // След открытого кадра. Loading — воркер считает. Ошибка живёт один
+        // кадр и рисуется на месте графика, не баннером над слайдером.
+        let open = match self.open_frame(time, ui.ctx()) {
+            Ok(open) => open,
+            Err(err) => return PlotOf::Message(err),
+        };
+        let Some((processed, mut trace)) = open else {
+            return PlotOf::Loading;
+        };
+        if let Err(err) = self.trace_open_frame(time, &processed, &mut trace) {
+            return PlotOf::Message(err);
+        }
+        PlotOf::Ready(trace)
+    }
+
+    /// Собирает след открытого кадра. Ошибка — текст на месте графика,
+    /// не баннер: при ошибке рисовать нечего, а после исправления текст уходит сам.
+    fn trace_open_frame(
+        &self,
+        time: u64,
+        processed: &ProcessedFrame,
+        trace: &mut DebugTrace,
+    ) -> Result<(), String> {
+        let frame = self.frame_at(time);
+
+        trace_raw_frame(&frame, trace);
+        trace_processed_frame(processed, trace);
+
+        let mut events = extract_frame(processed, &frame, &self.process.algorithm, Some(trace))
+            .and_then(|events| post_process_frame(events, &self.postprocess, Some(trace)))
+            .map_err(|err| err.to_string())?;
+
+        if self.process.convert_to_kev {
+            for (_, event) in &mut events {
                 if let FrameEvent::Event {
                     channel: ch_id,
                     amplitude,
                     ..
                 } = event
                 {
-                    *amplitude = match convert_to_kev(amplitude, *ch_id, &self.process.algorithm) {
-                        Ok(value) => value,
-                        Err(err) => {
-                            kev_error = Some(err.to_string());
-                            return;
-                        }
-                    };
+                    *amplitude = convert_to_kev(amplitude, *ch_id, &self.process.algorithm)
+                        .map_err(|err| err.to_string())?;
                 }
-            });
+            }
         }
-        kev_error
+        Ok(())
     }
 
     fn inc(&mut self) {
@@ -310,6 +414,28 @@ impl FilteredViewer {
             self.current -= 1
         }
     }
+}
+
+/// Состояние области графика открытого кадра.
+enum PlotOf {
+    /// Воркер ещё считает кадр.
+    Loading,
+    /// Ошибка пайплайна. Живёт один кадр: следующий удачный проход её не рисует.
+    Message(String),
+    /// След готов к отрисовке.
+    Ready(DebugTrace),
+}
+
+/// Текст ошибки на месте графика. Моноширинный, как диагностика скрипта.
+fn plot_message(ui: &mut eframe::egui::Ui, message: String) {
+    ui.centered_and_justified(|ui| {
+        ui.label(
+            egui::RichText::new(message)
+                .small()
+                .monospace()
+                .color(ui.visuals().error_fg_color),
+        );
+    });
 }
 
 impl eframe::App for FilteredViewer {
@@ -416,39 +542,50 @@ impl eframe::App for FilteredViewer {
             });
 
             eframe::egui::CentralPanel::default().show(ui, |ui| {
-                let mut plot_error = None;
                 let plot_response = if let Some(indexes) = self.indexes.lock().as_ref() {
-                    let legend = if self.raw_hidden_seeded {
-                        Legend::default()
+                    if indexes.is_empty() {
+                        None
                     } else {
-                        self.raw_hidden_seeded = true;
-                        Legend::default()
-                            .hidden_items((0..7).map(|ch| egui::Id::new(format!("ch #{}", ch + 1))))
-                    };
-
-                    Some(
-                        egui_plot::Plot::new("waveforms")
-                            .legend(legend)
-                            .x_axis_label("Time")
-                            .y_axis_label("Amplitude")
-                            .x_axis_formatter(|mark, _| format_time(nanoseconds(mark.value)))
-                            .label_formatter(waveform_hover_label)
-                            .show(ui, |plot_ui| {
-                                if indexes.is_empty() {
-                                    return;
-                                }
-
-                                let position = indexes[self.current];
-                                plot_error = self.plot_processed_frame(plot_ui, position);
-                            }),
-                    )
+                        let position = indexes[self.current];
+                        // След открытого кадра. None — воркер считает, график
+                        // заменяется индикатором загрузки. Ошибка живёт один кадр:
+                        // на его месте, не в баннере над слайдером.
+                        match self.plot_of(position, ui) {
+                            PlotOf::Loading => {
+                                ui.spinner();
+                                None
+                            }
+                            PlotOf::Message(err) => {
+                                plot_message(ui, err);
+                                None
+                            }
+                            PlotOf::Ready(trace) => {
+                                let legend = if self.raw_hidden_seeded {
+                                    Legend::default()
+                                } else {
+                                    self.raw_hidden_seeded = true;
+                                    Legend::default().hidden_items(
+                                        (0..7).map(|ch| egui::Id::new(format!("ch #{}", ch + 1))),
+                                    )
+                                };
+                                Some(
+                                    egui_plot::Plot::new("waveforms")
+                                        .legend(legend)
+                                        .x_axis_label("Time")
+                                        .y_axis_label("Amplitude")
+                                        .x_axis_formatter(|mark, _| {
+                                            format_time(nanoseconds(mark.value))
+                                        })
+                                        .label_formatter(waveform_hover_label)
+                                        .show(ui, |plot_ui| draw_egui(&trace, plot_ui)),
+                                )
+                            }
+                        }
+                    }
                 } else {
                     ui.spinner();
                     None
                 };
-                if let Some(error) = plot_error {
-                    *self.error.lock() = Some(error);
-                }
 
                 // Стрелки листания — только при наведении на слайдер позиции
                 // или график (см. crate::arrow_nav_on_hover).

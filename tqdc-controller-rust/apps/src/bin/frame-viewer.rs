@@ -11,7 +11,7 @@ use egui_plot::{Legend, Plot};
 use numass_processing::debug_egui::draw_egui;
 use numass_processing::debug_trace::{DebugTrace, trace_processed_frame};
 use numass_processing::histogram::{HistogramParams, PointHistogram};
-use numass_processing::preprocess::{PreprocessParams, apply_frame};
+use numass_processing::preprocess::{PreprocessParams, apply_frame, apply_frame_traced};
 use numass_processing::process::{Algorithm, ProcessParams, extract_frame};
 use numass_processing::types::{
     FrameEvent, NumassFrame, NumassFrameFast, ProcessedWaveform, nanoseconds,
@@ -567,8 +567,11 @@ impl eframe::App for MyEguiApp {
                             // GUI, но скрипт-шаг здесь не редактируется (tqdc-вьювер);
                             // ошибка скрипта/данных — паника, как раньше.
                             // TODO: показать в UI, когда скрипт-шаг появится здесь.
-                            let processed = apply_frame(&frame_fast, &steps).expect("preprocess");
                             let mut trace = DebugTrace::default();
+                            // След — этот один кадр, пересчитывается на каждую отрисовку.
+                            let processed =
+                                apply_frame_traced(&frame_fast, &steps, Some(&mut trace))
+                                    .expect("preprocess");
                             trace_processed_frame(&processed, &mut trace);
                             extract_frame(&processed, &frame_fast, &algorithm, Some(&mut trace))
                                 .expect("process");
