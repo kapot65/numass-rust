@@ -102,7 +102,7 @@ fn step_title(step: &PreprocessStep) -> &'static str {
 }
 
 /// Подсказка шага Script: статический каркас + host-строки из реестра
-/// операций script.rs (`host_hover_lines`) — список функций не
+/// операций script/host.rs (`host_hover_lines`) — список функций не
 /// дублируется руками. Собирается один раз.
 fn script_step_hint() -> &'static str {
     static HINT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
