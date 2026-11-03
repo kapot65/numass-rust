@@ -20,15 +20,9 @@ pub(super) fn channel_samples(body: &Table) -> Result<Vec<f32>, ScriptError> {
     Ok(f32_from_bytes(&buffer.to_vec()))
 }
 
-/// Записывает `samples` в скрытый буфер канала и обновляет таблицу-снимок.
-///
-/// Буфер пересоздаётся, если длина изменилась. Снимок обновляется всегда,
-/// так что скрипт сразу читает новые значения обычным синтаксисом.
-pub(super) fn set_channel_samples(
-    lua: &Lua,
-    body: &Table,
-    samples: &[f32],
-) -> Result<(), ScriptError> {
+/// Записывает `samples` в скрытый буфер канала. Буфер пересоздаётся, если
+/// длина изменилась.
+pub(super) fn write_buffer(lua: &Lua, body: &Table, samples: &[f32]) -> Result<(), ScriptError> {
     let bytes = f32_to_bytes(samples);
     let mut buffer: Buffer = body.raw_get(BUFFER_KEY)?;
     if buffer.len() != bytes.len() {
@@ -36,6 +30,17 @@ pub(super) fn set_channel_samples(
         body.raw_set(BUFFER_KEY, buffer.clone())?;
     }
     buffer.write_bytes(0, &bytes);
+    Ok(())
+}
+
+/// Записывает `samples` в скрытый буфер канала и обновляет таблицу-снимок:
+/// скрипт сразу читает новые значения обычным синтаксисом.
+pub(super) fn set_channel_samples(
+    lua: &Lua,
+    body: &Table,
+    samples: &[f32],
+) -> Result<(), ScriptError> {
+    write_buffer(lua, body, samples)?;
 
     let snap: Function = lua.globals().raw_get("__snap_channel")?;
     snap.call::<()>(body.clone())

@@ -33,11 +33,13 @@ pub struct PreprocessHost;
 /// `run` получает отсчёты целиком (копия скрытого буфера), скелетон
 /// «буфер → математика → буфер + снимок» общий — [`register_channel_op`].
 /// Некорректные параметры — `Err(String)` с именем и ограничением: сообщение
-/// станет runtime-ошибкой Luau. Hover-подсказка задаётся строкой в списке
-/// [`preprocess_host_ops`].
+/// станет runtime-ошибкой Luau. Hover-подсказка — `HOVER` рядом с операцией.
 trait ChannelOp {
     /// Имя в таблице `host`.
     const NAME: &'static str;
+    /// Hover-подсказка редактора: сигнатура и назначение.
+    #[cfg(any(feature = "egui", test))]
+    const HOVER: &'static str;
     /// Параметры после канала: кортеж `u16` (конвенция `host.fir`).
     type Args: FromLuaMulti;
     fn run(samples: &[f32], args: &Self::Args) -> Result<Vec<f32>, String>;
@@ -70,6 +72,9 @@ fn register_channel_op<Op: ChannelOp + 'static>(
 struct FirOp;
 impl ChannelOp for FirOp {
     const NAME: &'static str = "fir";
+    #[cfg(any(feature = "egui", test))]
+    const HOVER: &'static str =
+        "host.fir(channel, left, center, right) — FIR, аналог PreprocessStep::Fir";
     type Args = (u16, u16, u16);
     fn run(samples: &[f32], &(left, center, right): &Self::Args) -> Result<Vec<f32>, String> {
         Ok(emulate_fir(
@@ -90,6 +95,8 @@ impl ChannelOp for FirOp {
 struct LpfOp;
 impl ChannelOp for LpfOp {
     const NAME: &'static str = "lpf";
+    #[cfg(any(feature = "egui", test))]
+    const HOVER: &'static str = "host.lpf(channel, width) — скользящее среднее (низкие частоты)";
     type Args = (u16,);
     fn run(samples: &[f32], &(width,): &Self::Args) -> Result<Vec<f32>, String> {
         Ok(moving_average(samples, usize::from(width)))
@@ -105,6 +112,9 @@ impl ChannelOp for LpfOp {
 struct HpfOp;
 impl ChannelOp for HpfOp {
     const NAME: &'static str = "hpf";
+    #[cfg(any(feature = "egui", test))]
+    const HOVER: &'static str =
+        "host.hpf(channel, width) — вычитает локальное среднее (высокие частоты, width >= 3)";
     type Args = (u16,);
     fn run(samples: &[f32], &(width,): &Self::Args) -> Result<Vec<f32>, String> {
         high_pass(samples, usize::from(width))
@@ -140,7 +150,7 @@ fn register_remove(lua: &Lua, host: &Table) -> Result<(), ScriptError> {
 /// невозможен. Операция вне схемы «канал → канал» (например, FFT со
 /// спектром на выходе) регистрируется в `install` вручную через `host.set`.
 macro_rules! preprocess_host_ops {
-    ($($op:ident => $hover:literal),* $(,)?) => {
+    ($($op:ident),* $(,)?) => {
         impl ScriptHost for PreprocessHost {
             fn install(&self, lua: &Lua, host: &Table) -> Result<(), ScriptError> {
                 $( register_channel_op::<$op>(lua, host)?; )*
@@ -155,7 +165,7 @@ macro_rules! preprocess_host_ops {
         #[cfg(any(feature = "egui", test))]
         pub(crate) fn host_hover_lines() -> &'static [&'static str] {
             &[
-                $($hover,)*
+                $($op::HOVER,)*
                 "host.remove(frame, id) — убрать канал из кадра (то же, что frame[id] = nil)",
                 "host.curve(trace, curve) — кривая в отладочный след; nil ничего не пишет",
                 "host.hline(trace, line) — горизонталь в след",
@@ -166,8 +176,4 @@ macro_rules! preprocess_host_ops {
         }
     };
 }
-preprocess_host_ops! {
-    FirOp => "host.fir(channel, left, center, right) — FIR, аналог PreprocessStep::Fir",
-    LpfOp => "host.lpf(channel, width) — скользящее среднее (низкие частоты)",
-    HpfOp => "host.hpf(channel, width) — вычитает локальное среднее (высокие частоты, width >= 3)",
-}
+preprocess_host_ops!(FirOp, LpfOp, HpfOp);

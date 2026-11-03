@@ -7,7 +7,7 @@ use ulua::rt::LuaSerdeExt;
 use ulua::{Buffer, Compiler, Function, IntoLua, Lua, Table};
 
 use super::ScriptError;
-use super::buffer::{BUFFER_KEY, f32_from_bytes, f32_to_bytes};
+use super::buffer::{BUFFER_KEY, f32_from_bytes, write_buffer};
 use super::host::ScriptHost;
 use crate::debug_trace::DebugTrace;
 use crate::preprocess::{ProcessedFrame, ProcessedPoint, StaticPointParams};
@@ -199,16 +199,7 @@ impl ScriptRuntime {
             slot.body.raw_set("delay", channel.delay)?;
             // Буфер живёт в теле канала: host-функции могут заменить его
             // (например, `host.fir` укорачивает сигнал).
-            let mut buffer: Buffer = slot.body.raw_get(BUFFER_KEY)?;
-            // Длина кадра изменилась между точками: буфер выделяется заново.
-            if buffer.len() != channel.samples.len() * 4 {
-                let fresh = self
-                    .lua
-                    .create_buffer_with_capacity(channel.samples.len() * 4)?;
-                slot.body.raw_set(BUFFER_KEY, fresh.clone())?;
-                buffer = fresh;
-            }
-            buffer.write_bytes(0, &f32_to_bytes(&channel.samples));
+            write_buffer(&self.lua, &slot.body, &channel.samples)?;
 
             // Буфер -> таблица-снимок: скрипт видит обычную таблицу.
             self.snap.call::<()>((slot.body.clone(),))?;

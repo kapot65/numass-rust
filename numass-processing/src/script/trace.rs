@@ -1,28 +1,58 @@
 //! Писатели следа: регистрация `host.curve`/`hline`/`vline`/`markers`/`log`.
 
-use ulua::{Lua, Table};
+use ulua::{Function, Lua, Table};
 
 use super::ScriptError;
 use super::fields::{
     field_bool, field_channel, field_color, field_marker, field_points, field_string, field_style,
     require_number,
 };
-use crate::debug_trace::{TraceColor, TraceStyle};
 
-type LineFields = (
-    Option<String>,
-    Option<u8>,
-    Option<TraceStyle>,
-    Option<TraceColor>,
-);
+/// Общие поля спецификации следа: `name`, `channel`, `style`, `color`.
+fn check_shared(spec: &Table, name: &str) -> Result<(), ScriptError> {
+    field_string(spec, "name")?;
+    field_channel(spec, name)?;
+    field_style(spec, name)?;
+    field_color(spec, name)?;
+    Ok(())
+}
 
-fn shared(spec: &Table, name: &str) -> Result<LineFields, ScriptError> {
-    Ok((
-        field_string(spec, "name")?,
-        field_channel(spec, name)?,
-        field_style(spec, name)?,
-        field_color(spec, name)?,
-    ))
+/// Валидация спецификаций: только проверка, значения не читаются.
+fn check_curve_spec(spec: &Table, name: &str) -> Result<(), ScriptError> {
+    check_shared(spec, name)?;
+    field_points(spec, name)?;
+    Ok(())
+}
+
+fn check_hline_spec(spec: &Table, name: &str) -> Result<(), ScriptError> {
+    check_shared(spec, name)?;
+    require_number(spec, name, "y")?;
+    Ok(())
+}
+
+fn check_vline_spec(spec: &Table, name: &str) -> Result<(), ScriptError> {
+    check_shared(spec, name)?;
+    require_number(spec, name, "x")?;
+    Ok(())
+}
+
+fn check_markers_spec(spec: &Table, name: &str) -> Result<(), ScriptError> {
+    field_channel(spec, name)?;
+    field_marker(spec, name)?;
+    field_bool(spec, "filled")?;
+    field_color(spec, name)?;
+    field_points(spec, name)?;
+    Ok(())
+}
+
+fn check_log_spec(spec: &Table, name: &str) -> Result<(), ScriptError> {
+    if field_string(spec, "message")?.is_none() {
+        return Err(ScriptError::RuntimeError(format!(
+            "{name}: missing field `message`"
+        )));
+    }
+    field_string(spec, "timestamp")?;
+    Ok(())
 }
 
 /// Дописывает элемент в массив поля следа. Поле создаётся, если его ещё нет.
@@ -48,57 +78,44 @@ fn append(lua: &Lua, trace: Option<&Table>, field: &str, value: Table) -> Result
     list.push(value)
 }
 
+/// Собирает писателя: валидация спецификации и дописывание её в след.
+///
+/// Спецификация кладётся проверенной таблицей, не через serde: serde
+/// внутри колбэка заново входит в VM (подробно у [`append`]).
+fn trace_writer(
+    lua: &Lua,
+    field: &'static str,
+    name: &'static str,
+    validate: fn(&Table, &str) -> Result<(), ScriptError>,
+) -> Result<Function, ScriptError> {
+    lua.create_function(move |lua, (trace, spec): (Option<Table>, Table)| {
+        validate(&spec, name)?;
+        append(lua, trace.as_ref(), field, spec)
+    })
+}
+
 /// Писатели следа. Каждый принимает ту же таблицу, что пришла вторым
 /// аргументом скрипта, либо `nil`.
 pub(super) fn register_trace(lua: &Lua, host: &Table) -> Result<(), ScriptError> {
     host.set(
         "curve",
-        lua.create_function(|lua, (trace, spec): (Option<Table>, Table)| {
-            let _ = shared(&spec, "host.curve")?;
-            let _ = field_points(&spec, "host.curve")?;
-            // Проверенная таблица, не сериализованная структура: serde внутри
-            // колбэка снова входит в VM.
-            append(lua, trace.as_ref(), "curves", spec)
-        })?,
+        trace_writer(lua, "curves", "host.curve", check_curve_spec)?,
     )?;
     host.set(
         "hline",
-        lua.create_function(|lua, (trace, spec): (Option<Table>, Table)| {
-            let _ = shared(&spec, "host.hline")?;
-            let _ = require_number(&spec, "host.hline", "y")?;
-            append(lua, trace.as_ref(), "hlines", spec)
-        })?,
+        trace_writer(lua, "hlines", "host.hline", check_hline_spec)?,
     )?;
     host.set(
         "vline",
-        lua.create_function(|lua, (trace, spec): (Option<Table>, Table)| {
-            let _ = shared(&spec, "host.vline")?;
-            let _ = require_number(&spec, "host.vline", "x")?;
-            append(lua, trace.as_ref(), "vlines", spec)
-        })?,
+        trace_writer(lua, "vlines", "host.vline", check_vline_spec)?,
     )?;
     host.set(
         "markers",
-        lua.create_function(|lua, (trace, spec): (Option<Table>, Table)| {
-            let _ = field_channel(&spec, "host.markers")?;
-            let _ = field_marker(&spec, "host.markers")?;
-            let _ = field_bool(&spec, "filled")?;
-            let _ = field_color(&spec, "host.markers")?;
-            let _ = field_points(&spec, "host.markers")?;
-            append(lua, trace.as_ref(), "markers", spec)
-        })?,
+        trace_writer(lua, "markers", "host.markers", check_markers_spec)?,
     )?;
     host.set(
         "log",
-        lua.create_function(|lua, (trace, spec): (Option<Table>, Table)| {
-            if field_string(&spec, "message")?.is_none() {
-                return Err(ScriptError::RuntimeError(
-                    "host.log: missing field `message`".to_owned(),
-                ));
-            }
-            let _ = field_string(&spec, "timestamp")?;
-            append(lua, trace.as_ref(), "stdout", spec)
-        })?,
+        trace_writer(lua, "stdout", "host.log", check_log_spec)?,
     )?;
     Ok(())
 }
