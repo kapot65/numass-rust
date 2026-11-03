@@ -1,6 +1,8 @@
 //! Скриптовый шаг предобработки на [ulua](https://github.com/webc-site/ulua) (Luau).
 //!
 //! Скрипт получает кадр таблицей Luau и возвращает обработанные отсчёты.
+//! Канал, снятый с таблицы (`host.remove` или `frame[id] = nil`), в кадр
+//! не возвращается.
 //! Канал представлен парой: таблица-снимок `channel.samples`, с которой
 //! скрипт работает обычным синтаксисом (`samples[i]`, `#samples`), и скрытый
 //! Luau `buffer` того же канала (f32 LE). Рантайм синхронизирует их JIT-циклами
@@ -318,6 +320,27 @@ impl ChannelOp for HpfOp {
     }
 }
 
+/// `host.remove(frame, id)`: `frame[id] = nil`.
+///
+/// Прямое присваивание nil индексатору `Frame` не проходит тайпчек Luau,
+/// поэтому удаление идёт функцией. Канала с таким номером нет — runtime-ошибка,
+/// молчаливый пропуск скрыл бы опечатку номера. `read_back` видит отсутствие
+/// ключа и выкидывает канал из кадра.
+fn register_remove(lua: &Lua, host: &Table) -> Result<(), ScriptError> {
+    host.set(
+        "remove",
+        lua.create_function(|_, (frame, id): (Table, u8)| {
+            let present: ulua::Value = frame.raw_get(i64::from(id))?;
+            if present.is_nil() {
+                return Err(ScriptError::RuntimeError(format!(
+                    "host.remove: channel {id} is not in the frame"
+                )));
+            }
+            frame.raw_set(i64::from(id), ulua::Nil)
+        })?,
+    )
+}
+
 /// Реестр [`PreprocessHost`]: единственный список операций — из него
 /// генерируются `install` и hover-подсказки редактора, рассинхрон
 /// невозможен. Операция вне схемы «канал → канал» (например, FFT со
@@ -327,6 +350,8 @@ macro_rules! preprocess_host_ops {
         impl ScriptHost for PreprocessHost {
             fn install(&self, lua: &Lua, host: &Table) -> Result<(), ScriptError> {
                 $( register_channel_op::<$op>(lua, host)?; )*
+                // Вне схемы «канал → канал»: работает с кадром, не буфером отсчётов.
+                register_remove(lua, host)?;
                 Ok(())
             }
         }
@@ -334,7 +359,10 @@ macro_rules! preprocess_host_ops {
         /// Hover-строки host-функций для подсказки редактора (widgets.rs).
         #[cfg(any(feature = "egui", test))]
         pub(crate) fn host_hover_lines() -> &'static [&'static str] {
-            &[ $($hover,)* ]
+            &[
+                $($hover,)*
+                "host.remove(frame, id) — убрать канал из кадра (то же, что frame[id] = nil)",
+            ]
         }
     };
 }
@@ -350,6 +378,9 @@ preprocess_host_ops! {
 /// каждом кадре перезаписывается. `snap`/`commit` переносят значения между
 /// буфером и таблицей-снимком.
 struct ChannelScratch {
+    /// Номер канала в кадре. Слот ищется по нему, а не по позиции:
+    /// скрипт может убрать канал из середины таблицы.
+    id: u8,
     body: Table,
     samples: Table,
 }
@@ -436,7 +467,8 @@ impl ScriptRuntime {
     ///
     /// Таблица `static_params` собирается один раз на вызов. Отсчёты кадра
     /// записываются в буферы рантайма, копируются в таблицы-снимки, а после
-    /// вызова `commit` переносит правки скрипта обратно в буферы.
+    /// вызова `commit` переносит правки скрипта обратно в буферы. Канал,
+    /// удалённый из таблицы кадра, не возвращается в кадр.
     pub fn apply(
         &self,
         frames: &mut ProcessedPoint,
@@ -465,7 +497,14 @@ impl ScriptRuntime {
             )
         });
 
-        if channels.len() != frame.len() {
+        // Состав каналов, а не только число: кадр с тем же числом, но другими
+        // номерами, иначе связался бы не с тем слотом.
+        let same = channels.len() == frame.len()
+            && channels
+                .iter()
+                .zip(frame.keys())
+                .all(|(slot, id)| slot.id == *id);
+        if !same {
             channels.clear();
             table.clear()?;
             for (id, channel) in frame {
@@ -479,11 +518,17 @@ impl ScriptRuntime {
                 body.raw_set("samples", samples.clone())?;
                 body.raw_set(BUFFER_KEY, buffer.clone())?;
                 table.raw_set(i64::from(*id), body.clone())?;
-                channels.push(ChannelScratch { body, samples });
+                channels.push(ChannelScratch {
+                    id: *id,
+                    body,
+                    samples,
+                });
             }
         }
 
         for (slot, (_, channel)) in channels.iter_mut().zip(frame) {
+            // Предыдущий кадр мог убрать ключ. Слот тот же, ключ возвращается.
+            table.raw_set(i64::from(slot.id), slot.body.clone())?;
             slot.body.raw_set("delay", channel.delay)?;
             // Буфер живёт в теле канала: host-функции могут заменить его
             // (например, `host.fir` укорачивает сигнал).
@@ -506,20 +551,34 @@ impl ScriptRuntime {
 
     fn read_back(&self, frame: &mut ProcessedFrame) -> Result<(), ScriptError> {
         let scratch = self.scratch.borrow();
-        let Some((_, channels)) = scratch.as_ref() else {
+        let Some((table, channels)) = scratch.as_ref() else {
             return Ok(());
         };
-        for (slot, channel) in channels.iter().zip(frame.values_mut()) {
-            channel.delay = slot.body.raw_get::<i64>("delay")?.max(0) as usize;
+        let mut removed = Vec::new();
+        for slot in channels {
+            // Удаление — отсутствие ключа, а не позиция в векторе слотов:
+            // канал из середины кадра не сдвинет остальные.
+            let body: Option<Table> = table.raw_get(i64::from(slot.id))?;
+            let Some(body) = body else {
+                removed.push(slot.id);
+                continue;
+            };
+            let Some(channel) = frame.get_mut(&slot.id) else {
+                continue;
+            };
+            channel.delay = body.raw_get::<i64>("delay")?.max(0) as usize;
             // Таблица -> буфер: правки скрипта и host-функций попадают
             // в отсчёты кадра.
-            self.commit.call::<()>((slot.body.clone(),))?;
+            self.commit.call::<()>((body.clone(),))?;
             let len = slot.samples.raw_len();
-            let buffer: Buffer = slot.body.raw_get(BUFFER_KEY)?;
+            let buffer: Buffer = body.raw_get(BUFFER_KEY)?;
             channel.samples = f32_from_bytes(&buffer.to_vec())
                 .into_iter()
                 .take(len)
                 .collect();
+        }
+        for id in removed {
+            frame.remove(&id);
         }
         Ok(())
     }
@@ -574,6 +633,25 @@ mod tests {
             .next()
             .unwrap()
             .1)
+    }
+
+    fn two_channels() -> ProcessedFrame {
+        BTreeMap::from([
+            (
+                0u8,
+                ChannelSamples {
+                    samples: vec![1.0, 2.0],
+                    delay: 0,
+                },
+            ),
+            (
+                1,
+                ChannelSamples {
+                    samples: vec![3.0, 4.0],
+                    delay: 0,
+                },
+            ),
+        ])
     }
 
     /// Пользовательский хост регистрируется при сборке VM и доступен
@@ -770,6 +848,71 @@ mod tests {
         assert_eq!(frames[&0][&0].samples, vec![-1.0, 2.0, 3.0]);
         assert_eq!(frames[&1][&0].samples, vec![-1.0, 5.0]);
         assert_eq!(frames[&2][&0].samples, vec![-1.0, 7.0, 8.0, 9.0]);
+    }
+
+    /// Канал, снятый с таблицы, не возвращается в кадр. Соседний канал
+    /// остаётся под своим номером, а не съезжает на место удалённого.
+    #[test]
+    fn script_can_remove_channel() {
+        let runtime = ScriptRuntime::compile(
+            include_str!("scripts/tests/script_can_remove_channel.luau"),
+            &PreprocessHost,
+        )
+        .unwrap();
+        let mut frames = BTreeMap::from([(0u64, two_channels())]);
+        runtime.apply(&mut frames, None).unwrap();
+
+        assert!(!frames[&0].contains_key(&1));
+        assert_eq!(frames[&0][&0].samples, vec![9.0, 2.0]);
+    }
+
+    /// `frame[id] = nil` — то же удаление, что `host.remove`. Тайпчек Luau
+    /// такое присваивание не пропускает, рантайм — пропускает.
+    #[test]
+    fn script_can_drop_channel_by_nil() {
+        let runtime =
+            ScriptRuntime::compile("return function(frame) frame[1] = nil end", &PreprocessHost)
+                .unwrap();
+        let mut frames = BTreeMap::from([(0u64, two_channels())]);
+        runtime.apply(&mut frames, None).unwrap();
+
+        assert_eq!(frames[&0].keys().copied().collect::<Vec<_>>(), vec![0]);
+    }
+
+    /// Удаление не протекает в следующий кадр: слот тот же, ключ восстанавливается.
+    #[test]
+    fn removed_channel_does_not_leak_into_next_frame() {
+        let runtime = ScriptRuntime::compile(
+            include_str!("scripts/tests/removed_channel_does_not_leak.luau"),
+            &PreprocessHost,
+        )
+        .unwrap();
+        let mut first = two_channels();
+        first.get_mut(&1).unwrap().samples[0] = 1.0;
+        let mut second = two_channels();
+        second.get_mut(&1).unwrap().samples[0] = 2.0;
+        let mut frames = BTreeMap::from([(0u64, first), (1, second)]);
+        runtime.apply(&mut frames, None).unwrap();
+
+        assert!(!frames[&0].contains_key(&1));
+        assert_eq!(frames[&1][&1].samples, vec![2.0, 4.0]);
+    }
+
+    /// Номера, которого нет в кадре, `host.remove` не проглатывает.
+    #[test]
+    fn host_remove_rejects_missing_channel() {
+        let err = run_script(
+            include_str!("scripts/tests/host_remove_rejects_missing_channel.luau"),
+            &PreprocessHost,
+            vec![1.0],
+            0,
+        )
+        .unwrap_err();
+
+        assert!(
+            err.to_string().contains("channel 3"),
+            "unexpected error: {err}"
+        );
     }
 
     /// Скрипт может обрезать канал: `commit` пишет ровно `#samples` значений,

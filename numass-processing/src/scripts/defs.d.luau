@@ -31,4 +31,5 @@ declare host: {
     lpf: (channel: Channel, width: number) -> (),
     hpf: (channel: Channel, width: number) -> (),
     refresh: (channel: Channel) -> (),
+    remove: (frame: Frame, id: number) -> (),
 }

@@ -126,6 +126,7 @@ frame = {{ [id канала (0-based)]: channel }}
   channel.samples — {{number}}, индексация с 1, #samples — длина
   channel.delay — сдвиг относительно сырого кадра
   укорачивать можно (samples[#samples] = nil), удлинять — нет
+  убрать канал — host.remove(frame, id); frame[id] = nil делает то же, но не проходит тайпчек
 
 Глобалы:
   static_params — зеркало StaticPointParams: hv, acquisition_time,
