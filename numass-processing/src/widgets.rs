@@ -119,14 +119,18 @@ fn script_step_hint() -> &'static str {
         host.push_str("    как добавить свою — docs/adr/0005-embedded-scripting.md\n");
         format!(
             "\
-Скрипт возвращает function(frame: Frame) и меняет кадр на месте:
+Скрипт возвращает function(frame: Frame, trace: DebugTrace?) и меняет кадр на месте:
 отсчёты копируются в таблицы на время вызова и читаются обратно в кадр.
+Второй аргумент можно не объявлять: пакетный прогон передаёт nil.
 
 frame = {{ [id канала (0-based)]: channel }}
   channel.samples — {{number}}, индексация с 1, #samples — длина
   channel.delay — сдвиг относительно сырого кадра
   укорачивать можно (samples[#samples] = nil), удлинять — нет
   убрать канал — host.remove(frame, id); frame[id] = nil делает то же, но не проходит тайпчек
+
+trace — таблица DebugTrace или nil. host.curve/hline/vline/markers/log дописывают
+  геометрию; nil ничего не пишет, битую спецификацию отклоняет в обоих случаях
 
 Глобалы:
   static_params — зеркало StaticPointParams: hv, acquisition_time,

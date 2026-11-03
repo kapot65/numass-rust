@@ -2,7 +2,9 @@
 //!
 //! Скрипт получает кадр таблицей Luau и возвращает обработанные отсчёты.
 //! Канал, снятый с таблицы (`host.remove` или `frame[id] = nil`), в кадр
-//! не возвращается.
+//! не возвращается. Второй аргумент — таблица [`DebugTrace`](crate::debug_trace::DebugTrace)
+//! или `nil`: писатели `host.curve`/`hline`/`vline`/`markers`/`log` дописывают
+//! геометрию, `nil` ничего не пишет.
 //! Канал представлен парой: таблица-снимок `channel.samples`, с которой
 //! скрипт работает обычным синтаксисом (`samples[i]`, `#samples`), и скрытый
 //! Luau `buffer` того же канала (f32 LE). Рантайм синхронизирует их JIT-циклами
@@ -22,6 +24,7 @@ use ulua::TypeDiagnostic;
 use ulua::rt::LuaSerdeExt;
 use ulua::{Buffer, Compiler, FromLuaMulti, Function, IntoLua, Lua, Table};
 
+use crate::debug_trace::{DebugTrace, TraceColor, TraceMarker, TraceStyle};
 use crate::preprocess::{
     ProcessedFrame, ProcessedPoint, StaticPointParams, emulate_fir, high_pass, moving_average,
 };
@@ -62,6 +65,156 @@ pub(crate) fn set_channel_samples(
 
     let snap: Function = lua.globals().raw_get("__snap_channel")?;
     snap.call::<()>(body.clone())
+}
+
+/// Число из поля таблицы. `None` — поля нет.
+///
+/// Целое и дробное Luau — разные значения. Оба принимаются: скрипт пишет
+/// `channel = id`, а `id` из `pairs` приходит целым.
+fn field_number(table: &Table, key: &str) -> Result<Option<f64>, ScriptError> {
+    match table.raw_get::<ulua::Value>(key)? {
+        ulua::Value::Nil => Ok(None),
+        ulua::Value::Integer(value) => Ok(Some(value as f64)),
+        ulua::Value::Number(value) => Ok(Some(value)),
+        _ => Err(ScriptError::RuntimeError(format!(
+            "{key}: expected a number"
+        ))),
+    }
+}
+
+fn require_number(table: &Table, name: &str, key: &str) -> Result<f64, ScriptError> {
+    field_number(table, key)?
+        .ok_or_else(|| ScriptError::RuntimeError(format!("{name}: missing field `{key}`")))
+}
+
+fn field_string(table: &Table, key: &str) -> Result<Option<String>, ScriptError> {
+    match table.raw_get::<ulua::Value>(key)? {
+        ulua::Value::Nil => Ok(None),
+        ulua::Value::String(value) => Ok(Some(value.to_string_lossy())),
+        _ => Err(ScriptError::RuntimeError(format!(
+            "{key}: expected a string"
+        ))),
+    }
+}
+
+fn field_bool(table: &Table, key: &str) -> Result<Option<bool>, ScriptError> {
+    match table.raw_get::<ulua::Value>(key)? {
+        ulua::Value::Nil => Ok(None),
+        ulua::Value::Boolean(value) => Ok(Some(value)),
+        _ => Err(ScriptError::RuntimeError(format!(
+            "{key}: expected a boolean"
+        ))),
+    }
+}
+
+/// Канал `0..=255` или отсутствие поля. Дробное и слишком большое — ошибка.
+fn field_channel(table: &Table, name: &str) -> Result<Option<u8>, ScriptError> {
+    let Some(value) = field_number(table, "channel")? else {
+        return Ok(None);
+    };
+    let channel = value as u64;
+    if value < 0.0 || value != channel as f64 || channel > u64::from(u8::MAX) {
+        return Err(ScriptError::RuntimeError(format!(
+            "{name}: channel {value} is out of 0..=255"
+        )));
+    }
+    Ok(Some(channel as u8))
+}
+
+fn field_style(table: &Table, name: &str) -> Result<Option<TraceStyle>, ScriptError> {
+    let Some(value) = field_string(table, "style")? else {
+        return Ok(None);
+    };
+    match value.as_str() {
+        "solid" => Ok(Some(TraceStyle::Solid)),
+        "dashed" => Ok(Some(TraceStyle::Dashed)),
+        "dotted" => Ok(Some(TraceStyle::Dotted)),
+        _ => Err(ScriptError::RuntimeError(format!(
+            "{name}: unknown style `{value}`"
+        ))),
+    }
+}
+
+fn field_marker(table: &Table, name: &str) -> Result<Option<TraceMarker>, ScriptError> {
+    let Some(value) = field_string(table, "shape")? else {
+        return Ok(None);
+    };
+    match value.as_str() {
+        "diamond" => Ok(Some(TraceMarker::Diamond)),
+        "circle" => Ok(Some(TraceMarker::Circle)),
+        "square" => Ok(Some(TraceMarker::Square)),
+        _ => Err(ScriptError::RuntimeError(format!(
+            "{name}: unknown marker `{value}`"
+        ))),
+    }
+}
+
+fn field_color(table: &Table, name: &str) -> Result<Option<TraceColor>, ScriptError> {
+    let value: ulua::Value = table.raw_get("color")?;
+    let ulua::Value::Table(color) = value else {
+        return if value.is_nil() {
+            Ok(None)
+        } else {
+            Err(ScriptError::RuntimeError(format!(
+                "{name}: color must be a table {{r, g, b}}"
+            )))
+        };
+    };
+    Ok(Some(TraceColor::new(
+        require_number(&color, name, "r")? as f32,
+        require_number(&color, name, "g")? as f32,
+        require_number(&color, name, "b")? as f32,
+    )))
+}
+
+/// Точки `{{x, y}, ...}`. Пустой список допустим: это валидная геометрия.
+fn field_points(table: &Table, name: &str) -> Result<Vec<[f64; 2]>, ScriptError> {
+    let value: ulua::Value = table.raw_get("points")?;
+    let ulua::Value::Table(points) = value else {
+        return Err(ScriptError::RuntimeError(format!(
+            "{name}: missing field `points`"
+        )));
+    };
+    let mut parsed = Vec::with_capacity(points.raw_len());
+    for index in 1..=points.raw_len() {
+        let point: Table = points.raw_get(index)?;
+        parsed.push([point_coord(&point, name, 1)?, point_coord(&point, name, 2)?]);
+    }
+    Ok(parsed)
+}
+
+/// Координата точки. Ключ целый: `{0, 1}` в Luau — это `[1] = 0, [2] = 1`.
+fn point_coord(point: &Table, name: &str, index: i64) -> Result<f64, ScriptError> {
+    match point.raw_get::<ulua::Value>(index)? {
+        ulua::Value::Integer(value) => Ok(value as f64),
+        ulua::Value::Number(value) => Ok(value),
+        _ => Err(ScriptError::RuntimeError(format!(
+            "{name}: point[{index}] must be a number"
+        ))),
+    }
+}
+
+/// Дописывает элемент в массив поля следа. Поле создаётся, если его ещё нет.
+///
+/// `trace == None` — пакетный прогон и любой вызов без следа: запись
+/// пропускается, спецификация всё равно проверяется. Разбор — через
+/// `raw_get`, не через serde: serde заново входит в VM, а колбэк
+/// `host.*` уже внутри неё. На интерпретаторе (wasm) это зависает,
+/// и воркер не возвращает ответ.
+fn append(lua: &Lua, trace: Option<&Table>, field: &str, value: Table) -> Result<(), ScriptError> {
+    let Some(trace) = trace else {
+        return Ok(());
+    };
+    let list: Option<Table> = trace.raw_get(field)?;
+    let list = match list {
+        Some(list) => list,
+        None => {
+            let list = lua.create_table();
+            trace.raw_set(field, list.clone())?;
+            list
+        }
+    };
+    list.push(value)
 }
 
 /// Прибавляет `shift` к полю `delay` тела канала.
@@ -341,6 +494,77 @@ fn register_remove(lua: &Lua, host: &Table) -> Result<(), ScriptError> {
     )
 }
 
+type LineFields = (
+    Option<String>,
+    Option<u8>,
+    Option<TraceStyle>,
+    Option<TraceColor>,
+);
+
+fn shared(spec: &Table, name: &str) -> Result<LineFields, ScriptError> {
+    Ok((
+        field_string(spec, "name")?,
+        field_channel(spec, name)?,
+        field_style(spec, name)?,
+        field_color(spec, name)?,
+    ))
+}
+
+/// Писатели следа. Каждый принимает ту же таблицу, что пришла вторым
+/// аргументом скрипта, либо `nil`.
+fn register_trace(lua: &Lua, host: &Table) -> Result<(), ScriptError> {
+    host.set(
+        "curve",
+        lua.create_function(|lua, (trace, spec): (Option<Table>, Table)| {
+            let _ = shared(&spec, "host.curve")?;
+            let _ = field_points(&spec, "host.curve")?;
+            // Проверенная таблица, не сериализованная структура: serde внутри
+            // колбэка снова входит в VM.
+            append(lua, trace.as_ref(), "curves", spec)
+        })?,
+    )?;
+    host.set(
+        "hline",
+        lua.create_function(|lua, (trace, spec): (Option<Table>, Table)| {
+            let _ = shared(&spec, "host.hline")?;
+            let _ = require_number(&spec, "host.hline", "y")?;
+            append(lua, trace.as_ref(), "hlines", spec)
+        })?,
+    )?;
+    host.set(
+        "vline",
+        lua.create_function(|lua, (trace, spec): (Option<Table>, Table)| {
+            let _ = shared(&spec, "host.vline")?;
+            let _ = require_number(&spec, "host.vline", "x")?;
+            append(lua, trace.as_ref(), "vlines", spec)
+        })?,
+    )?;
+    host.set(
+        "markers",
+        lua.create_function(|lua, (trace, spec): (Option<Table>, Table)| {
+            let _ = field_channel(&spec, "host.markers")?;
+            let _ = field_marker(&spec, "host.markers")?;
+            let _ = field_bool(&spec, "filled")?;
+            let _ = field_color(&spec, "host.markers")?;
+            let _ = field_points(&spec, "host.markers")?;
+            append(lua, trace.as_ref(), "markers", spec)
+        })?,
+    )?;
+    host.set(
+        "log",
+        lua.create_function(|lua, (trace, spec): (Option<Table>, Table)| {
+            if field_string(&spec, "message")?.is_none() {
+                return Err(ScriptError::RuntimeError(
+                    "host.log: missing field `message`".to_owned(),
+                ));
+            }
+            let _ = field_string(&spec, "timestamp")?;
+            append(lua, trace.as_ref(), "stdout", spec)
+        })?,
+    )?;
+    Ok(())
+}
+
 /// Реестр [`PreprocessHost`]: единственный список операций — из него
 /// генерируются `install` и hover-подсказки редактора, рассинхрон
 /// невозможен. Операция вне схемы «канал → канал» (например, FFT со
@@ -350,8 +574,9 @@ macro_rules! preprocess_host_ops {
         impl ScriptHost for PreprocessHost {
             fn install(&self, lua: &Lua, host: &Table) -> Result<(), ScriptError> {
                 $( register_channel_op::<$op>(lua, host)?; )*
-                // Вне схемы «канал → канал»: работает с кадром, не буфером отсчётов.
+                // Вне схемы «канал → канал»: кадр и след, не буфер отсчётов.
                 register_remove(lua, host)?;
+                register_trace(lua, host)?;
                 Ok(())
             }
         }
@@ -362,6 +587,11 @@ macro_rules! preprocess_host_ops {
             &[
                 $($hover,)*
                 "host.remove(frame, id) — убрать канал из кадра (то же, что frame[id] = nil)",
+                "host.curve(trace, curve) — кривая в отладочный след; nil ничего не пишет",
+                "host.hline(trace, line) — горизонталь в след",
+                "host.vline(trace, line) — вертикаль в след",
+                "host.markers(trace, markers) — маркеры в след",
+                "host.log(trace, entry) — строка stdout следа",
             ]
         }
     };
@@ -404,8 +634,9 @@ pub struct ScriptRuntime {
 impl ScriptRuntime {
     /// Компилирует `source` на максимальном уровне оптимизации Luau.
     ///
-    /// Скрипт обязан вернуть `function(frame)`. До вызова хост выставляет
-    /// глобалы:
+    /// Скрипт обязан вернуть `function(frame)`. Второй аргумент, если скрипт
+    /// его принимает, — таблица [`DebugTrace`] или `nil`. До вызова хост
+    /// выставляет глобалы:
     /// - `static_params` — таблица из [`StaticPointParams`] или `nil`;
     /// - `host` — таблица функций [`ScriptHost`]; прелюдия добавляет в неё
     ///   `refresh(ch)` (буфер -> снимок), если хост не определил свою.
@@ -469,10 +700,17 @@ impl ScriptRuntime {
     /// записываются в буферы рантайма, копируются в таблицы-снимки, а после
     /// вызова `commit` переносит правки скрипта обратно в буферы. Канал,
     /// удалённый из таблицы кадра, не возвращается в кадр.
+    ///
+    /// `trace` — как словарь Python: `Some` передаётся скрипту таблицей и
+    /// читается обратно заполненным, `None` приходит в скрипт как `nil` и
+    /// ничего не пишет. След — один кадр: несколько кадров в один
+    /// [`DebugTrace`] не передаются (вьюер считает открытый кадр отдельно).
+    /// Уже лежащая геометрия сохраняется.
     pub fn apply(
         &self,
         frames: &mut ProcessedPoint,
         point: Option<&StaticPointParams>,
+        trace: Option<&mut DebugTrace>,
     ) -> Result<(), ScriptError> {
         let point: ulua::Value = match point {
             Some(point) => self.lua.to_value(point)?,
@@ -480,10 +718,24 @@ impl ScriptRuntime {
         };
         self.lua.globals().set("static_params", point)?;
 
+        // Снимок следа живёт всю точку: кадры дописывают в одну таблицу.
+        let mut trace_table = None;
+        if let Some(trace) = trace.as_ref() {
+            trace_table = Some(self.lua.to_value(*trace)?.as_table().cloned());
+        }
+
         for frame in frames.values_mut() {
             let table = self.fill(frame)?;
-            self.process.call::<()>(table)?;
+            let trace_arg: ulua::Value = match &trace_table {
+                Some(Some(trace)) => trace.clone().into_lua(&self.lua)?,
+                _ => ulua::Nil.into_lua(&self.lua)?,
+            };
+            self.process.call::<()>((table, trace_arg))?;
             self.read_back(frame)?;
+        }
+
+        if let (Some(trace), Some(Some(table))) = (trace, trace_table) {
+            *trace = self.lua.from_value(ulua::Value::Table(table))?;
         }
         Ok(())
     }
@@ -623,7 +875,7 @@ mod tests {
             0u64,
             BTreeMap::from([(0u8, ChannelSamples { samples, delay })]),
         )]);
-        runtime.apply(&mut frames, None)?;
+        runtime.apply(&mut frames, None, None)?;
         Ok(frames
             .into_iter()
             .next()
@@ -696,7 +948,7 @@ mod tests {
             (0u64, BTreeMap::from([(0u8, channel())])),
             (1, BTreeMap::from([(0u8, channel())])),
         ]);
-        runtime.apply(&mut frames, None).unwrap();
+        runtime.apply(&mut frames, None, None).unwrap();
 
         assert_eq!(host.installs.get(), 1);
         assert_eq!(host.calls.get(), 2);
@@ -843,7 +1095,7 @@ mod tests {
                 )]),
             ),
         ]);
-        runtime.apply(&mut frames, None).unwrap();
+        runtime.apply(&mut frames, None, None).unwrap();
 
         assert_eq!(frames[&0][&0].samples, vec![-1.0, 2.0, 3.0]);
         assert_eq!(frames[&1][&0].samples, vec![-1.0, 5.0]);
@@ -860,7 +1112,7 @@ mod tests {
         )
         .unwrap();
         let mut frames = BTreeMap::from([(0u64, two_channels())]);
-        runtime.apply(&mut frames, None).unwrap();
+        runtime.apply(&mut frames, None, None).unwrap();
 
         assert!(!frames[&0].contains_key(&1));
         assert_eq!(frames[&0][&0].samples, vec![9.0, 2.0]);
@@ -874,7 +1126,7 @@ mod tests {
             ScriptRuntime::compile("return function(frame) frame[1] = nil end", &PreprocessHost)
                 .unwrap();
         let mut frames = BTreeMap::from([(0u64, two_channels())]);
-        runtime.apply(&mut frames, None).unwrap();
+        runtime.apply(&mut frames, None, None).unwrap();
 
         assert_eq!(frames[&0].keys().copied().collect::<Vec<_>>(), vec![0]);
     }
@@ -892,7 +1144,7 @@ mod tests {
         let mut second = two_channels();
         second.get_mut(&1).unwrap().samples[0] = 2.0;
         let mut frames = BTreeMap::from([(0u64, first), (1, second)]);
-        runtime.apply(&mut frames, None).unwrap();
+        runtime.apply(&mut frames, None, None).unwrap();
 
         assert!(!frames[&0].contains_key(&1));
         assert_eq!(frames[&1][&1].samples, vec![2.0, 4.0]);
@@ -911,6 +1163,85 @@ mod tests {
 
         assert!(
             err.to_string().contains("channel 3"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// След дописывается и не затирает то, что уже лежало. Кадр при этом не меняется.
+    #[test]
+    fn host_trace_appends_geometry_and_keeps_existing() {
+        use crate::debug_trace::{
+            DebugTrace, TraceColor, TraceCurve, TraceHLine, TraceMarker, TraceMarkers, TraceStyle,
+            TraceVLine,
+        };
+
+        let runtime = ScriptRuntime::compile(
+            include_str!("scripts/tests/host_trace_appends_geometry.luau"),
+            &PreprocessHost,
+        )
+        .unwrap();
+        let mut frames = BTreeMap::from([(0u64, two_channels())]);
+        let mut trace = DebugTrace::default();
+        trace.hline(TraceHLine::new(1.0).named("already"));
+        runtime.apply(&mut frames, None, Some(&mut trace)).unwrap();
+
+        assert_eq!(frames[&0][&0].samples, vec![1.0, 2.0]);
+        let expected = {
+            let mut trace = DebugTrace::default();
+            trace.hline(TraceHLine::new(1.0).named("already"));
+            trace.curve(
+                TraceCurve::new(vec![[0.0, 1.0], [8.0, 2.0]])
+                    .named("gate")
+                    .channel(0)
+                    .style(TraceStyle::Dashed)
+                    .color(TraceColor::new(1.0, 0.0, 0.0)),
+            );
+            trace.hline(TraceHLine::new(12.0).named("TRIGGER"));
+            trace.vline(
+                TraceVLine::new(40.0)
+                    .named("RESET")
+                    .style(TraceStyle::Dotted),
+            );
+            trace.markers(
+                TraceMarkers::new(vec![[40.0, 3.5]])
+                    .named("ev ch #1")
+                    .channel(0)
+                    .shape(TraceMarker::Diamond)
+                    .filled(false),
+            );
+            trace.log("kept", Some("120".to_owned()));
+            trace
+        };
+        assert_eq!(trace, expected);
+    }
+
+    /// `nil` вместо следа — тот же скрипт, но геометрия никуда не пишется.
+    #[test]
+    fn nil_trace_writes_nothing() {
+        let channel = run_script(
+            include_str!("scripts/tests/host_trace_appends_geometry.luau"),
+            &PreprocessHost,
+            vec![1.0, 2.0],
+            0,
+        )
+        .unwrap();
+
+        assert_eq!(channel.samples, vec![1.0, 2.0]);
+    }
+
+    /// Битая спецификация отклоняется и без следа: ошибка не прячется за nil.
+    #[test]
+    fn host_trace_rejects_bad_spec_even_without_trace() {
+        let err = run_script(
+            "return function(frame, trace) host.hline(trace, { name = 'T' }) end",
+            &PreprocessHost,
+            vec![1.0],
+            0,
+        )
+        .unwrap_err();
+
+        assert!(
+            err.to_string().contains("host.hline"),
             "unexpected error: {err}"
         );
     }
@@ -976,7 +1307,7 @@ mod tests {
         .unwrap();
 
         let mut frames = BTreeMap::from([(0u64, BTreeMap::<u8, ChannelSamples>::new())]);
-        runtime.apply(&mut frames, None).unwrap();
+        runtime.apply(&mut frames, None, None).unwrap();
 
         assert!(frames[&0].is_empty());
     }

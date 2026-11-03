@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::PipelineError;
 use crate::{
+    debug_trace::DebugTrace,
     histogram::PointHistogram,
     script::{PreprocessHost, ScriptRuntime},
     types::{
@@ -198,9 +199,10 @@ pub enum PreprocessStep {
     Merge {},
     /// Luau-скрипт. Мутирует тот же кадр, что FIR и baseline.
     ///
-    /// Скрипт возвращает `function(frame)`. На время вызова доступны
-    /// глобалы `static_params` (таблица `StaticPointParams` или `nil`, если
-    /// метаданных нет) и `host` (таблица функций хоста `ScriptHost`).
+    /// Скрипт возвращает `function(frame, trace)`. Второй аргумент — таблица
+    /// [`DebugTrace`] или `nil`, его можно не объявлять. На время вызова
+    /// доступны глобалы `static_params` (таблица `StaticPointParams` или `nil`,
+    /// если метаданных нет) и `host` (таблица функций хоста `ScriptHost`).
     /// Формат кадра описан в `AVERAGE_SCRIPT`.
     Script { source: String },
 }
@@ -318,7 +320,7 @@ pub fn apply_waveforms_with(
         .iter()
         .map(|(time, frame)| (*time, materialize(frame)))
         .collect::<ProcessedPoint>();
-    apply_steps(&mut buffers, steps, point)?;
+    apply_steps(&mut buffers, steps, point, None)?;
     Ok(buffers)
 }
 
@@ -328,8 +330,21 @@ pub fn apply_frame(
     frame: &NumassFrameFast<'_>,
     steps: &[PreprocessStep],
 ) -> Result<ProcessedFrame, PipelineError> {
+    apply_frame_traced(frame, steps, None)
+}
+
+/// Та же цепочка на одном кадре, со следом скрипта.
+///
+/// След — один кадр. Несколько кадров в один [`DebugTrace`] не пишутся:
+/// это ошибка вызывающего, пакетный прогон след не ведёт.
+/// `None` — тот же проход, без записи геометрии.
+pub fn apply_frame_traced(
+    frame: &NumassFrameFast<'_>,
+    steps: &[PreprocessStep],
+    trace: Option<&mut DebugTrace>,
+) -> Result<ProcessedFrame, PipelineError> {
     let mut buffers = BTreeMap::from([(0, materialize(frame))]);
-    apply_steps(&mut buffers, steps, None)?;
+    apply_steps(&mut buffers, steps, None, trace)?;
     Ok(buffers.remove(&0).unwrap())
 }
 
@@ -352,11 +367,12 @@ fn apply_steps(
     buffers: &mut ProcessedPoint,
     steps: &[PreprocessStep],
     point: Option<&StaticPointParams>,
+    mut trace: Option<&mut DebugTrace>,
 ) -> Result<(), PipelineError> {
     // Первый проваленный шаг останавливает цепочку: дальнейшие шаги
     // и кадры не тратятся.
     for step in steps {
-        apply_step(buffers, step, point)?;
+        apply_step(buffers, step, point, trace.as_deref_mut())?;
     }
     Ok(())
 }
@@ -365,6 +381,7 @@ fn apply_step(
     buffers: &mut ProcessedPoint,
     step: &PreprocessStep,
     point: Option<&StaticPointParams>,
+    trace: Option<&mut DebugTrace>,
 ) -> Result<(), PipelineError> {
     match step {
         PreprocessStep::Fir {
@@ -440,7 +457,9 @@ fn apply_step(
         // её разбирает клиент пайплайна (вьювер — UI, Python — исключение).
         PreprocessStep::Script { source } => {
             let runtime = ScriptRuntime::compile(source, &PreprocessHost)?;
-            runtime.apply(buffers, point)?;
+            // След ведёт только однокадровый прогон (открытый кадр графика).
+            // Пакетный прогон передаёт nil: второй аргумент скрипта ничего не пишет.
+            runtime.apply(buffers, point, trace)?;
             Ok(())
         }
     }
@@ -903,6 +922,30 @@ mod tests {
 
         assert_eq!(scripted[&0][&0].samples, builtin[&0][&0].samples);
         assert_eq!(scripted[&0][&0].delay, builtin[&0][&0].delay);
+    }
+
+    /// Средний скрипт пишет уровень, который вычел, горизонталью в след
+    /// открытого кадра. Без следа отсчёты те же.
+    #[test]
+    fn average_script_records_baseline_only_when_traced() {
+        use crate::debug_trace::DebugTrace;
+
+        let mut waveform = vec![100i16; 30];
+        waveform.extend([80i16; 10]);
+        let frame = BTreeMap::from([(0u8, waveform.as_slice())]);
+        let steps = [PreprocessStep::Script {
+            source: AVERAGE_SCRIPT.to_owned(),
+        }];
+
+        let silent = apply_frame(&frame, &steps).unwrap();
+        let mut trace = DebugTrace::default();
+        let traced = apply_frame_traced(&frame, &steps, Some(&mut trace)).unwrap();
+
+        assert_eq!(silent[&0].samples, traced[&0].samples);
+        let lines = trace.hlines.expect("baseline line");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].y, 100.0);
+        assert_eq!(lines[0].channel, Some(0));
     }
 
     #[test]

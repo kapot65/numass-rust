@@ -26,10 +26,70 @@ declare static_params: {
     bad_blocks: {number},
 }
 
+-- След кадра, зеркало `DebugTrace`. Второй аргумент скрипта — таблица
+-- или nil: nil (пакетный прогон, вызов без следа) ничего не пишет. Поля с `?` можно
+-- не задавать. Стиль и форма — строки snake_case.
+export type TraceColor = {
+    r: number,
+    g: number,
+    b: number,
+}
+
+export type TraceCurve = {
+    points: {{number}},
+    name: string?,
+    channel: number?,
+    style: string?,
+    color: TraceColor?,
+}
+
+export type TraceHLine = {
+    y: number,
+    name: string?,
+    channel: number?,
+    style: string?,
+    color: TraceColor?,
+}
+
+export type TraceVLine = {
+    x: number,
+    name: string?,
+    channel: number?,
+    style: string?,
+    color: TraceColor?,
+}
+
+export type TraceMarkers = {
+    points: {{number}},
+    name: string?,
+    channel: number?,
+    shape: string?,
+    filled: boolean?,
+    color: TraceColor?,
+}
+
+export type TraceLog = {
+    message: string,
+    timestamp: string?,
+}
+
+export type DebugTrace = {
+    curves: {TraceCurve}?,
+    hlines: {TraceHLine}?,
+    vlines: {TraceVLine}?,
+    markers: {TraceMarkers}?,
+    stdout: {TraceLog}?,
+}
+
 declare host: {
     fir: (channel: Channel, left: number, center: number, right: number) -> (),
     lpf: (channel: Channel, width: number) -> (),
     hpf: (channel: Channel, width: number) -> (),
     refresh: (channel: Channel) -> (),
     remove: (frame: Frame, id: number) -> (),
+    curve: (trace: DebugTrace?, curve: TraceCurve) -> (),
+    hline: (trace: DebugTrace?, line: TraceHLine) -> (),
+    vline: (trace: DebugTrace?, line: TraceVLine) -> (),
+    markers: (trace: DebugTrace?, markers: TraceMarkers) -> (),
+    log: (trace: DebugTrace?, entry: TraceLog) -> (),
 }
