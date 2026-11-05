@@ -470,6 +470,29 @@ fn host_log_requires_message() {
     );
 }
 
+/// Runtime-ошибка скрипта несёт имя чанка и номер строки — только на wasm,
+/// где компилятор собран с `debug_level(1)` (lineinfo), а имя чанка задаётся
+/// `set_name("preprocess")`; на native lineinfo нет (debug_level 0), и номер
+/// строки в тексте ошибки — 0. На wasm этот текст виден в консоли браузера
+/// через panic hook (`lua_exception::what`).
+#[cfg(target_arch = "wasm32")]
+#[test]
+fn runtime_error_carries_chunk_name_and_line() {
+    let err = run_script(
+        "return function(frame)\n  error('boom')\nend",
+        &PreprocessHost,
+        vec![1.0],
+        0,
+    )
+    .unwrap_err();
+
+    let text = err.to_string();
+    assert!(
+        text.contains("preprocess:2: boom"),
+        "unexpected error: {text}"
+    );
+}
+
 /// Скрипт может обрезать канал: `commit` пишет ровно `#samples` значений,
 /// `read_back` возвращает укороченный кадр.
 #[test]

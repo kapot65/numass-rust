@@ -68,12 +68,19 @@ impl ScriptRuntime {
         }
 
         // Уровень 2 — максимум оптимизации компилятора Luau.
-        // Отладочная информация и покрытие увеличивают байткод.
+        // debug_level 1 (lineinfo) — номер строки в runtime-ошибках скрипта
+        // (`preprocess:5: ...`). Нужен только на wasm: там lua-throw доходит до
+        // trap'а, и текст ошибки виден лишь через panic hook в консоли браузера
+        // (номер строки там критичен). На native ошибка приходит как `Err`,
+        // а lineinfo лишь раздувает байткод.
         let compiler = Compiler::new()
             .set_optimization_level(2)
-            .set_debug_level(0)
             .set_coverage_level(0)
             .set_type_info_level(0);
+        #[cfg(target_arch = "wasm32")]
+        let compiler = compiler.set_debug_level(1);
+        #[cfg(not(target_arch = "wasm32"))]
+        let compiler = compiler.set_debug_level(0);
         lua.set_compiler(compiler.clone());
 
         let host_table = lua.create_table();
