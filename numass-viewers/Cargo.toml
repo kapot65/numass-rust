@@ -57,8 +57,4 @@ web-sys = { version = "0.3", features = ["DedicatedWorkerGlobalScope", "MessageE
 js-sys = "0.3.52"
 gloo = { version = "0.11.0", features = [
     "net",
-    "console",
-    "utils",
-    "worker",
-    "futures",
 ] }

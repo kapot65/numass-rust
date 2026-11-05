@@ -30,9 +30,8 @@ use {
 
 #[cfg(target_arch = "wasm32")]
 use {
-    crate::PointProcessor,
+    crate::process_point,
     eframe::web_sys::window,
-    gloo::worker::{Spawnable, oneshot::OneshotBridge},
     numass_processing::{
         storage::{FSRepr, api_url},
         viewer::{PointState, ToROOTOptions, ViewerMode},
@@ -84,9 +83,6 @@ pub struct DataViewerApp {
 
     processing_status: Arc<Mutex<ProcessingStatus>>,
     state: Arc<Mutex<BTreeMap<String, PointState>>>,
-
-    #[cfg(target_arch = "wasm32")]
-    processor_pool: Vec<OneshotBridge<PointProcessor>>,
 }
 
 /// Write the point's meta JSON and open it in the default application.
@@ -760,18 +756,6 @@ impl DataViewerApp {
             let configuration_local = state.clone();
             let status = Arc::clone(&status);
 
-            // get random worker from pool
-            #[cfg(target_arch = "wasm32")]
-            let mut point_processor = {
-                let concurrency = self.processor_pool.len();
-                let worker_num =
-                    js_sys::eval(format!("Math.floor( Math.random() * {concurrency})").as_str())
-                        .unwrap()
-                        .as_f64()
-                        .unwrap() as usize;
-                self.processor_pool[worker_num].fork()
-            };
-
             let processing = params.clone();
             spawn(async move {
                 let modified =
@@ -791,7 +775,6 @@ impl DataViewerApp {
                     }
                 }
 
-                #[cfg(not(target_arch = "wasm32"))]
                 let point_state = process_point(
                     filepath.clone().into(),
                     processing.preprocess,
@@ -800,16 +783,6 @@ impl DataViewerApp {
                     processing.histogram,
                 )
                 .await;
-                #[cfg(target_arch = "wasm32")]
-                let point_state = point_processor
-                    .run((
-                        filepath.clone().into(),
-                        processing.preprocess,
-                        processing.process,
-                        processing.post_process,
-                        processing.histogram,
-                    ))
-                    .await;
 
                 let point_state = point_state.unwrap_or(EMPTY_POINT);
 
@@ -843,16 +816,6 @@ impl Default for DataViewerApp {
             processing_status,
             processing_params: ViewerState::default(),
             plot_mode: PlotMode::Histogram,
-            #[cfg(target_arch = "wasm32")]
-            processor_pool: {
-                let concurrency =
-                    gloo::utils::window().navigator().hardware_concurrency() as usize - 1;
-                (0..concurrency)
-                    .collect::<std::vec::Vec<usize>>()
-                    .into_iter()
-                    .map(|_| PointProcessor::spawner().spawn("./worker.js"))
-                    .collect::<Vec<_>>()
-            },
         }
     }
 }

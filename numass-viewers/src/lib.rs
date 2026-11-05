@@ -186,24 +186,6 @@ pub(crate) fn arrow_nav_on_hover(
     })
 }
 
-#[cfg(target_arch = "wasm32")]
-use gloo::worker::oneshot::oneshot;
-
-#[cfg(target_arch = "wasm32")]
-#[oneshot]
-pub async fn PointProcessor(
-    args: (
-        PathBuf,
-        PreprocessParams,
-        ProcessParams,
-        PostProcessParams,
-        HistogramParams,
-    ),
-) -> Option<PointState> {
-    let (filepath, preprocess, process, post_process, histogram) = args;
-    process_point(filepath, preprocess, process, post_process, histogram).await
-}
-
 pub async fn process_point(
     filepath: PathBuf,
     preprocess: PreprocessParams,
