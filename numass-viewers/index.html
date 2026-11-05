@@ -67,17 +67,20 @@
             width: 100%;
         }
 
-        /* Position canvas in center-top: */
+        /* Pin canvas to the top-left corner. Do NOT center it with
+           `left: 50%` + `transform: translate(-50%)` even at width: 100%:
+           the transform is invisible to `offsetLeft`, so eframe's wasm
+           text-agent input would be positioned at 50% of the window width
+           plus the caret x — past the right edge while editing a number
+           input, and the browser scrolls the page right, shifting the
+           whole canvas left out of view. */
         canvas {
-            margin-right: auto;
-            margin-left: auto;
             display: block;
             position: absolute;
-            top: 0%;
-            left: 50%;
+            top: 0;
+            left: 0;
             height: 100%;
             width: 100%;
-            transform: translate(-50%, 0%);
         }
 
         .centered {

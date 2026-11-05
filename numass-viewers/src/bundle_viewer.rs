@@ -288,15 +288,10 @@ impl eframe::App for BundleViewer {
 
             if let Some(data) = &*self.data.lock() {
                 let chunks = &data.chunks;
-                #[cfg(not(target_arch = "wasm32"))]
+                // Ширина слайдера в points канвы (см. filtered_viewer):
+                // `window.inner_width()` в wasm — CSS-пиксели окна, а не
+                // points egui, из-за чего слайдер мог уезжать за правый край.
                 let width = ctx.viewport_rect().width();
-                #[cfg(target_arch = "wasm32")]
-                let width = eframe::web_sys::window()
-                    .unwrap()
-                    .inner_width()
-                    .unwrap()
-                    .as_f64()
-                    .unwrap() as f32;
 
                 ui.style_mut().spacing.slider_width = width - 450.0;
 

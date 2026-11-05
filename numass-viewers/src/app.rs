@@ -856,10 +856,9 @@ impl eframe::App for DataViewerApp {
                 .filter(|(_, cache)| cache.opened)
                 .collect::<Vec<_>>();
 
-            #[cfg(not(target_arch = "wasm32"))]
+            // Высота графика в points канвы: `window.inner_height()` в wasm —
+            // CSS-пиксели окна, а не points egui (отличаются на DPR/zoom).
             let height = ctx.viewport_rect().height();
-            #[cfg(target_arch = "wasm32")]
-            let height = window().unwrap().inner_height().unwrap().as_f64().unwrap() as f32;
 
             match self.plot_mode {
                 PlotMode::Histogram => {

@@ -616,15 +616,12 @@ impl eframe::App for FilteredViewer {
         } else {
             eframe::egui::Panel::top("position").show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    #[cfg(not(target_arch = "wasm32"))]
+                    // Ширина слайдера в тех же points, что реально доступны
+                    // egui: в wasm `window.inner_width()` — это CSS-пиксели
+                    // окна, а не размер канвы в points (они отличаются на
+                    // devicePixelRatio/zoom), из-за чего слайдер мог уходить
+                    // за правый край и ломать раскладку.
                     let width = ctx.viewport_rect().width();
-                    #[cfg(target_arch = "wasm32")]
-                    let width = eframe::web_sys::window()
-                        .unwrap()
-                        .inner_width()
-                        .unwrap()
-                        .as_f64()
-                        .unwrap() as f32;
 
                     ui.style_mut().spacing.slider_width = width - 450.0;
 
