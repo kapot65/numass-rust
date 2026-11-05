@@ -533,13 +533,22 @@ fn extract_trapezoid(
                     }
                 }
 
-                if event_end - index >= min_length {
+                let length = event_end - index;
+                if length >= min_length {
+                    // Прежний Trapezoid нормировал энергию на offset =
+                    // left + center + right (ширина FIR); в новой цепочке эта
+                    // ширина лежит в `delay`. Без FIR (например, дефолтный
+                    // препроцессинг вьювера) delay == 0, и деление на него даёт
+                    // inf. Длина события того же порядка, что ширина окна,
+                    // поэтому без FIR нормируем на неё — получаем среднее по
+                    // событию в тех же единицах АЦП.
+                    let norm = if delay == 0 { length } else { delay };
                     events.push((
                         (index + delay) as u16 * TICK_NS,
                         FrameEvent::Event {
                             channel,
-                            amplitude: energy / delay as f32,
-                            size: (event_end - index) as u16,
+                            amplitude: energy / norm as f32,
+                            size: length as u16,
                         },
                     ));
                 }
@@ -926,6 +935,52 @@ mod tests {
             } => {
                 assert!((*amplitude - 100.0 / 3.0).abs() < 1e-3);
                 assert_eq!(*size, 2);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Без FIR (delay == 0) амплитуда — среднее по событию, а не `inf`.
+    #[test]
+    fn trapezoid_without_fir_keeps_amplitude_finite() {
+        let processed = BTreeMap::from([(
+            0u8,
+            ChannelSamples {
+                samples: vec![0.0f32, 20.0, 20.0, 20.0, 0.0],
+                delay: 0,
+            },
+        )]);
+        let raw = BTreeMap::from([(0u8, [0i16; 5].as_slice())]);
+
+        let events = extract_frame(
+            &processed,
+            &raw,
+            &Algorithm::Trapezoid {
+                treshold: 10,
+                min_length: 2,
+                skip: None,
+                reset_detection: HWResetParams {
+                    window: 2,
+                    treshold: 800,
+                    size: 4,
+                },
+            },
+            None,
+        )
+        .unwrap();
+
+        let (_, event) = events
+            .iter()
+            .find(|(_, event)| matches!(event, FrameEvent::Event { .. }))
+            .unwrap();
+        match event {
+            FrameEvent::Event {
+                amplitude, size, ..
+            } => {
+                assert!(amplitude.is_finite(), "amplitude = {amplitude}");
+                // энергия 60 на длину события 3
+                assert!((*amplitude - 20.0).abs() < 1e-6);
+                assert_eq!(*size, 3);
             }
             _ => unreachable!(),
         }
