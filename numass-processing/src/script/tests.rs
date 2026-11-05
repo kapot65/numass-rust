@@ -416,6 +416,60 @@ fn host_trace_rejects_bad_spec_even_without_trace() {
     );
 }
 
+/// `message` принимает значение любого типа: оно рендерится в читаемую
+/// строку — таблицы без адресов `table: 0x…`, строки внутри в кавычках,
+/// порядок именованных ключей фиксированный, циклы обрезаются `...`.
+#[test]
+fn host_log_renders_message_of_any_type() {
+    use crate::debug_trace::DebugTrace;
+
+    let runtime = ScriptRuntime::compile(
+        include_str!("luau/tests/host_log_renders_message_values.luau"),
+        &PreprocessHost,
+    )
+    .unwrap();
+    let mut frames = BTreeMap::from([(0u64, two_channels())]);
+    let mut trace = DebugTrace::default();
+    runtime.apply(&mut frames, None, Some(&mut trace)).unwrap();
+
+    let stdout = trace.stdout.expect("stdout entries");
+    assert_eq!(stdout[0].message, "kept");
+    assert!(stdout[0].timestamp.is_none());
+    assert_eq!(stdout[1].message, "14.5");
+    assert_eq!(stdout[1].timestamp.as_deref(), Some("120"));
+    assert_eq!(stdout[2].message, r#"{1, "two", true, {nested = "x"}}"#);
+    assert_eq!(stdout[3].message, "{a = 2, b = 1}");
+
+    let cycle = &stdout[4].message;
+    assert!(cycle.contains("tag = \"cycle\""), "no cycle body: {cycle}");
+    assert!(!cycle.contains("0x"), "rendered as an address: {cycle}");
+    assert!(cycle.contains("..."), "cycle is not truncated: {cycle}");
+
+    // Цепочка глубиной 8 обрезается лимитом глубины, а не бюджетом узлов.
+    let deep = &stdout[5].message;
+    assert_eq!(
+        deep,
+        "{next = {next = {next = {next = {next = {next = {...}}}}}}}"
+    );
+}
+
+/// `message` отсутствует — ошибка даже с остальными полями на месте.
+#[test]
+fn host_log_requires_message() {
+    let err = run_script(
+        "return function(frame, trace) host.log(trace, { timestamp = '1' }) end",
+        &PreprocessHost,
+        vec![1.0],
+        0,
+    )
+    .unwrap_err();
+
+    assert!(
+        err.to_string().contains("missing field `message`"),
+        "unexpected error: {err}"
+    );
+}
+
 /// Скрипт может обрезать канал: `commit` пишет ровно `#samples` значений,
 /// `read_back` возвращает укороченный кадр.
 #[test]

@@ -254,7 +254,9 @@ impl TraceMarkers {
     }
 }
 
-/// Строка stdout. `timestamp` — произвольная строка (нс кадра, ISO-время);
+/// Строка stdout. Из скрипта `message` может прийти значением любого типа —
+/// писатель следа (`script/trace.rs`) рендерит его в читаемую строку.
+/// `timestamp` — произвольная строка (нс кадра, ISO-время);
 /// числового типа нет, чтобы пустой словарь Python не упирался в uom.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TraceLog {

@@ -171,7 +171,7 @@ macro_rules! preprocess_host_ops {
                 "host.hline(trace, line) — горизонталь в след",
                 "host.vline(trace, line) — вертикаль в след",
                 "host.markers(trace, markers) — маркеры в след",
-                "host.log(trace, entry) — строка stdout следа",
+                "host.log(trace, entry) — запись stdout следа; entry.message любого типа",
             ]
         }
     };

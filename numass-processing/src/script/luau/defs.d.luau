@@ -70,8 +70,10 @@ export type TraceMarkers = {
     color: TraceColor?,
 }
 
+-- `message` — значение любого типа: рантайм рендерит его в читаемую строку
+-- (таблицы — `{a = 1}`, без адресов `table: 0x…`).
 export type TraceLog = {
-    message: string,
+    message: any,
     timestamp: string?,
 }
 
