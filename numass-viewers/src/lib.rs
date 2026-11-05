@@ -7,8 +7,8 @@ use numass_processing::utils::format_time;
 use numass_processing::{utils::events_to_histogram, viewer::EMPTY_POINT};
 
 use numass_processing::{
-    histogram::HistogramParams, postprocess::PostProcessParams, preprocess::PreprocessParams,
-    process::ProcessParams, types::nanoseconds, viewer::PointState,
+    debug_trace::TraceLog, histogram::HistogramParams, postprocess::PostProcessParams,
+    preprocess::PreprocessParams, process::ProcessParams, types::nanoseconds, viewer::PointState,
 };
 
 pub mod app;
@@ -71,6 +71,25 @@ impl TimestampStats {
 
         (!parts.is_empty()).then(|| parts.join(", "))
     }
+}
+
+/// Строка [`TraceLog`] в том виде, в каком её видит консоль: `[timestamp]
+/// message`; без таймстампа — просто сообщение.
+pub(crate) fn trace_log_line(log: &TraceLog) -> String {
+    match log.timestamp.as_deref() {
+        Some(timestamp) => format!("[{timestamp}] {}", log.message),
+        None => log.message.clone(),
+    }
+}
+
+/// Печатает строку следа в консоль процесса: натив — в stdout, wasm —
+/// в консоль браузера.
+pub(crate) fn print_trace_log(line: &str) {
+    #[cfg(not(target_arch = "wasm32"))]
+    println!("{line}");
+
+    #[cfg(target_arch = "wasm32")]
+    web_sys::console::log_1(&wasm_bindgen::JsValue::from_str(line));
 }
 
 /// Существительное, согласованное с числом: «1 frame», «2 events».
@@ -295,5 +314,17 @@ mod tests {
         };
 
         assert_eq!(stats.label("event").as_deref(), Some("2 events dropped"));
+    }
+
+    #[test]
+    fn trace_log_line_keeps_message_and_prefixes_timestamp() {
+        assert_eq!(
+            trace_log_line(&TraceLog::new("overflow ch 2")),
+            "overflow ch 2"
+        );
+        assert_eq!(
+            trace_log_line(&TraceLog::new("overflow ch 2").at("120")),
+            "[120] overflow ch 2"
+        );
     }
 }

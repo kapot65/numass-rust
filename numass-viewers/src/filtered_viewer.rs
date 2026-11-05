@@ -52,6 +52,8 @@ pub struct FilteredViewer {
     error: Arc<Mutex<Option<String>>>,
     /// Пока идёт репроцесс, повторные клики по apply игнорируются.
     reprocess_running: Arc<Mutex<bool>>,
+    /// Строки stdout следа, уже отданные в консоль.
+    trace_console: TraceConsole,
     /// След открытого кадра. Хранится один: смена кадра или шагов сбрасывает его.
     /// Пока воркер считает кадр, график — индикатор загрузки.
     /// Натив считает кадр сразу, слот ему не нужен.
@@ -69,6 +71,54 @@ struct OpenSlot {
     generation: u64,
     pending: bool,
     ready: Option<Result<(ProcessedFrame, DebugTrace), String>>,
+}
+
+/// Вывод строк [`DebugTrace::stdout`] в консоль процесса: натив — stdout,
+/// wasm — консоль браузера.
+///
+/// След открытого кадра пересобирается на каждый кадр отрисовки, поэтому
+/// строки печатаются один раз при смене кадра или шагов: иначе сообщение
+/// скрипта уходило бы в консоль на каждый repaint.
+struct TraceConsole {
+    /// Кадр и шаги, для которых строки уже напечатаны.
+    printed_for: Mutex<Option<(u64, Vec<PreprocessStep>)>>,
+}
+
+impl Default for TraceConsole {
+    fn default() -> Self {
+        Self {
+            printed_for: Mutex::new(None),
+        }
+    }
+}
+
+impl TraceConsole {
+    /// Печатает строки следа, если с прошлого вызова сменился кадр или шаги.
+    fn flush(&self, time: u64, steps: &[PreprocessStep], trace: &DebugTrace) {
+        self.flush_to(time, steps, trace, crate::print_trace_log);
+    }
+
+    /// То же с подменяемым выводом: тесту нужен `flush` без печати.
+    fn flush_to(
+        &self,
+        time: u64,
+        steps: &[PreprocessStep],
+        trace: &DebugTrace,
+        mut print: impl FnMut(&str),
+    ) {
+        let mut printed_for = self.printed_for.lock();
+        if let Some((printed_time, printed_steps)) = printed_for.as_ref()
+            && *printed_time == time
+            && printed_steps.as_slice() == steps
+        {
+            return;
+        }
+        *printed_for = Some((time, steps.to_vec()));
+
+        for log in trace.stdout.iter().flatten() {
+            print(&crate::trace_log_line(log));
+        }
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -107,6 +157,7 @@ impl FilteredViewer {
                     current: 0,
                     error: Arc::new(Mutex::new(Some(err.to_string()))),
                     reprocess_running: Arc::new(Mutex::new(false)),
+                    trace_console: TraceConsole::default(),
                     #[cfg(target_arch = "wasm32")]
                     open: Arc::new(Mutex::new(OpenSlot::default())),
                 };
@@ -125,6 +176,7 @@ impl FilteredViewer {
             current: 0,
             error: Arc::new(Mutex::new(None)),
             reprocess_running: Arc::new(Mutex::new(false)),
+            trace_console: TraceConsole::default(),
             #[cfg(target_arch = "wasm32")]
             open: Arc::new(Mutex::new(OpenSlot::default())),
         };
@@ -361,7 +413,12 @@ impl FilteredViewer {
         let Some((processed, mut trace)) = open else {
             return PlotOf::Loading;
         };
-        if let Err(err) = self.trace_open_frame(time, &processed, &mut trace) {
+        let traced = self.trace_open_frame(time, &processed, &mut trace);
+        // Строки следа печатаются и при ошибке пайплайна: скрипт уже отработал,
+        // и его сообщения — часть диагностики.
+        self.trace_console
+            .flush(time, &self.preprocess_params.steps, &trace);
+        if let Err(err) = traced {
             return PlotOf::Message(err);
         }
         PlotOf::Ready(trace)
@@ -600,5 +657,34 @@ impl eframe::App for FilteredViewer {
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// След открытого кадра пересобирается на каждый кадр отрисовки: строки
+    /// stdout печатаются один раз на кадр и шаги, а не на каждый repaint.
+    #[test]
+    fn trace_console_prints_once_per_frame_and_steps() {
+        let console = TraceConsole::default();
+        let steps = vec![PreprocessStep::Invert {}];
+        let mut trace = DebugTrace::default();
+        trace.log("overflow ch 2", Some("120".to_owned()));
+
+        let mut printed = Vec::new();
+
+        console.flush_to(5, &steps, &trace, |line| printed.push(line.to_owned()));
+        console.flush_to(5, &steps, &trace, |line| printed.push(line.to_owned()));
+        assert_eq!(printed, ["[120] overflow ch 2"]);
+
+        // Смена кадра печатает строки заново: они относятся к другому кадру.
+        console.flush_to(6, &steps, &trace, |line| printed.push(line.to_owned()));
+        assert_eq!(printed.len(), 2);
+
+        // Смена шагов — тоже новый прогон скрипта.
+        console.flush_to(6, &[], &trace, |line| printed.push(line.to_owned()));
+        assert_eq!(printed.len(), 3);
     }
 }
