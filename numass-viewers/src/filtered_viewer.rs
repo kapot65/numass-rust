@@ -45,13 +45,20 @@ pub struct FilteredViewer {
     /// Результат предобработки; пишется задачей репроцесса, читается ui.
     processed: Arc<Mutex<ProcessedPoint>>,
     raw_hidden_seeded: bool,
+    /// Времена кадров с событиями в `range` (триггеры): стрелки листают по ним.
     indexes: Arc<Mutex<Option<Vec<u64>>>>,
+    /// Все времена кадров точки, отсортированы: отображаемый список в режиме
+    /// «все кадры». Стрелки при этом всё равно прыгают по `indexes`.
+    all_frames: Vec<u64>,
+    /// Режим отрисовки всех кадров, а не только кадров с событиями.
+    /// Выключен по умолчанию, чтобы не менять привычный UX.
+    show_all_frames: bool,
     current: usize,
     /// Ошибка пайплайна (скрипт/данные): рисуется банером вместо графика,
-    /// снимается успешным репроцессом.
+    /// снимается успешным reapply.
     error: Arc<Mutex<Option<String>>>,
-    /// Пока идёт репроцесс, повторные клики по apply игнорируются.
-    reprocess_running: Arc<Mutex<bool>>,
+    /// Пока идёт reapply, повторные клики по кнопке игнорируются.
+    reapply_triggers_running: Arc<Mutex<bool>>,
     /// Строки stdout следа, уже отданные в консоль.
     trace_console: TraceConsole,
     /// След открытого кадра. Хранится один: смена кадра или шагов сбрасывает его.
@@ -154,15 +161,19 @@ impl FilteredViewer {
                     processed: Arc::new(Mutex::new(ProcessedPoint::default())),
                     raw_hidden_seeded: false,
                     indexes: Arc::new(Mutex::new(None)),
+                    all_frames: Vec::new(),
+                    show_all_frames: false,
                     current: 0,
                     error: Arc::new(Mutex::new(Some(err.to_string()))),
-                    reprocess_running: Arc::new(Mutex::new(false)),
+                    reapply_triggers_running: Arc::new(Mutex::new(false)),
                     trace_console: TraceConsole::default(),
                     #[cfg(target_arch = "wasm32")]
                     open: Arc::new(Mutex::new(OpenSlot::default())),
                 };
             }
         };
+
+        let all_frames: Vec<u64> = extract_waveforms(&point).keys().copied().collect();
 
         let viewer = Self {
             preprocess_params,
@@ -173,9 +184,11 @@ impl FilteredViewer {
             processed: Arc::new(Mutex::new(ProcessedPoint::default())),
             raw_hidden_seeded: false,
             indexes: Arc::new(Mutex::new(None)),
+            all_frames,
+            show_all_frames: false,
             current: 0,
             error: Arc::new(Mutex::new(None)),
-            reprocess_running: Arc::new(Mutex::new(false)),
+            reapply_triggers_running: Arc::new(Mutex::new(false)),
             trace_console: TraceConsole::default(),
             #[cfg(target_arch = "wasm32")]
             open: Arc::new(Mutex::new(OpenSlot::default())),
@@ -183,7 +196,7 @@ impl FilteredViewer {
 
         // Первый прогон здесь и синхронизован await'ом: вьюер появится после
         // полной загрузки, одинаково на обеих платформах.
-        FilteredViewer::reprocess_task(
+        FilteredViewer::reapply_triggers_task(
             Arc::clone(&viewer.point),
             viewer.preprocess_params.steps.clone(),
             viewer.process.clone(),
@@ -192,7 +205,7 @@ impl FilteredViewer {
             Arc::clone(&viewer.processed),
             Arc::clone(&viewer.indexes),
             Arc::clone(&viewer.error),
-            Arc::clone(&viewer.reprocess_running),
+            Arc::clone(&viewer.reapply_triggers_running),
             None,
         )
         .await;
@@ -200,17 +213,17 @@ impl FilteredViewer {
         viewer
     }
 
-    /// Кнопка apply: запуск репроцесса в фоне.
-    fn reprocess(&mut self, ctx: eframe::egui::Context) {
+    /// Кнопка reapply triggers: перезапуск пайплайна в фоне.
+    fn reapply_triggers(&mut self, ctx: eframe::egui::Context) {
         {
-            let mut running = self.reprocess_running.lock();
+            let mut running = self.reapply_triggers_running.lock();
             if *running {
                 return;
             }
             *running = true;
         }
 
-        spawn(Self::reprocess_task(
+        spawn(Self::reapply_triggers_task(
             Arc::clone(&self.point),
             self.preprocess_params.steps.clone(),
             self.process.clone(),
@@ -219,7 +232,7 @@ impl FilteredViewer {
             Arc::clone(&self.processed),
             Arc::clone(&self.indexes),
             Arc::clone(&self.error),
-            Arc::clone(&self.reprocess_running),
+            Arc::clone(&self.reapply_triggers_running),
             Some(ctx),
         ));
     }
@@ -230,7 +243,7 @@ impl FilteredViewer {
     /// скриптовый шаг `worker::apply_waveforms_with` (native — локально,
     /// wasm — отдельный worker-модуль, Lua-throw не убивает интерфейс).
     #[allow(clippy::too_many_arguments)]
-    async fn reprocess_task(
+    async fn reapply_triggers_task(
         point: Arc<rsb_event::Point>,
         steps: Vec<PreprocessStep>,
         process: ProcessParams,
@@ -457,19 +470,48 @@ impl FilteredViewer {
         Ok(())
     }
 
-    fn inc(&mut self) {
-        if let Some(len) = self.indexes.lock().as_ref().map(|indexes| indexes.len())
-            && len > 0
-            && self.current + 1 < len
-        {
-            self.current += 1
+    /// Отображаемый список кадров: все кадры в режиме «все кадры»,
+    /// иначе только кадры с событиями (триггеры).
+    fn displayed_frames(&self) -> Vec<u64> {
+        if self.show_all_frames {
+            self.all_frames.clone()
+        } else {
+            self.indexes.lock().clone().unwrap_or_default()
         }
     }
 
-    fn dec(&mut self) {
-        if self.indexes.lock().is_some() && self.current != 0 {
-            self.current -= 1
+    /// Позицию `current` переставляет на следующий (вперёд) или предыдущий
+    /// (назад) кадр с событием относительно текущего отображаемого кадра.
+    /// В режиме «все кадры» слайдер ходит по всем кадрам, а стрелки —
+    /// только по триггерам.
+    fn step_to_triggers(&mut self, forward: bool) {
+        let indexes = match self.indexes.lock().as_ref() {
+            Some(indexes) if !indexes.is_empty() => indexes.clone(),
+            _ => return,
+        };
+        let displayed = self.displayed_frames();
+        if displayed.is_empty() || self.current >= displayed.len() {
+            return;
         }
+        let time = displayed[self.current];
+        let target = if forward {
+            indexes.iter().copied().find(|&t| t > time)
+        } else {
+            indexes.iter().copied().rev().find(|&t| t < time)
+        };
+        if let Some(target) = target
+            && let Some(pos) = displayed.iter().position(|&t| t == target)
+        {
+            self.current = pos;
+        }
+    }
+
+    fn inc(&mut self) {
+        self.step_to_triggers(true);
+    }
+
+    fn dec(&mut self) {
+        self.step_to_triggers(false);
     }
 }
 
@@ -501,8 +543,7 @@ impl eframe::App for FilteredViewer {
         let ctx = ui.ctx().clone();
         ctx.set_visuals(Visuals::dark());
 
-        let indexes_len = self.indexes.lock().as_ref().map(|indexes| indexes.len());
-        let reprocess_running = *self.reprocess_running.lock();
+        let reapply_running = *self.reapply_triggers_running.lock();
         let mut slider_resp: Option<egui::Response> = None;
 
         eframe::egui::Panel::left("parameters").show(ui, |ui| {
@@ -527,13 +568,17 @@ impl eframe::App for FilteredViewer {
             ui.add(egui::Slider::new(&mut max, HISTOGRAM_MIN..=HISTOGRAM_MAX).text("right"));
             self.range = min..max;
 
-            let apply_label = if reprocess_running {
+            ui.separator();
+            ui.checkbox(&mut self.show_all_frames, "all frames");
+
+            ui.separator();
+            let apply_label = if reapply_running {
                 "processing..."
             } else {
-                "apply"
+                "reapply triggers"
             };
             if ui.button(apply_label).clicked() {
-                self.reprocess(ctx.clone());
+                self.reapply_triggers(ctx.clone());
             }
         });
 
@@ -550,15 +595,18 @@ impl eframe::App for FilteredViewer {
             });
         }
 
-        if self
-            .indexes
-            .lock()
-            .as_ref()
-            .is_none_or(|indexes| indexes.is_empty())
-        {
+        // Отображаемый список кадров: все кадры или только с событиями.
+        // None у indexes — ещё не посчитано; показываем загрузку.
+        let frames_loading = self.indexes.lock().is_none();
+        let displayed = self.displayed_frames();
+        if self.current >= displayed.len() {
+            self.current = displayed.len().saturating_sub(1);
+        }
+
+        if frames_loading || displayed.is_empty() {
             eframe::egui::CentralPanel::default().show(ui, |ui| {
                 ui.centered_and_justified(|ui| {
-                    if reprocess_running {
+                    if reapply_running {
                         ui.spinner();
                     } else {
                         ui.label("No data to display");
@@ -580,68 +628,58 @@ impl eframe::App for FilteredViewer {
 
                     ui.style_mut().spacing.slider_width = width - 450.0;
 
-                    if let Some(len) = indexes_len {
-                        slider_resp = Some(ui.add(
-                            eframe::egui::Slider::new(&mut self.current, 0..=len - 1).step_by(1.0),
-                        ));
-                        if ui.button("<").clicked() {
-                            self.dec();
-                        }
-                        if ui.button(">").clicked() {
-                            self.inc();
-                        }
+                    let len = displayed.len();
+                    slider_resp = Some(ui.add(
+                        eframe::egui::Slider::new(&mut self.current, 0..=len - 1).step_by(1.0),
+                    ));
+                    if ui.button("<").clicked() {
+                        self.dec();
+                    }
+                    if ui.button(">").clicked() {
+                        self.inc();
                     }
 
-                    if let Some(indexes) = self.indexes.lock().as_ref() {
-                        ui.label(format_time(nanoseconds(indexes[self.current] as f64)));
-                    }
+                    ui.label(format_time(nanoseconds(displayed[self.current] as f64)));
                 })
             });
 
             eframe::egui::CentralPanel::default().show(ui, |ui| {
-                let plot_response = if let Some(indexes) = self.indexes.lock().as_ref() {
-                    if indexes.is_empty() {
-                        None
-                    } else {
-                        let position = indexes[self.current];
-                        // След открытого кадра. None — воркер считает, график
-                        // заменяется индикатором загрузки. Ошибка живёт один кадр:
-                        // на его месте, не в баннере над слайдером.
-                        match self.plot_of(position, ui) {
-                            PlotOf::Loading => {
-                                ui.spinner();
-                                None
-                            }
-                            PlotOf::Message(err) => {
-                                plot_message(ui, err);
-                                None
-                            }
-                            PlotOf::Ready(trace) => {
-                                let legend = if self.raw_hidden_seeded {
-                                    Legend::default()
-                                } else {
-                                    self.raw_hidden_seeded = true;
-                                    Legend::default().hidden_items(
-                                        (0..7).map(|ch| egui::Id::new(format!("ch #{}", ch + 1))),
-                                    )
-                                };
-                                Some(
-                                    egui_plot::Plot::new("waveforms")
-                                        .legend(legend)
-                                        .x_axis_label("Time")
-                                        .y_axis_label("Amplitude")
-                                        .x_axis_formatter(|mark, _| {
-                                            format_time(nanoseconds(mark.value))
-                                        })
-                                        .label_formatter(waveform_hover_label)
-                                        .show(ui, |plot_ui| draw_egui(&trace, plot_ui)),
+                let plot_response = {
+                    let position = displayed[self.current];
+                    // След открытого кадра. None — воркер считает, график
+                    // заменяется индикатором загрузки. Ошибка живёт один кадр:
+                    // на его месте, не в баннере над слайдером.
+                    match self.plot_of(position, ui) {
+                        PlotOf::Loading => {
+                            ui.spinner();
+                            None
+                        }
+                        PlotOf::Message(err) => {
+                            plot_message(ui, err);
+                            None
+                        }
+                        PlotOf::Ready(trace) => {
+                            let legend = if self.raw_hidden_seeded {
+                                Legend::default()
+                            } else {
+                                self.raw_hidden_seeded = true;
+                                Legend::default().hidden_items(
+                                    (0..7).map(|ch| egui::Id::new(format!("ch #{}", ch + 1))),
                                 )
-                            }
+                            };
+                            Some(
+                                egui_plot::Plot::new("waveforms")
+                                    .legend(legend)
+                                    .x_axis_label("Time")
+                                    .y_axis_label("Amplitude")
+                                    .x_axis_formatter(|mark, _| {
+                                        format_time(nanoseconds(mark.value))
+                                    })
+                                    .label_formatter(waveform_hover_label)
+                                    .show(ui, |plot_ui| draw_egui(&trace, plot_ui)),
+                            )
                         }
                     }
-                } else {
-                    ui.spinner();
-                    None
                 };
 
                 // Стрелки листания — только при наведении на слайдер позиции
@@ -686,5 +724,70 @@ mod tests {
         // Смена шагов — тоже новый прогон скрипта.
         console.flush_to(6, &[], &trace, |line| printed.push(line.to_owned()));
         assert_eq!(printed.len(), 3);
+    }
+
+    /// Конструктор вьюера без загрузки файла: только поля, нужные навигации.
+    fn viewer_for_navigation(all_frames: Vec<u64>, triggers: Vec<u64>) -> FilteredViewer {
+        FilteredViewer {
+            preprocess_params: PreprocessParams { steps: vec![] },
+            process: ProcessParams::default(),
+            postprocess: PostProcessParams::default(),
+            range: 0.0..1.0,
+            point: Arc::new(rsb_event::Point::default()),
+            processed: Arc::new(Mutex::new(ProcessedPoint::default())),
+            raw_hidden_seeded: false,
+            indexes: Arc::new(Mutex::new(Some(triggers))),
+            all_frames,
+            show_all_frames: true,
+            current: 0,
+            error: Arc::new(Mutex::new(None)),
+            reapply_triggers_running: Arc::new(Mutex::new(false)),
+            trace_console: TraceConsole::default(),
+            #[cfg(target_arch = "wasm32")]
+            open: Arc::new(Mutex::new(OpenSlot::default())),
+        }
+    }
+
+    /// В режиме «все кадры» слайдер показывает все кадры, а стрелки прыгают
+    /// только на кадры с событиями (триггеры).
+    #[test]
+    fn arrows_step_over_all_frames_to_next_trigger() {
+        // Триггеры: 20 и 50; все кадры: 10, 20, 30, 40, 50.
+        let mut viewer = viewer_for_navigation(vec![10, 20, 30, 40, 50], vec![20, 50]);
+
+        // На кадре 10 (без события) вперёд — прыжок на 20, а не на 30.
+        viewer.inc();
+        assert_eq!(viewer.displayed_frames()[viewer.current], 20);
+
+        // Со следующего триггера 20 вперёд — на 50.
+        viewer.inc();
+        assert_eq!(viewer.displayed_frames()[viewer.current], 50);
+
+        // Дальше триггеров нет: позиция не меняется.
+        viewer.inc();
+        assert_eq!(viewer.displayed_frames()[viewer.current], 50);
+
+        // Назад с 50 — на 20.
+        viewer.dec();
+        assert_eq!(viewer.displayed_frames()[viewer.current], 20);
+
+        // Назад с первого триггера — некуда: остаёмся.
+        viewer.dec();
+        viewer.dec();
+        assert_eq!(viewer.displayed_frames()[viewer.current], 20);
+    }
+
+    /// В обычном режиме (только триггеры) стрелки листают соседние триггеры.
+    #[test]
+    fn arrows_step_between_triggers_in_trigger_mode() {
+        let mut viewer = viewer_for_navigation(vec![10, 20, 30], vec![10, 30]);
+        viewer.show_all_frames = false;
+
+        viewer.inc();
+        assert_eq!(viewer.current, 1);
+        viewer.dec();
+        assert_eq!(viewer.current, 0);
+        viewer.dec();
+        assert_eq!(viewer.current, 0);
     }
 }
