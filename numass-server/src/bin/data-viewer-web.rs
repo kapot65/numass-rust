@@ -29,8 +29,9 @@ use numass_processing::{
     numass::{self, protos::rsb_event},
     postprocess::post_process,
     preprocess::StaticPointParams,
-    process::{HistParams, extract_events},
+    process::{HistParams, PointHistogramQuery, PointHistogramResult, extract_events},
     types::NumassEvents,
+    utils::events_to_histogram,
     viewer::ToROOTOptions,
 };
 use numass_server::Opt;
@@ -191,6 +192,66 @@ async fn main() {
                 .body(Body::from(body))
                 .unwrap())
         }))
+        .route("/api/process/histogram/{*path}", get(|
+                State(args): State<Opt>,
+                Path(filepath): Path<PathBuf>,
+                RawQuery(query): RawQuery,
+            | async move {
+            let Ok(PointHistogramQuery {
+                preprocess,
+                process,
+                postprocess,
+                histogram,
+            }) = PointHistogramQuery::from_query_string(&query.unwrap_or_default())
+            else {
+                return Err((StatusCode::BAD_REQUEST, "invalid histogram params".into()));
+            };
+
+            let mut point_file = tokio::fs::File::open(args.directory.join(&filepath)).await
+                .map_err(|err| (StatusCode::NOT_FOUND, format!("cannot open {filepath:?}: {err}")))?;
+            if let Ok(DFMessage {
+                meta,
+                data,
+            }) = read_df_message::<numass::NumassMeta>(&mut point_file).await
+                && let numass::NumassMeta::Reply(numass::Reply::AcquirePoint { .. }) = &meta
+            {
+                let data = data
+                    .ok_or((StatusCode::INTERNAL_SERVER_ERROR, "point message without data".into()))?;
+                let point = rsb_event::Point::parse_from_bytes(&data)
+                    .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, format!("broken point data: {err}")))?;
+
+                // Ошибка пайплайна (скриптовый шаг и т.п.) — HTTP 500 с текстом
+                // ошибки: веб-клиент показывает её как ошибку точки, не падает.
+                let extracted = extract_events(Some(meta), point, &preprocess, &process)
+                    .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+                let out = match postprocess {
+                    Some(postprocessing) => Some(
+                        post_process(extracted, &postprocessing)
+                            .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?,
+                    ),
+                    None => Some(extracted),
+                };
+                // Сервер считает гистограмму сам: веб-клиенту уходят только
+                // бины и статические параметры точки, не события (их может
+                // быть миллионы). Объём ответа — тысячи чисел, поэтому обычный
+                // JSON вместо messagepack: проще отлаживать, разница в байтах
+                // несущественна.
+                let body = match out {
+                    Some((events, point)) => Json(Some(PointHistogramResult {
+                        histogram: events_to_histogram(events, histogram),
+                        point,
+                    }))
+                    .into_response(),
+                    None => Json::<Option<PointHistogramResult>>(None).into_response(),
+                };
+
+                return Ok(body);
+            }
+
+            // Мета не читается или не AcquirePoint — пустой ответ (None):
+            // тот же результат Ok(None), что у native process_point.
+            Ok(Json::<Option<PointHistogramResult>>(None).into_response())
+        }))
         .route("/files", any(handle_dav))
         .route("/files/", any(handle_dav))
         .route("/files/{*path}", any(handle_dav))
@@ -239,26 +300,6 @@ async fn main() {
                     .header("content-type", "application/wasm")
                     .body(Body::from(
                         include_bytes!("../../dist/worker_bg.wasm").to_vec(),
-                    ))
-                    .unwrap()
-            }),
-        )
-        .route(
-            "/script-worker.js",
-            get(|| async {
-                Response::builder()
-                    .header("content-type", "application/javascript")
-                    .body(Body::from(include_str!("../../dist/script-worker.js")))
-                    .unwrap()
-            }),
-        )
-        .route(
-            "/script-worker_bg.wasm",
-            get(|| async {
-                Response::builder()
-                    .header("content-type", "application/wasm")
-                    .body(Body::from(
-                        include_bytes!("../../dist/script-worker_bg.wasm").to_vec(),
                     ))
                     .unwrap()
             }),
