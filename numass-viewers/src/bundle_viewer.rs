@@ -61,13 +61,12 @@ async fn point_to_chunks(
     let limit_ns = time_ns(limit);
     let bound_ns = acquisition_time(meta.clone()).map(timestamps_bound);
 
-    // Тело `extract_events` с разносом: скриптовый шаг — через `script_worker`
+    // Тело `extract_events` с разносом: скриптовый шаг — через `worker`
     // (wasm: отдельный worker-модуль; native: прямой вызов), остальное — локально.
     let meta_params = StaticPointParams::from_point(meta.clone(), &point);
     let raw = extract_waveforms(&point);
     let processed =
-        crate::script_worker::apply_waveforms_with(&raw, &preprocess.steps, Some(&meta_params))
-            .await?;
+        crate::worker::apply_waveforms_with(&raw, &preprocess.steps, Some(&meta_params)).await?;
     let (events, _) = post_process(
         (extract_processed(&processed, &raw, &process)?, meta_params),
         &postprocess,

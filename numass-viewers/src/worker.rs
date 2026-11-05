@@ -1,20 +1,23 @@
-//! Исполнение preprocess-скриптов вне главного wasm-модуля.
+//! Единый wasm-воркер фоновой обработки (bin `worker` → ассеты `worker.js` +
+//! `worker_bg.wasm`).
 //!
+//! Сейчас единственный вид задач — исполнение preprocess-скриптов:
 //! Lua-ошибки в ulua — это паники (`lua_d_throw` → `panic_any(lua_exception)`),
 //! ловимые `catch_unwind` на границах protected call. На wasm32-unknown-unknown
 //! дефолтная стратегия — `panic = abort`: перехвата нет, и любой `error()` в
 //! пользовательском скрипте уронил бы весь wasm-модуль (trap) и заморозил
-//! интерфейс. Поэтому на web цепочка шагов предобработки исполняется в
-//! отдельном worker-модуле (bin `script-worker` → ассеты `script-worker.js` +
-//! `script-worker_bg.wasm`): trap убивает только воркер, главный модуль
+//! интерфейс. Поэтому на web цепочка шагов предобработки исполняется в этом
+//! отдельном worker-модуле: trap убивает только воркер, главный модуль
 //! остаётся жив и показывает ошибку.
 //!
-//! Протокол — MessagePack поверх postMessage:
-//! - запрос [`ScriptTask`] (кадры i16-кодов, шаги, параметры точки);
-//! - ответ [`ScriptReply`], `Err` — полнотекстовая ошибка с префиксом
-//!   `preprocess script: ...`;
-//! - синтаксис/компиляция: typecheck-гейт отвечает текстом, не исполняя скрипт;
-//! - READY-рукопожатие: задачи копятся в очереди, пока воркер не подтвердит,
+//! Протокол — MessagePack поверх postMessage, с envelope вокруг задачи, чтобы
+//! под новые виды фоновой обработки не ломать формат:
+//! - запрос [`WorkerRequest`] (`id` + [`WorkerTask`]); сейчас единственный
+//!   вариант — [`WorkerTask::Script`];
+//! - ответ [`WorkerReply`]: `id` из запроса + `Result<WorkerResult, String>`;
+//!   `Err` — транспортная ошибка/смерть воркера, `Ok` — ответ задачи;
+//! - синтаксис/компиляция скрипта: typecheck-гейт отвечает текстом, не исполняя;
+//! - READY-рукопожатие: задачи копятся в очереди, пока воркер не подтвердил,
 //!   что установил `onmessage`, — иначе первые задачи теряются молча;
 //! - runtime-throw добивает воркер; главный поток узнает через `onerror` и
 //!   получает `Err` для всех активных задач, воркер пересоздается лениво;
@@ -49,10 +52,25 @@ use {
 const DEATH_TEXT: &str =
     "preprocess script: скрипт уронил worker (runtime fault); точная причина — в консоли браузера";
 
-/// Задача worker'а: исполнить цепочку шагов предобработки (включая Script).
+/// Envelope запроса к воркеру: `id` для сопоставления ответа + задача.
+/// Новый вид фоновой обработки — новый вариант [`WorkerTask`], транспорт
+/// (рукопожатие, смерть воркера, очередь) при этом не меняется.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct WorkerRequest {
+    pub(crate) id: u64,
+    pub(crate) task: WorkerTask,
+}
+
+/// Задача воркера.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) enum WorkerTask {
+    /// Исполнить цепочку шагов предобработки (включая Script).
+    Script(ScriptTask),
+}
+
+/// Задача исполнения цепочки шагов предобработки (включая Script).
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct ScriptTask {
-    pub(crate) id: u64,
     pub(crate) steps: Vec<PreprocessStep>,
     /// Кадры точки в i16-кодах.
     pub(crate) frames: BTreeMap<u64, BTreeMap<u8, Vec<i16>>>,
@@ -63,10 +81,23 @@ pub(crate) struct ScriptTask {
     pub(crate) trace: bool,
 }
 
-/// Ответ worker'а. `Err` — полнотекстовая ошибка шага.
+/// Envelope ответа воркера: `id` из [`WorkerRequest`] +
+/// `Err` (транспортная ошибка/смерть воркера) либо ответ задачи.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct WorkerReply {
+    pub(crate) id: u64,
+    pub(crate) result: Result<WorkerResult, String>,
+}
+
+/// Ответ на конкретную задачу; новый вариант под каждый [`WorkerTask`].
+#[derive(Serialize, Deserialize)]
+pub(crate) enum WorkerResult {
+    Script(ScriptReply),
+}
+
+/// Ответ на [`WorkerTask::Script`]. `Err` — полнотекстовая ошибка шага.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct ScriptReply {
-    pub(crate) id: u64,
     pub(crate) result: Result<ProcessedPoint, String>,
     /// Заполнен только при [`ScriptTask::trace`]: след этого одного кадра.
     #[serde(default)]
@@ -87,7 +118,7 @@ pub(crate) async fn apply_waveforms_with(
 ) -> Result<ProcessedPoint, PipelineError> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        return numass_processing::preprocess::apply_waveforms_with(waveforms, steps, point);
+        numass_processing::preprocess::apply_waveforms_with(waveforms, steps, point)
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -100,18 +131,27 @@ pub(crate) async fn apply_waveforms_with(
         {
             return numass_processing::preprocess::apply_waveforms_with(waveforms, steps, point);
         }
-        let task = ScriptTask {
+        let request = WorkerRequest {
             id: reserve_id(),
-            steps: steps.to_vec(),
-            // Копия кадров (в FAST-виде отсчеты заимствованы из точки).
-            frames: waveforms.iter().map(copy_frame).collect(),
-            point: point.cloned(),
-            trace: false,
+            task: WorkerTask::Script(ScriptTask {
+                steps: steps.to_vec(),
+                // Копия кадров (в FAST-виде отсчеты заимствованы из точки).
+                frames: waveforms.iter().map(copy_frame).collect(),
+                point: point.cloned(),
+                trace: false,
+            }),
         };
-        let request = rmp_serde::to_vec(&task).expect("ScriptTask serialization");
-        let reply_bytes = await_reply(task.id, &request).await;
-        let reply: ScriptReply = rmp_serde::from_slice(&reply_bytes).expect("ScriptReply decoding");
-        reply.result.map_err(PipelineError::Data)
+        let request_bytes = rmp_serde::to_vec(&request).expect("WorkerRequest serialization");
+        let reply_bytes = await_reply(request.id, &request_bytes).await;
+        let reply: WorkerReply = rmp_serde::from_slice(&reply_bytes).expect("WorkerReply decoding");
+        match reply.result {
+            // Сейчас одна задача — один ответ; новые варианты WorkerTask
+            // добавятся сюда же ветками.
+            Ok(WorkerResult::Script(script_reply)) => {
+                script_reply.result.map_err(PipelineError::Data)
+            }
+            Err(err) => Err(PipelineError::Data(err)),
+        }
     }
 }
 
@@ -127,26 +167,26 @@ fn copy_frame((time, frame): (&u64, &BTreeMap<u8, &[i16]>)) -> (u64, BTreeMap<u8
 }
 
 // ---------------------------------------------------------------------------
-// worker side (bin `script-worker`)
+// worker side (bin `worker`)
 // ---------------------------------------------------------------------------
 
-/// Точка входа bin `script-worker`: подписка на postMessage
+/// Точка входа bin `worker`: подписка на postMessage
 /// (тело — wasm-only; нативная сборка bin'а отбивает паникой).
 #[cfg(target_arch = "wasm32")]
-pub fn run_script_worker() {
+pub fn run_worker() {
     let scope: DedicatedWorkerGlobalScope = js_sys::global().unchecked_into();
     let scope_for_post = scope.clone();
     let on_message = Closure::wrap(Box::new(move |event: MessageEvent| {
         let bytes = event.data().unchecked_into::<js_sys::Uint8Array>().to_vec();
-        let Ok(task) = rmp_serde::from_slice::<ScriptTask>(&bytes) else {
-            // Битая задача — ошибка транспорта, не скрипта; воркер остаётся жив.
+        let Ok(request) = rmp_serde::from_slice::<WorkerRequest>(&bytes) else {
+            // Битая задача — ошибка транспорта, не задачи; воркер остаётся жив.
             web_sys::console::error_1(&JsValue::from_str(&format!(
-                "script-worker: undecodable ScriptTask ({} bytes)",
+                "worker: undecodable WorkerRequest ({} bytes)",
                 bytes.len()
             )));
             return;
         };
-        let reply = dispatch(task);
+        let reply = dispatch(request);
         // Именованная карта, не массив: поля со `skip_serializing_if`
         // (цвет, стиль) иначе сдвигают массив, и декодер читает `y`
         // как вариант enum. Браузер такой ответ молча выбрасывает.
@@ -157,7 +197,7 @@ pub fn run_script_worker() {
             Err(err) => {
                 // Без ответа задача в главном модуле висит вечно.
                 web_sys::console::error_1(&JsValue::from_str(&format!(
-                    "script-worker: reply serialization failed: {err}"
+                    "worker: reply serialization failed: {err}"
                 )));
             }
         }
@@ -169,14 +209,26 @@ pub fn run_script_worker() {
     let _ = scope.post_message(&js_sys::JsString::from("READY").into());
 }
 
-/// Исполнить задачу worker'а: typecheck-гейт, потом цепочка шагов
-/// (включая скриптовый шаг). Одна реализация для wasm-worker'а и для
-/// нативных тестов протокола.
+/// Исполнить запрос воркера: по варианту [`WorkerTask`] — своя задача.
+/// Одна реализация для wasm-worker'а и для нативных тестов протокола.
 ///
 /// Нативно вне теста протокола функция мертва (весь glue под cfg(wasm32)) —
 /// отсюда `allow(dead_code)`.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-pub(crate) fn dispatch(task: ScriptTask) -> ScriptReply {
+pub(crate) fn dispatch(request: WorkerRequest) -> WorkerReply {
+    let result = match request.task {
+        WorkerTask::Script(task) => Ok(WorkerResult::Script(dispatch_script(task))),
+    };
+    WorkerReply {
+        id: request.id,
+        result,
+    }
+}
+
+/// Исполнить скриптовую задачу: typecheck-гейт, потом цепочка шагов
+/// (включая скриптовый шаг).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn dispatch_script(task: ScriptTask) -> ScriptReply {
     // Гейт type-check: ошибки сигнатур/аргументов/nil-полей не доходят до
     // исполнения, а возвращаются текстом (на wasm иначе это был бы trap worker'а).
     for step in &task.steps {
@@ -184,7 +236,6 @@ pub(crate) fn dispatch(task: ScriptTask) -> ScriptReply {
             && let Err(diagnostics) = numass_processing::script::typecheck_script(source)
         {
             return ScriptReply {
-                id: task.id,
                 result: Err(format!("preprocess script: {diagnostics}")),
                 trace: None,
             };
@@ -210,14 +261,12 @@ pub(crate) fn dispatch(task: ScriptTask) -> ScriptReply {
     if task.trace {
         let Some((_, frame)) = waveforms.iter().next() else {
             return ScriptReply {
-                id: task.id,
                 result: Err("trace requested for an empty point".to_owned()),
                 trace: None,
             };
         };
         if waveforms.len() != 1 {
             return ScriptReply {
-                id: task.id,
                 result: Err("trace requested for more than one frame".to_owned()),
                 trace: None,
             };
@@ -225,12 +274,10 @@ pub(crate) fn dispatch(task: ScriptTask) -> ScriptReply {
         let mut trace = DebugTrace::default();
         return match apply_frame_traced(frame, &task.steps, Some(&mut trace)) {
             Ok(processed) => ScriptReply {
-                id: task.id,
                 result: Ok(BTreeMap::from([(0, processed)])),
                 trace: Some(trace),
             },
             Err(err) => ScriptReply {
-                id: task.id,
                 result: Err(err.to_string()),
                 trace: None,
             },
@@ -243,12 +290,10 @@ pub(crate) fn dispatch(task: ScriptTask) -> ScriptReply {
         task.point.as_ref(),
     ) {
         Ok(processed) => ScriptReply {
-            id: task.id,
             result: Ok(processed),
             trace: None,
         },
         Err(err) => ScriptReply {
-            id: task.id,
             result: Err(err.to_string()),
             trace: None,
         },
@@ -277,18 +322,27 @@ pub(crate) async fn apply_open_frame(
             DebugTrace::default(),
         ));
     }
-    let task = ScriptTask {
+    let request = WorkerRequest {
         id: reserve_id(),
-        steps: steps.to_vec(),
-        frames: BTreeMap::from([(0, frame.clone())]),
-        point: None,
-        trace: true,
+        task: WorkerTask::Script(ScriptTask {
+            steps: steps.to_vec(),
+            frames: BTreeMap::from([(0, frame.clone())]),
+            point: None,
+            trace: true,
+        }),
     };
-    let request = rmp_serde::to_vec(&task).expect("ScriptTask serialization");
-    let reply_bytes = await_reply(task.id, &request).await;
-    let reply: ScriptReply = rmp_serde::from_slice(&reply_bytes).expect("ScriptReply decoding");
-    let processed = reply.result.map_err(PipelineError::Data)?;
-    let trace = reply.trace.unwrap_or_default();
+    let request_bytes = rmp_serde::to_vec(&request).expect("WorkerRequest serialization");
+    let reply_bytes = await_reply(request.id, &request_bytes).await;
+    let reply: WorkerReply = rmp_serde::from_slice(&reply_bytes).expect("WorkerReply decoding");
+    let result = match reply.result {
+        Ok(WorkerResult::Script(script_reply)) => script_reply,
+        Err(err) => ScriptReply {
+            result: Err(err),
+            trace: None,
+        },
+    };
+    let processed = result.result.map_err(PipelineError::Data)?;
+    let trace = result.trace.unwrap_or_default();
     Ok((processed.into_values().next().unwrap_or_default(), trace))
 }
 
@@ -297,7 +351,7 @@ pub(crate) async fn apply_open_frame(
 // ---------------------------------------------------------------------------
 
 #[cfg(target_arch = "wasm32")]
-struct ScriptWorkerState {
+struct WorkerState {
     worker: Option<Worker>,
     /// id → resolve-колбек JS-промиса ожидания ответа.
     pending: BTreeMap<u64, js_sys::Function>,
@@ -310,15 +364,15 @@ struct ScriptWorkerState {
 
 #[cfg(target_arch = "wasm32")]
 thread_local! {
-    static SCRIPT_WORKER: RefCell<Option<ScriptWorkerState>> =
+    static WORKER: RefCell<Option<WorkerState>> =
         const { RefCell::new(None) };
 }
 
 #[cfg(target_arch = "wasm32")]
-fn with_state<T>(f: impl FnOnce(&mut ScriptWorkerState) -> T) -> T {
-    SCRIPT_WORKER.with(|cell| {
+fn with_state<T>(f: impl FnOnce(&mut WorkerState) -> T) -> T {
+    WORKER.with(|cell| {
         let mut state = cell.borrow_mut();
-        f(state.get_or_insert_with(|| ScriptWorkerState {
+        f(state.get_or_insert_with(|| WorkerState {
             worker: None,
             pending: Default::default(),
             next_id: 0,
@@ -341,7 +395,7 @@ fn reserve_id() -> u64 {
 /// Смерть или неудачная инициализация воркера: все живые задачи (и посланные,
 /// и ждущие READY — их id уже в pending) разрешаются текстом ошибки,
 /// воркер будет пересоздан лениво при следующей задаче.
-fn fail_worker(state: &mut ScriptWorkerState, message: &str) {
+fn fail_worker(state: &mut WorkerState, message: &str) {
     state.worker = None;
     state.ready = false;
     state.queued.clear();
@@ -352,10 +406,9 @@ fn fail_worker(state: &mut ScriptWorkerState, message: &str) {
         .collect::<Vec<_>>();
     state.pending.clear();
     for (id, resolve) in dying {
-        let payload = rmp_serde::to_vec_named(&ScriptReply {
+        let payload = rmp_serde::to_vec_named(&WorkerReply {
             id,
             result: Err(message.to_owned()),
-            trace: None,
         })
         .expect("failure reply serialization");
         let payload = js_sys::Uint8Array::from(&payload[..]);
@@ -376,15 +429,15 @@ fn spawn_worker() -> Worker {
         .expect("self.location.href")
         .as_string()
         .expect("location href is a string");
-    let js_url = Url::new_with_base("./script-worker.js", &base)
-        .expect("script-worker.js url")
+    let js_url = Url::new_with_base("./worker.js", &base)
+        .expect("worker.js url")
         .to_string();
     let wasm_url = js_url.replace(".js", "_bg.wasm");
 
     // При неудачной инициализации wasm шлём INIT_ERROR: иначе READY не придёт
     // никогда и ожидающие задачи повиснут навечно (серый экран без ошибок).
     let bootstrap = format!(
-        r#"importScripts("{js_url}"); wasm_bindgen("{wasm_url}").then(() => {{}}, e => {{ console.error('script-worker wasm init failed:', e); postMessage('INIT_ERROR ' + (e && e.message ? e.message : '' + e)); }});"#
+        r#"importScripts("{js_url}"); wasm_bindgen("{wasm_url}").then(() => {{}}, e => {{ console.error('worker wasm init failed:', e); postMessage('INIT_ERROR ' + (e && e.message ? e.message : '' + e)); }});"#
     );
     let array = js_sys::Array::new();
     array.push(&bootstrap.into());
@@ -392,7 +445,7 @@ fn spawn_worker() -> Worker {
     bag.set_type("application/javascript");
     let blob = Blob::new_with_str_sequence_and_options(&array, &bag).expect("bootstrap blob");
     let url = Url::create_object_url_with_blob(&blob).expect("blob url");
-    let worker = Worker::new(&url).expect("script-worker spawn");
+    let worker = Worker::new(&url).expect("worker spawn");
 
     // Ответ / рукопожатие: READY переводит glue в готовность и выгружает очередь.
     let on_message = Closure::wrap(Box::new(move |event: MessageEvent| {
@@ -416,11 +469,11 @@ fn spawn_worker() -> Worker {
         }
         with_state(|state| {
             let bytes = data.unchecked_into::<js_sys::Uint8Array>().to_vec();
-            let Ok(reply) = rmp_serde::from_slice::<ScriptReply>(&bytes) else {
+            let Ok(reply) = rmp_serde::from_slice::<WorkerReply>(&bytes) else {
                 // Битый ответ не закрывает промис задачи — вечный спиннер;
                 // без лога ошибка transport-слоя была бы совсем невидимой.
                 web_sys::console::error_1(&JsValue::from_str(&format!(
-                    "script-worker: undecodable reply ({} bytes)",
+                    "worker: undecodable reply ({} bytes)",
                     bytes.len()
                 )));
                 return;
@@ -496,21 +549,44 @@ async fn await_reply(id: u64, request: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    fn script_task(
+        steps: Vec<PreprocessStep>,
+        frames: BTreeMap<u64, BTreeMap<u8, Vec<i16>>>,
+        trace: bool,
+    ) -> WorkerRequest {
+        WorkerRequest {
+            id: 7,
+            task: WorkerTask::Script(ScriptTask {
+                steps,
+                frames,
+                point: None,
+                trace,
+            }),
+        }
+    }
+
+    fn dispatch_script_task(request: WorkerRequest) -> ScriptReply {
+        let reply = dispatch(request);
+        assert_eq!(reply.id, 7, "reply id mirrors the request id");
+        let Ok(WorkerResult::Script(script_reply)) = reply.result else {
+            panic!("script task must produce Script reply");
+        };
+        script_reply
+    }
+
     /// Полный пайплайн worker-задачи нативно: typecheck-гейт, Script-шаг,
     /// запись скрипта в кадр — тот же `dispatch`, что исполняет wasm-worker.
     #[test]
     fn dispatch_runs_script_writes_back_samples() {
-        let task = ScriptTask {
-            id: 7,
-            steps: vec![PreprocessStep::Script {
+        let request = script_task(
+            vec![PreprocessStep::Script {
                 source: "return function(frame) frame[1].samples[1] = 42 end".into(),
             }],
-            frames: BTreeMap::from([(0, BTreeMap::from([(1, vec![0i16, 1, 2, 3])]))]),
-            point: None,
-            trace: false,
-        };
+            BTreeMap::from([(0, BTreeMap::from([(1, vec![0i16, 1, 2, 3])]))]),
+            false,
+        );
 
-        let reply = dispatch(task);
+        let reply = dispatch_script_task(request);
         let processed = reply.result.expect("dispatch must succeed");
         assert_eq!(processed[&0][&1].samples[0], 42.0);
     }
@@ -518,19 +594,17 @@ mod tests {
     /// Тайпчек-гейт раньше исполнения: ошибки сигнатур не приводят к прогону.
     #[test]
     fn dispatch_reports_typecheck_errors_as_text() {
-        let task = ScriptTask {
-            id: 9,
-            steps: vec![PreprocessStep::Script {
+        let request = script_task(
+            vec![PreprocessStep::Script {
                 // host.lpf требует 1 аргумент в юанит: вызов без аргумента —
                 // ошибка типов, воркер отвечает текстом и не исполняет скрипт.
                 source: "return function(frame) host.lpf(frame[1]) end".into(),
             }],
-            frames: BTreeMap::from([(0, BTreeMap::from([(0, vec![0i16, 1, 2, 3])]))]),
-            point: None,
-            trace: false,
-        };
+            BTreeMap::from([(0, BTreeMap::from([(0, vec![0i16, 1, 2, 3])]))]),
+            false,
+        );
 
-        let reply = dispatch(task);
+        let reply = dispatch_script_task(request);
         let Err(text) = reply.result else {
             panic!("type error must produce Err reply");
         };
@@ -540,56 +614,54 @@ mod tests {
     /// След — один кадр: `trace: true` возвращает его рядом с обработанным кадром.
     #[test]
     fn dispatch_trace_returns_one_frame() {
-        let task = ScriptTask {
-            id: 3,
-            steps: vec![PreprocessStep::Script {
+        let request = script_task(
+            vec![PreprocessStep::Script {
                 source: "return function(frame, trace) host.log(trace, { message = 'open' }) end"
                     .into(),
             }],
-            frames: BTreeMap::from([(5, BTreeMap::from([(0, vec![1i16, 2])]))]),
-            point: None,
-            trace: true,
-        };
+            BTreeMap::from([(5, BTreeMap::from([(0, vec![1i16, 2])]))]),
+            true,
+        );
 
-        let reply = dispatch(task);
+        let reply = dispatch_script_task(request);
         assert!(reply.result.is_ok());
         let trace = reply.trace.expect("trace of the open frame");
         assert_eq!(trace.stdout.unwrap()[0].message, "open");
     }
 
-    /// След с горизонталью переживает MessagePack: иначе web-вьюер получает
-    /// ответ и молча его выбрасывает, промис не закрывается, спиннер крутится.
+    /// Envelope переживает MessagePack: иначе web-вьюер получает ответ и молча
+    /// его выбрасывает, промис не закрывается, спиннер крутится.
     #[test]
-    fn reply_with_hline_roundtrips_messagepack() {
-        let task = ScriptTask {
-            id: 11,
-            steps: vec![PreprocessStep::Script {
+    fn reply_envelope_roundtrips_messagepack() {
+        let request = script_task(
+            vec![PreprocessStep::Script {
                 source: include_str!("../../numass-processing/src/script/luau/average.luau").into(),
             }],
-            frames: BTreeMap::from([(0, BTreeMap::from([(0, vec![100i16; 40])]))]),
-            point: None,
-            trace: true,
-        };
+            BTreeMap::from([(0, BTreeMap::from([(0, vec![100i16; 40])]))]),
+            true,
+        );
 
-        let reply = dispatch(task);
+        let reply = dispatch(request);
         let bytes = rmp_serde::to_vec_named(&reply).expect("reply serializes");
-        let decoded: ScriptReply = rmp_serde::from_slice(&bytes).expect("reply decodes");
-        assert_eq!(decoded.trace.unwrap().hlines.unwrap()[0].y, 100.0);
+        let decoded: WorkerReply = rmp_serde::from_slice(&bytes).expect("reply decodes");
+        assert_eq!(decoded.id, 7);
+        let Ok(WorkerResult::Script(script_reply)) = decoded.result else {
+            panic!("script task must produce Script reply");
+        };
+        assert_eq!(script_reply.trace.unwrap().hlines.unwrap()[0].y, 100.0);
     }
 
     /// Несколько кадров в один след не пишутся: это ошибка вызывающего.
     #[test]
     fn dispatch_trace_rejects_several_frames() {
         let frame = BTreeMap::from([(0, vec![1i16])]);
-        let task = ScriptTask {
-            id: 4,
-            steps: vec![],
-            frames: BTreeMap::from([(0, frame.clone()), (1, frame)]),
-            point: None,
-            trace: true,
-        };
+        let request = script_task(
+            vec![],
+            BTreeMap::from([(0, frame.clone()), (1, frame)]),
+            true,
+        );
 
-        let reply = dispatch(task);
+        let reply = dispatch_script_task(request);
         let Err(text) = reply.result else {
             panic!("several frames must not share one trace")
         };

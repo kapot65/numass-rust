@@ -114,7 +114,7 @@ pub(crate) fn check_script(source: &str) -> Vec<TypeDiagnostic> {
 
 /// Тайпчек-гейт для рантайма: `Err` с текстом диагностик, без исполнения скрипта.
 ///
-/// Worker `script-worker` прогоняет это до исполнения: ошибки типов/аргументов
+/// Worker `worker` прогоняет это до исполнения: ошибки типов/аргументов
 /// (не-выражающиеся в синтаксисе) возвращаются текстом, а не trap'ом worker'а.
 #[cfg(any(feature = "egui", test))]
 pub fn typecheck_script(source: &str) -> Result<(), String> {

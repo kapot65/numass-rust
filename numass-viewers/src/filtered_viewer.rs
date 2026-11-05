@@ -227,7 +227,7 @@ impl FilteredViewer {
     /// Прогон пайплайна на переданных параметрах со записью в state вьюера.
     ///
     /// Одинаковый на обеих платформах: разница только в том, где исполняет
-    /// скриптовый шаг `script_worker::apply_waveforms_with` (native — локально,
+    /// скриптовый шаг `worker::apply_waveforms_with` (native — локально,
     /// wasm — отдельный worker-модуль, Lua-throw не убивает интерфейс).
     #[allow(clippy::too_many_arguments)]
     async fn reprocess_task(
@@ -252,7 +252,7 @@ impl FilteredViewer {
         let waveforms = extract_waveforms(&point);
 
         let (processed, indexes, error) =
-            match crate::script_worker::apply_waveforms_with(&waveforms, &steps, None).await {
+            match crate::worker::apply_waveforms_with(&waveforms, &steps, None).await {
                 Ok(processed) => {
                     match Self::matching_frames(
                         &processed,
@@ -389,7 +389,7 @@ impl FilteredViewer {
             let open = Arc::clone(&self.open);
             let ctx = ctx.clone();
             spawn(async move {
-                let reply = crate::script_worker::apply_open_frame(&frame, &steps).await;
+                let reply = crate::worker::apply_open_frame(&frame, &steps).await;
                 let mut slot = open.lock();
                 slot.pending = false;
                 // Кадр сменился, пока считали: этот ответ уже не нужен.

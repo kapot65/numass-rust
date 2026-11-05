@@ -4,19 +4,28 @@ use std::{path::PathBuf, sync::Arc};
 use app::ProcessingStatus;
 use egui::mutex::Mutex;
 use numass_processing::utils::format_time;
-use numass_processing::{utils::events_to_histogram, viewer::EMPTY_POINT};
-
 use numass_processing::{
-    debug_trace::TraceLog, histogram::HistogramParams, postprocess::PostProcessParams,
-    preprocess::PreprocessParams, process::ProcessParams, types::nanoseconds, viewer::PointState,
+    debug_trace::TraceLog,
+    histogram::{HistogramParams, PointHistogram},
+    postprocess::PostProcessParams,
+    preprocess::{PreprocessParams, StaticPointParams},
+    process::ProcessParams,
+    types::nanoseconds,
+    viewer::{EMPTY_POINT, PointState},
+};
+
+#[cfg(target_arch = "wasm32")]
+use numass_processing::{
+    process::{PointHistogramQuery, PointHistogramResult},
+    storage::api_url,
 };
 
 pub mod app;
 pub mod bundle_viewer;
 pub mod filtered_viewer;
 pub mod point_viewer;
-pub mod script_worker;
 pub mod trigger_viewer;
+pub mod worker;
 
 /// Статистика сломанных таймстампов точки: сколько поправлено и сколько
 /// отброшено (ремонт — `numass_processing::utils::repair_frame_times`).
@@ -195,46 +204,100 @@ pub async fn process_point(
 ) -> Option<PointState> {
     let modified = numass_processing::storage::load_modified_time(filepath.clone()).await; // TODO: remove clone
 
+    // Ошибка пайплайна (скриптовый шаг) — не паника: вьюер показывает её
+    // пользователю в дереве файлов и не падает.
+    match load_histogram(&filepath, preprocess, process, post_process, histogram).await {
+        Ok(Some((histogram, point))) => Some(point_from_histogram(histogram, point, modified)),
+        Ok(None) => Some(EMPTY_POINT),
+        Err(err) => Some(PointState {
+            opened: true,
+            modified,
+            error: Some(err),
+            ..EMPTY_POINT
+        }),
+    }
+}
+
+fn point_from_histogram(
+    histogram: PointHistogram,
+    point: StaticPointParams,
+    modified: Option<std::time::SystemTime>,
+) -> PointState {
+    let counts = Some(histogram.events_all(None));
+    PointState {
+        opened: true,
+        histogram: Some(histogram),
+        preprocess: Some(point),
+        modified,
+        counts,
+        error: None,
+    }
+}
+
+/// Нативно события читаются с диска и складываются в гистограмму здесь.
+#[cfg(not(target_arch = "wasm32"))]
+async fn load_histogram(
+    filepath: &PathBuf,
+    preprocess: PreprocessParams,
+    process: ProcessParams,
+    post_process: PostProcessParams,
+    histogram: HistogramParams,
+) -> Result<Option<(PointHistogram, StaticPointParams)>, String> {
+    use numass_processing::utils::events_to_histogram;
+
     let events = numass_processing::storage::process_point(
-        &filepath,
+        filepath,
         &preprocess,
         &process,
         Some(&post_process),
     )
-    .await;
+    .await
+    .map_err(|err| err.to_string())?;
 
-    // Ошибка пайплайна (скриптовый шаг) — не паника: вьюер показывает её
-    // пользователю в дереве файлов и не падает.
-    let events = match events {
-        Ok(events) => events,
-        Err(err) => {
-            return Some(PointState {
-                opened: true,
-                modified,
-                error: Some(err.to_string()),
-                ..EMPTY_POINT
-            });
-        }
-    };
+    Ok(events.and_then(|(_, events)| {
+        events.map(|(events, point)| (events_to_histogram(events, histogram), point))
+    }))
+}
 
-    events.map(|(_, events)| {
-        if let Some((events, preprocess)) = events {
-            let histogram = events_to_histogram(events, histogram);
+/// Веб не тянет события: сервер считает гистограмму и отдаёт только её.
+#[cfg(target_arch = "wasm32")]
+async fn load_histogram(
+    filepath: &PathBuf,
+    preprocess: PreprocessParams,
+    process: ProcessParams,
+    post_process: PostProcessParams,
+    histogram: HistogramParams,
+) -> Result<Option<(PointHistogram, StaticPointParams)>, String> {
+    use numass_processing::error::LoadPointError;
 
-            let counts = Some(histogram.events_all(None));
+    let query = PointHistogramQuery {
+        preprocess,
+        process,
+        postprocess: Some(post_process),
+        histogram,
+    }
+    .to_query_string();
+    let response = gloo::net::http::Request::get(&format!(
+        "{}?{query}",
+        api_url("api/process/histogram", filepath)
+    ))
+    .send()
+    .await
+    .map_err(|err| LoadPointError::Http(err.to_string()).to_string())?;
 
-            PointState {
-                opened: true,
-                histogram: Some(histogram),
-                preprocess: Some(preprocess),
-                modified,
-                counts,
-                error: None,
-            }
-        } else {
-            EMPTY_POINT
-        }
-    })
+    let status = response.status();
+    if status != 200 {
+        let text = response.text().await.unwrap_or_default();
+        return Err(
+            LoadPointError::Http(format!("process/histogram: HTTP {status}: {text}")).to_string(),
+        );
+    }
+
+    let decoded: Option<PointHistogramResult> = response
+        .json()
+        .await
+        .map_err(|err| LoadPointError::Http(format!("json body: {err}")).to_string())?;
+    Ok(decoded.map(|result| (result.histogram, result.point)))
 }
 
 #[cfg(test)]

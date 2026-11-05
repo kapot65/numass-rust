@@ -772,7 +772,7 @@ fn average_script_typechecks() {
     assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
 }
 
-/// [`typecheck_script`] (гейт script-worker'а): корректные скрипты
+/// [`typecheck_script`] (гейт worker'а): корректные скрипты
 /// проходят; битый синтаксис — `Err` с текстом, без исполнения.
 #[cfg(feature = "egui")]
 #[test]

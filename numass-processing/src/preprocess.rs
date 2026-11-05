@@ -284,8 +284,8 @@ impl PreprocessParams {
 /// `delay` — сдвиг индекса относительно сырого кадра. FIR записывает сюда
 /// `left + center + right`, как прежний `offset`.
 ///
-/// Serialize/Deserialize — wire worker'a script-worker на wasm (обратная
-/// передача обработаных кадров) и грядущий переезд wasm-hist на этот формат.
+/// Serialize/Deserialize — wire worker'a на wasm (обратная
+/// передача обработаных кадров).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChannelSamples {
     pub samples: Vec<f32>,
