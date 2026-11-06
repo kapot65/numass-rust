@@ -29,6 +29,7 @@ use tikv_jemallocator::Jemalloc;
 static GLOBAL: Jemalloc = Jemalloc;
 
 // перевод в фемтоамперы
+#[cfg(not(target_arch = "wasm32"))]
 const TO_FA: f64 = 1.0e15;
 
 #[cfg(target_arch = "wasm32")]

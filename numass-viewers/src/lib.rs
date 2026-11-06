@@ -1,5 +1,8 @@
 #![warn(clippy::all, rust_2018_idioms)]
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use app::ProcessingStatus;
 use egui::mutex::Mutex;
@@ -270,7 +273,7 @@ fn point_from_histogram(
 /// Нативно события читаются с диска и складываются в гистограмму здесь.
 #[cfg(not(target_arch = "wasm32"))]
 async fn load_histogram(
-    filepath: &PathBuf,
+    filepath: &Path,
     preprocess: PreprocessParams,
     process: ProcessParams,
     post_process: PostProcessParams,
@@ -295,7 +298,7 @@ async fn load_histogram(
 /// Веб не тянет события: сервер считает гистограмму и отдаёт только её.
 #[cfg(target_arch = "wasm32")]
 async fn load_histogram(
-    filepath: &PathBuf,
+    filepath: &Path,
     preprocess: PreprocessParams,
     process: ProcessParams,
     post_process: PostProcessParams,

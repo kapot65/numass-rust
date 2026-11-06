@@ -363,7 +363,7 @@ impl FilteredViewer {
             let mut trace = DebugTrace::default();
             let processed = apply_frame_traced(&frame, &steps, Some(&mut trace))
                 .map_err(|err| err.to_string())?;
-            return Ok(Some((processed, trace)));
+            Ok(Some((processed, trace)))
         }
 
         #[cfg(target_arch = "wasm32")]

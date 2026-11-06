@@ -192,6 +192,7 @@ impl BundleViewer {
         viewer
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn recalculate_chunks(
         meta: Arc<Mutex<Option<NumassMeta>>>,
         point: Arc<Mutex<Option<rsb_event::Point>>>,
