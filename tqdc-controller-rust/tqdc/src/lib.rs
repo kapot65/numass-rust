@@ -7,7 +7,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::vec;
 
-use eyre::{Context, ContextCompat, Report, Result};
+use thiserror::Error;
 
 use tokio::net::UdpSocket;
 use tokio::time::{self, Duration, sleep};
@@ -22,6 +22,35 @@ pub const MAX_FRAGMENTS_DISTANCE: usize = 1000;
 
 pub const TQDC_CONTROL_PORT: u16 = 33300;
 pub const TQDC_STREAM_PORT: u16 = 33301;
+
+pub type Result<T> = std::result::Result<T, TqdcError>;
+
+/// Ошибка контроллера TQDC: сеть/таймауты протокола mlink, неожиданный ответ
+/// платы, битые кадры потока.
+#[derive(Debug, Error)]
+pub enum TqdcError {
+    /// IO-ошибка UDP-сокета (bind/send/recv).
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    /// Ошибка сериализации protobuf-точки.
+    #[error(transparent)]
+    Proto(#[from] protobuf::Error),
+    /// Ошибка чтения/записи DataForge-сообщения по сети/файлу.
+    #[error(transparent)]
+    DataForge(#[from] dataforge::DFParseError),
+    /// JoinError задачи сбора кадров.
+    #[error("gather_loop task failed: {0}")]
+    Join(#[from] tokio::task::JoinError),
+    /// Таймаут ожидания ответа платы.
+    #[error("{0} - acq timeout")]
+    Timeout(&'static str),
+    /// Неожиданный ответ/формат сообщения от платы.
+    #[error("{0}")]
+    Protocol(String),
+    /// Неизвестное значение RunState в регистре платы.
+    #[error("as_run_state failed: unknown value {0:#06x}")]
+    RunState(u16),
+}
 
 #[derive(Debug, Copy, Clone)]
 pub struct TQDC {
@@ -88,7 +117,7 @@ impl TQDC {
                 Ok((_, _)) => Ok(()),
                 Err(err) => Err(err.into()),
             },
-            Err(_) => Err(Report::msg("(start_acquisition) - acq timeout")),
+            Err(_) => Err(TqdcError::Timeout("start_acquisition")),
         }
     }
 
@@ -117,32 +146,33 @@ impl TQDC {
                     match acq {
                         MlinkMessage::CtrlAck { header: _, regs } => {
                             if regs.len() != 1 {
-                                Err(Report::msg(format!(
-                                    "(check_run_state) - excepted CtrlAck message with single Read16(RunState) command, found: {regs:?}"
+                                Err(TqdcError::Protocol(format!(
+                                    "check_run_state: excepted CtrlAck with single Read16(RunState), found: {regs:?}"
                                 )))
                             } else {
                                 match &regs[0] {
                                     CtrlReg::Read16 { address, value } => match address {
-                                        Register16::RunLogicRunState => Ok(as_run_state(*value)
-                                            .wrap_err_with(|| "as_run_state failed")?),
-                                        _ => Err(Report::msg(format!(
-                                            "(check_run_state) - excepted CtrlAck message with single Read16(RunState) command, found: {address:?}"
+                                        Register16::RunLogicRunState => {
+                                            as_run_state(*value).ok_or(TqdcError::RunState(*value))
+                                        }
+                                        _ => Err(TqdcError::Protocol(format!(
+                                            "check_run_state: excepted Read16(RunState), found: {address:?}"
                                         ))),
                                     },
-                                    other => Err(Report::msg(format!(
-                                        "(check_run_state) - excepted CtrlAck message with single Read16(RunState) command, found: {other:?}"
+                                    other => Err(TqdcError::Protocol(format!(
+                                        "check_run_state: excepted Read16(RunState), found: {other:?}"
                                     ))),
                                 }
                             }
                         }
-                        other => Err(Report::msg(format!(
-                            "(check_run_state) - excepted CtrlAck message with single Read16(RunState) command, found: {other:?}"
+                        other => Err(TqdcError::Protocol(format!(
+                            "check_run_state: excepted CtrlAck, found: {other:?}"
                         ))),
                     }
                 }
                 Err(err) => Err(err.into()),
             },
-            Err(_) => Err(Report::msg("(check_run_state) - acq timeout")),
+            Err(_) => Err(TqdcError::Timeout("check_run_state")),
         }
     }
 
@@ -168,7 +198,7 @@ impl TQDC {
                 Ok((_, _)) => Ok(()),
                 Err(err) => Err(err.into()),
             },
-            Err(_) => Err(Report::msg("(stop_acquisition) - acq timeout")),
+            Err(_) => Err(TqdcError::Timeout("stop_acquisition")),
         }
     }
 
@@ -222,7 +252,9 @@ impl TQDC {
                     match state {
                         RunState::Finished => break,
                         RunState::InRun => {}
-                        RunState::Stopped => Err(Report::msg("run state = Stopped"))?,
+                        RunState::Stopped => {
+                            return Err(TqdcError::Protocol("run state = Stopped".to_owned()));
+                        }
                     }
                 }
             }
@@ -246,7 +278,7 @@ impl TQDC {
         sleep(Duration::from_millis(100)).await;
         self.start_acquisition(millis, &control).await?;
 
-        let frames = (gather_loop.await.with_context(|| "gather_loop ")?)?;
+        let frames = gather_loop.await??;
 
         self.stop_acquisition(&control).await?;
         Ok(frames)
@@ -279,9 +311,9 @@ impl TQDC {
                     .1
                     .insert(offset, fragment);
             } else {
-                Err(Report::msg(
-                    "(gather_frames) - incoming packet is not STREAM type",
-                ))?
+                return Err(TqdcError::Protocol(
+                    "gather_frames: incoming packet is not STREAM type".to_owned(),
+                ));
             }
         }
 

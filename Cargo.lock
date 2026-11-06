@@ -2264,17 +2264,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "eyre"
-version = "0.6.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c08309dbcc659c5549a24ddb9b27027640641b282ef5768267c7e675558986a3"
-dependencies = [
- "autocfg",
- "indenter",
- "once_cell",
-]
-
-[[package]]
 name = "fallible-streaming-iterator"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3458,12 +3447,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "edcd27d72f2f071c64249075f42e205ff93c9a4c5f6c6da53e79ed9f9832c285"
 
 [[package]]
-name = "indenter"
-version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "964de6e86d545b246d84badc0fef527924ace5134f30641c203ef52ba83f58d5"
-
-[[package]]
 name = "indexmap"
 version = "1.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4418,7 +4401,6 @@ dependencies = [
  "eframe",
  "egui",
  "egui_plot",
- "eyre",
  "glob",
  "indicatif",
  "itertools 0.12.1",
@@ -4466,6 +4448,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_qs",
+ "thiserror 2.0.21",
  "tokio",
  "ulua",
  "uom 0.38.0",
@@ -4498,12 +4481,14 @@ name = "numass-tqdc"
 version = "3.3.0"
 dependencies = [
  "arrayref",
- "eyre",
+ "dataforge",
  "home",
  "log",
+ "protobuf",
  "serde_json",
  "strum 0.25.0",
  "strum_macros 0.25.3",
+ "thiserror 2.0.21",
  "tokio",
  "ux",
 ]
@@ -4519,7 +4504,6 @@ dependencies = [
  "eframe",
  "egui_plot",
  "env_logger",
- "eyre",
  "home",
  "log",
  "numass-processing",

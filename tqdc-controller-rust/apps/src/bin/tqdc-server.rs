@@ -9,7 +9,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-use eyre::{ContextCompat, Report, Result};
+use numass_tqdc::{Result, TqdcError};
 use serde_json::Value;
 
 use dataforge::{read_df_message, write_df_message};
@@ -87,9 +87,10 @@ async fn acquire_point(
     let events = board.acquire_point(acquisition_time as u32).await?;
 
     if events.is_empty() {
-        return Err(Report::msg(
-            "(acquire_point) no frames gathered from TQDC during acquisition; \
-            please reset board (turn off/ turn on + fix network + restart softwafe)",
+        return Err(TqdcError::Protocol(
+            "acquire_point: no frames gathered from TQDC during acquisition; \
+            please reset board (turn off/ turn on + fix network + restart software)"
+                .to_owned(),
         ));
     }
 
@@ -97,7 +98,8 @@ async fn acquire_point(
     let config_filepath = if let Some(afi_config) = args.afi_config {
         afi_config
     } else {
-        let home = home::home_dir().wrap_err_with(|| "unable to get home directory")?;
+        let home = home::home_dir()
+            .ok_or_else(|| TqdcError::Protocol("unable to get home directory".to_owned()))?;
         home.join::<std::path::PathBuf>(".config/AFI Electronics/TQDC2/default/default.json".into())
     };
 
@@ -149,7 +151,7 @@ async fn acquire_point(
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     env_logger::init();
 
     let args = Args::parse();

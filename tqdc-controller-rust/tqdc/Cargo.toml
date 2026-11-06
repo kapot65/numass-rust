@@ -15,8 +15,10 @@ serde_json = {workspace = true}
 strum = { version = "0.25.0", features = ["derive"] }
 strum_macros = "0.25.1"
 ux = "0.1.5"
-eyre = "0.6.8"
+thiserror = { workspace = true }
 arrayref = "0.3.7"
+protobuf = { workspace = true }
+dataforge = { workspace = true }
 
 [dev-dependencies]
 home = "0.5.4"

@@ -14,7 +14,7 @@ struct Args {
 }
 
 #[tokio::main]
-async fn main() -> eyre::Result<()> {
+async fn main() -> numass_tqdc::Result<()> {
     let args = Args::parse();
 
     let board = numass_tqdc::TQDC::new(args.tqdc_ip);

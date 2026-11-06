@@ -32,7 +32,7 @@ cached = { version = "0.49.3", features = ["async"] }
 async-trait = "0.1.72"
 cacache = { version = "13.0.0", default-features=false, features = ["tokio-runtime"] }
 bincode = "1.3.3"
-eyre = "0.6.8"
+
 itertools = "0.12.1"
 clap = { version = "4.4.8", features = ["derive"] }
 serde_yaml = "0.9.27"
