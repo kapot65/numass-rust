@@ -162,12 +162,14 @@ fn main() {
 
         if matches!(*name, "Average" | "Trapezoid") {
             let sp = static_params.clone();
-            let mut post_params = PostProcessParams::default();
-            post_params.cut_bad_blocks = true;
-            post_params.merge_frames = Some(3);
-            post_params.merge_splits_first = true;
-            post_params.merge_close_events = true;
-            post_params.ignore_borders = true;
+            let post_params = PostProcessParams {
+                cut_bad_blocks: true,
+                merge_frames: Some(3),
+                merge_splits_first: true,
+                merge_close_events: true,
+                ignore_borders: true,
+                ..Default::default()
+            };
 
             time_stage(
                 &format!("extract+post   {name}"),

@@ -201,10 +201,7 @@ fn is_neighbour(ch_1: u8, ch_2: u8) -> bool {
     DETECTOR_BORDERS.contains(&border)
 }
 
-fn merge_splits(
-    mut events: Vec<NumassEvent>,
-    mut trace: Option<&mut DebugTrace>,
-) -> Vec<NumassEvent> {
+fn merge_splits(mut events: Vec<NumassEvent>, trace: Option<&mut DebugTrace>) -> Vec<NumassEvent> {
     // Пары слияния нужны только следу: без него не копим.
     let mut merges = Vec::new();
     let record = trace.is_some();
@@ -284,7 +281,7 @@ fn merge_splits(
         idx += 1;
     }
 
-    if let Some(trace) = trace.as_deref_mut() {
+    if let Some(trace) = trace {
         for (idx, (channel2, pos2, amplitude2)) in merges {
             if let (pos1, FrameEvent::Event { amplitude, .. }) = events[idx] {
                 trace.curve(
@@ -380,7 +377,7 @@ pub fn post_process_frame(
         idx += 1;
     }
 
-    if let Some(trace) = trace.as_deref_mut() {
+    if let Some(trace) = trace.as_mut() {
         let merged_idxs = merges.iter().map(|(idx, _)| *idx).collect::<HashSet<_>>();
         for idx in merged_idxs {
             if let (

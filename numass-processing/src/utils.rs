@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use plotly::color::Color;
 #[cfg(feature = "egui")]
 use {
-    crate::types::{ProcessedWaveform, RawWaveform},
+    crate::types::{ProcessedWaveform, RawWaveform, nanoseconds},
     egui::{Color32, epaint::Hsva},
     egui_plot::{HoverPosition, Line, PlotPoint, PlotUi},
 };
@@ -15,8 +15,7 @@ use {
 use crate::{
     histogram::{HistogramParams, PointHistogram},
     types::{
-        FrameEvent, NumassEvents, Time, microsecond, millisecond, nanosecond, nanoseconds, second,
-        time_ns,
+        FrameEvent, NumassEvents, Time, microsecond, millisecond, nanosecond, second, time_ns,
     },
 };
 use numass::{NumassMeta, Reply};

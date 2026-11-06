@@ -645,6 +645,7 @@ pub fn waveforms_fast_copy(waveforms: NumassWaveformsFast) -> NumassWaveforms {
         .collect::<BTreeMap<_, _>>()
 }
 
+#[cfg(test)]
 mod tests {
     use super::*;
 

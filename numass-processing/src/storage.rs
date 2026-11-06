@@ -526,17 +526,13 @@ impl FSRepr {
                         LoadState::NeedLoad => {
                             FSRepr::expand(path.to_path_buf(), children, modified, load_state)
                                 .await;
-                            for ele in children.iter_mut() {
-                                if let Ok(ele) = ele {
-                                    next.push(ele);
-                                }
+                            for ele in children.iter_mut().flatten() {
+                                next.push(ele);
                             }
                         }
                         LoadState::Loaded => {
-                            for ele in children.iter_mut() {
-                                if let Ok(ele) = ele {
-                                    next.push(ele);
-                                }
+                            for ele in children.iter_mut().flatten() {
+                                next.push(ele);
                             }
                         }
                         LoadState::NotLoaded => {}
@@ -614,10 +610,8 @@ impl FSRepr {
                                 }
                             }
 
-                            for ele in children.iter_mut() {
-                                if let Ok(ele) = ele {
-                                    next.push(ele);
-                                }
+                            for ele in children.iter_mut().flatten() {
+                                next.push(ele);
                             }
                         }
                         LoadState::NeedLoad => {}
