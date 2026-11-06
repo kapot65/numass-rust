@@ -157,12 +157,12 @@ async fn main() {
 
             let mut point_file = tokio::fs::File::open(args.directory.join(&filepath)).await
                 .map_err(|err| (StatusCode::NOT_FOUND, format!("cannot open {filepath:?}: {err}")))?;
-            if let Ok(DFMessage {
-                meta,
-                data,
-            }) = read_df_message::<numass::NumassMeta>(&mut point_file).await
-                && let numass::NumassMeta::Reply(numass::Reply::AcquirePoint { .. }) = &meta
-            {
+            // Ошибка чтения сообщения (битый файл, обрыв) — HTTP 500, а не
+            // тихий None: веб-клиент показывает ошибку точки, не отжимает галочку.
+            let DFMessage { meta, data } = read_df_message::<numass::NumassMeta>(&mut point_file)
+                .await
+                .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, format!("cannot read {filepath:?}: {err}")))?;
+            if let numass::NumassMeta::Reply(numass::Reply::AcquirePoint { .. }) = &meta {
                 let data = data
                     .ok_or((StatusCode::INTERNAL_SERVER_ERROR, "point message without data".into()))?;
                 let point = rsb_event::Point::parse_from_bytes(&data)
@@ -188,7 +188,7 @@ async fn main() {
                     .unwrap());
             }
 
-            // Мета не читается или не AcquirePoint — пустой ответ (None):
+            // Мета прочиталась, но это не AcquirePoint — пустой ответ (None):
             // тот же результат Ok(None), что у native process_point.
             let body = rmp_serde::to_vec::<Option<(NumassEvents, StaticPointParams)>>(&None)
                 .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, format!("serialize: {err}")))?;
@@ -214,12 +214,12 @@ async fn main() {
 
             let mut point_file = tokio::fs::File::open(args.directory.join(&filepath)).await
                 .map_err(|err| (StatusCode::NOT_FOUND, format!("cannot open {filepath:?}: {err}")))?;
-            if let Ok(DFMessage {
-                meta,
-                data,
-            }) = read_df_message::<numass::NumassMeta>(&mut point_file).await
-                && let numass::NumassMeta::Reply(numass::Reply::AcquirePoint { .. }) = &meta
-            {
+            // Ошибка чтения сообщения (битый файл, обрыв) — HTTP 500, а не
+            // тихий None: веб-клиент показывает ошибку точки, не отжимает галочку.
+            let DFMessage { meta, data } = read_df_message::<numass::NumassMeta>(&mut point_file)
+                .await
+                .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, format!("cannot read {filepath:?}: {err}")))?;
+            if let numass::NumassMeta::Reply(numass::Reply::AcquirePoint { .. }) = &meta {
                 let data = data
                     .ok_or((StatusCode::INTERNAL_SERVER_ERROR, "point message without data".into()))?;
                 let point = rsb_event::Point::parse_from_bytes(&data)
@@ -253,7 +253,7 @@ async fn main() {
                 return Ok(body);
             }
 
-            // Мета не читается или не AcquirePoint — пустой ответ (None):
+            // Мета прочиталась, но это не AcquirePoint — пустой ответ (None):
             // тот же результат Ok(None), что у native process_point.
             Ok(Json::<Option<PointHistogramResult>>(None).into_response())
         }))
