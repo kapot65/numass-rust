@@ -1004,10 +1004,11 @@ mod tests {
                 source: "return function(frame".to_owned(),
             }],
         );
-        let NumassError::ScriptSyntax(message) = parsed.expect_err("syntax must fail") else {
-            panic!("parse failure must be NumassError::ScriptSyntax")
+        let NumassError::Script(err) = parsed.expect_err("syntax must fail") else {
+            panic!("parse failure must be NumassError::Script")
         };
-        assert!(message.contains("Expected"), "{message}");
+        assert!(matches!(err, ulua::Error::SyntaxError { .. }));
+        assert!(err.to_string().contains("Expected"), "{err}");
 
         // Ошибка исполнения на первом же кадре.
         let run = apply_waveforms(
@@ -1016,9 +1017,10 @@ mod tests {
                 source: "return function(frame) error('boom in script') end".to_owned(),
             }],
         );
-        let NumassError::ScriptRuntime(message) = run.expect_err("runtime must fail") else {
-            panic!("runtime failure must be NumassError::ScriptRuntime")
+        let NumassError::Script(err) = run.expect_err("runtime must fail") else {
+            panic!("runtime failure must be NumassError::Script")
         };
-        assert!(message.contains("boom in script"), "{message}");
+        assert!(matches!(err, ulua::Error::RuntimeError(_)));
+        assert!(err.to_string().contains("boom in script"), "{err}");
     }
 }

@@ -9,7 +9,6 @@ use std::{
 
 use numass::NumassMeta;
 use protobuf::Message;
-use serde::{Deserialize, Serialize};
 
 use crate::{
     error::{LoadPointError, NumassError},
@@ -133,14 +132,14 @@ fn meta_from_parts(
     header_bytes: &[u8],
     meta_bytes: Vec<u8>,
 ) -> Result<Option<NumassMeta>, LoadPointError> {
-    let header = read_df_header(header_bytes).map_err(LoadPointError::DataForge)?;
+    let header = read_df_header(header_bytes).map_err(LoadPointError::from)?;
     // parse_meta падает и на валидном JSON, который не влезает в NumassMeta
     // (например, произвольный info-файл): тогда меты как NumassMeta нет,
     // но это не ошибка чтения — возвращаем Ok(None).
     match dataforge::parse_meta::<NumassMeta>(&header, meta_bytes) {
         Ok(meta) => Ok(Some(meta)),
         Err(dataforge::DFParseError::MetaError(_)) => Ok(None),
-        Err(err) => Err(LoadPointError::DataForge(err)),
+        Err(err) => Err(LoadPointError::from(err)),
     }
 }
 
@@ -160,14 +159,14 @@ async fn read_range(filepath: &Path, start: u64, len: usize) -> Result<Vec<u8>, 
         use tokio::io::{AsyncReadExt, AsyncSeekExt};
         let mut file = tokio::fs::File::open(filepath)
             .await
-            .map_err(LoadPointError::Io)?;
+            .map_err(LoadPointError::from)?;
         file.seek(std::io::SeekFrom::Start(start))
             .await
-            .map_err(LoadPointError::Io)?;
+            .map_err(LoadPointError::from)?;
         let mut buf = vec![0u8; len];
         file.read_exact(&mut buf)
             .await
-            .map_err(LoadPointError::Io)?;
+            .map_err(LoadPointError::from)?;
         Ok(buf)
     }
 
@@ -202,11 +201,11 @@ fn read_range_sync(filepath: &Path, start: u64, len: usize) -> Result<Vec<u8>, L
     if len == 0 {
         return Ok(Vec::new());
     }
-    let mut file = std::fs::File::open(filepath).map_err(LoadPointError::Io)?;
+    let mut file = std::fs::File::open(filepath).map_err(LoadPointError::from)?;
     file.seek(SeekFrom::Start(start))
-        .map_err(LoadPointError::Io)?;
+        .map_err(LoadPointError::from)?;
     let mut buf = vec![0u8; len];
-    file.read_exact(&mut buf).map_err(LoadPointError::Io)?;
+    file.read_exact(&mut buf).map_err(LoadPointError::from)?;
     Ok(buf)
 }
 
@@ -225,7 +224,7 @@ pub fn load_meta_json_sync(filepath: &Path) -> Result<serde_json::Value, datafor
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_meta_sync(filepath: &Path) -> Result<Option<NumassMeta>, LoadPointError> {
     let header_bytes = read_range_sync(filepath, 0, DF_HEADER_LEN)?;
-    let header = read_df_header(&header_bytes).map_err(LoadPointError::DataForge)?;
+    let header = read_df_header(&header_bytes).map_err(LoadPointError::from)?;
     let (meta_len, _) = region_lengths(&header);
     let meta_bytes = read_range_sync(filepath, DF_HEADER_LEN as u64, meta_len)?;
     meta_from_parts(&header_bytes, meta_bytes)
@@ -234,7 +233,7 @@ pub fn load_meta_sync(filepath: &Path) -> Result<Option<NumassMeta>, LoadPointEr
 /// Load point metadata only from the storage. См. [`load_meta_sync`] про `Ok(None)`/`Err`.
 pub async fn load_meta(filepath: &Path) -> Result<Option<NumassMeta>, LoadPointError> {
     let header_bytes = read_range(filepath, 0, DF_HEADER_LEN).await?;
-    let header = read_df_header(&header_bytes).map_err(LoadPointError::DataForge)?;
+    let header = read_df_header(&header_bytes).map_err(LoadPointError::from)?;
     let (meta_len, _) = region_lengths(&header);
     let meta_bytes = read_range(filepath, DF_HEADER_LEN as u64, meta_len).await?;
     meta_from_parts(&header_bytes, meta_bytes)
@@ -268,14 +267,14 @@ pub async fn load_modified_time(filepath: PathBuf) -> Option<SystemTime> {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_point_sync(filepath: &Path) -> Result<rsb_event::Point, LoadPointError> {
     let header_bytes = read_range_sync(filepath, 0, DF_HEADER_LEN)?;
-    let header = read_df_header(&header_bytes).map_err(LoadPointError::DataForge)?;
+    let header = read_df_header(&header_bytes).map_err(LoadPointError::from)?;
     let (meta_len, data_len) = region_lengths(&header);
     let data = read_range_sync(
         filepath,
         DF_HEADER_LEN as u64 + u64::try_from(meta_len).unwrap(),
         data_len,
     )?;
-    point_from_data(&data).map_err(LoadPointError::Proto)
+    point_from_data(&data).map_err(LoadPointError::from)
 }
 
 /// Load and parse point binary data from the storage.
@@ -284,7 +283,7 @@ pub fn load_point_sync(filepath: &Path) -> Result<rsb_event::Point, LoadPointErr
 /// Ошибки разбора и доступа — в [`LoadPointError`] (см. [`load_point_sync`]).
 pub async fn load_point(filepath: &Path) -> Result<rsb_event::Point, LoadPointError> {
     let header_bytes = read_range(filepath, 0, DF_HEADER_LEN).await?;
-    let header = read_df_header(&header_bytes).map_err(LoadPointError::DataForge)?;
+    let header = read_df_header(&header_bytes).map_err(LoadPointError::from)?;
     let (meta_len, data_len) = region_lengths(&header);
     let data = read_range(
         filepath,
@@ -292,12 +291,12 @@ pub async fn load_point(filepath: &Path) -> Result<rsb_event::Point, LoadPointEr
         data_len,
     )
     .await?;
-    point_from_data(&data).map_err(LoadPointError::Proto)
+    point_from_data(&data).map_err(LoadPointError::from)
 }
 
 /// Temporal numass file storage representation.
 /// TODO: switch to real numass storage service when it will be implemented.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum LoadState {
     #[default]
     NotLoaded,
@@ -305,10 +304,11 @@ pub enum LoadState {
     Loaded,
 }
 
-/// Узел дерева файлового хранилища. Ребёнок директории — `Result`:
-/// ошибка чтения отдельного узла (нет прав, файл исчез, PROPFIND упал)
+/// Узел дерева файлового хранилища — чисто внутренняя структура (листинг
+/// приходит через WebDAV PROPFIND, сериализация не нужна). Ребёнок директории —
+/// `Result`: ошибка чтения отдельного узла (нет прав, файл исчез, PROPFIND упал)
 /// лежит прямо в дереве, вьювер рисует её в treeview вместо паники.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub enum FSRepr {
     File {
         path: PathBuf,
@@ -318,7 +318,6 @@ pub enum FSRepr {
         path: PathBuf,
         children: Vec<Result<FSRepr, NumassError>>,
         modified: SystemTime,
-        #[serde(skip_serializing, default)]
         load_state: LoadState,
     },
 }
@@ -346,7 +345,7 @@ impl FSRepr {
     }
 
     fn load_error(message: String) -> NumassError {
-        NumassError::Load(message)
+        NumassError::Load(LoadPointError::Http(message))
     }
 
     /// List `path` from the storage. Ошибки доступа (нет файла, нет прав,
@@ -749,34 +748,33 @@ fn http_date(value: &str) -> Option<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::{FSRepr, NumassError};
+    use crate::error::LoadPointError;
     use crate::storage::LoadState;
     use std::path::PathBuf;
     use std::time::SystemTime;
 
     #[test]
-    fn directory_with_error_child_serde_roundtrip() {
-        // Узел с ошибкой сериализуется/читается обратно: ошибка живёт в дереве.
+    fn directory_keeps_error_child() {
+        // Узел с ошибкой живёт в дереве рядом с Ok-узлами.
         let mut root = FSRepr::new(PathBuf::from("/data"));
         if let FSRepr::Directory { children, .. } = &mut root {
-            children.push(Err(NumassError::Load(
+            children.push(Err(NumassError::Load(LoadPointError::Http(
                 "cannot stat /data/run1: gone".to_owned(),
-            )));
+            ))));
             children.push(Ok(FSRepr::File {
                 path: PathBuf::from("/data/p1"),
                 modified: SystemTime::UNIX_EPOCH,
             }));
         }
-        let json = serde_json::to_string(&root).unwrap();
-        let back: FSRepr = serde_json::from_str(&json).unwrap();
         let FSRepr::Directory {
             children,
             load_state,
             ..
-        } = back
+        } = &root
         else {
             panic!("root must be directory")
         };
-        assert_eq!(load_state, LoadState::NotLoaded);
+        assert_eq!(*load_state, LoadState::NotLoaded);
         assert_eq!(children.len(), 2);
         assert!(children[0].is_err());
         assert!(children[1].is_ok());

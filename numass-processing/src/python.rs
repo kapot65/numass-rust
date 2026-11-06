@@ -24,34 +24,31 @@ use crate::process::{Algorithm, HWResetParams, HistParams, ProcessParams};
 ///
 /// Ошибка компиляции скрипта — `SyntaxError`, его исполнения — `RuntimeError`,
 /// данные вне ожиданий пайплайна — `ValueError`, загрузка из хранилища —
-/// `OSError`/`ConnectionError` (по префиксу текста) или `ValueError`.
+/// по варианту [`LoadPointError`]: `Io` → `OSError`, `Http` → `ConnectionError`,
+/// битые данные — `ValueError`.
 fn pipeline_error(err: NumassError) -> PyErr {
     match err {
-        NumassError::ScriptSyntax(message) => PySyntaxError::new_err(message),
-        NumassError::ScriptRuntime(message) => PyRuntimeError::new_err(message),
-        NumassError::Data(message) => PyValueError::new_err(message),
-        NumassError::Load(message) => {
-            if message.starts_with("cannot read point file")
-                || message.starts_with("cannot stat")
-                || message.starts_with("cannot open")
-                || message.starts_with("cannot read")
-            {
-                PyOSError::new_err(message)
-            } else if message.starts_with("cannot load point over http")
-                || message.starts_with("PROPFIND")
-            {
-                PyConnectionError::new_err(message)
-            } else {
-                PyValueError::new_err(message)
+        NumassError::Script(script_err) => match script_err {
+            ulua::Error::SyntaxError { message, .. } => {
+                PySyntaxError::new_err(format!("preprocess script: {message}"))
             }
-        }
+            err => PyRuntimeError::new_err(format!("preprocess script: {err}")),
+        },
+        NumassError::Data(message) => PyValueError::new_err(message),
+        NumassError::Load(err) => load_point_error(err),
     }
 }
 
 /// Ошибка загрузки/разбора точки (внутренний тип чтения) → исключение Python.
-#[cfg(not(target_arch = "wasm32"))]
 fn load_point_error(err: LoadPointError) -> PyErr {
-    pipeline_error(NumassError::from(err))
+    match err {
+        LoadPointError::Io(err) => PyOSError::new_err(format!("cannot read point file: {err}")),
+        LoadPointError::Http(message) => PyConnectionError::new_err(message),
+        LoadPointError::DataForge(err) => {
+            PyValueError::new_err(format!("broken dataforge header: {err}"))
+        }
+        LoadPointError::Proto(err) => PyValueError::new_err(format!("broken point data: {err}")),
+    }
 }
 
 #[cfg(feature = "stubgen")]
