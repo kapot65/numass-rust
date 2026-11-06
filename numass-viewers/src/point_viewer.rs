@@ -150,7 +150,15 @@ impl PointViewer {
         spawn(async move {
             match load_point(&filepath).await {
                 Ok(point) => {
-                    let acquisition = acquisition_time(load_meta(&filepath).await);
+                    // Err меты (файл исчез, битый заголовок) — не паника: та же ошибка в банер.
+                    let acquisition = match load_meta(&filepath).await {
+                        Ok(meta) => acquisition_time(meta),
+                        Err(err) => {
+                            *error.lock() = Some(err.to_string());
+                            *state.lock() = AppState::FirstLoad;
+                            return;
+                        }
+                    };
                     *data.lock() = Some(point_to_chunks(
                         point,
                         Time::new::<millisecond>(1.0),

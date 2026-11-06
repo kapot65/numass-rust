@@ -110,6 +110,39 @@ fn noun_phrase(count: usize, noun: &str) -> String {
     }
 }
 
+/// Ошибка в дереве файлов/точке в одну короткую строку (красным, моноширинным);
+/// если текст многострочный — полный текст в свернутом collapsible.
+pub fn error_label(ui: &mut egui::Ui, error: &impl std::fmt::Display) {
+    let full_text = error.to_string();
+    let first_line = full_text.lines().next().unwrap_or_default();
+    if full_text.lines().count() > 1 {
+        egui::CollapsingHeader::new(
+            egui::RichText::new(first_line)
+                .small()
+                .monospace()
+                .color(ui.visuals().error_fg_color),
+        )
+        .id_salt(&full_text)
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(&full_text)
+                    .small()
+                    .monospace()
+                    .color(ui.visuals().error_fg_color),
+            );
+        });
+    } else {
+        ui.label(
+            egui::RichText::new(first_line)
+                .small()
+                .monospace()
+                .color(ui.visuals().error_fg_color),
+        )
+        .on_hover_text(&full_text);
+    }
+}
+
 /// Данные, разложенные по чанкам, плюс статистика таймстампов.
 pub(crate) struct ChunkedData<T> {
     pub(crate) chunks: Vec<T>,

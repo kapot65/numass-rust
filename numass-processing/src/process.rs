@@ -17,7 +17,7 @@ use crate::{
         DebugTrace, TraceColor, TraceCurve, TraceHLine, TraceStyle, channel_color,
         trace_process_events,
     },
-    error::PipelineError,
+    error::NumassError,
     postprocess::PostProcessParams,
     preprocess::{
         PreprocessParams, ProcessedFrame, ProcessedPoint, StaticPointParams, apply_waveforms_with,
@@ -254,9 +254,9 @@ pub trait Extract {
         &self,
         input: &FrameIn<'_>,
         trace: Option<&mut DebugTrace>,
-    ) -> Result<Vec<NumassEvent>, PipelineError>;
+    ) -> Result<Vec<NumassEvent>, NumassError>;
 
-    fn to_kev(&self, amplitude: f32, channel: u8) -> Result<f32, PipelineError>;
+    fn to_kev(&self, amplitude: f32, channel: u8) -> Result<f32, NumassError>;
 }
 
 impl Extract for Algorithm {
@@ -264,7 +264,7 @@ impl Extract for Algorithm {
         &self,
         input: &FrameIn<'_>,
         trace: Option<&mut DebugTrace>,
-    ) -> Result<Vec<NumassEvent>, PipelineError> {
+    ) -> Result<Vec<NumassEvent>, NumassError> {
         match self {
             Algorithm::Max {} => extract_max(input),
             Algorithm::Likhovid { left, right } => extract_likhovid(input, *left, *right),
@@ -284,8 +284,8 @@ impl Extract for Algorithm {
         }
     }
 
-    fn to_kev(&self, amplitude: f32, channel: u8) -> Result<f32, PipelineError> {
-        convert_to_kev(&amplitude, channel, self)
+    fn to_kev(&self, amplitude: f32, channel: u8) -> Result<f32, NumassError> {
+        convert_to_kev(amplitude, channel, self)
     }
 }
 
@@ -296,7 +296,7 @@ pub fn extract_events(
     point: rsb_event::Point,
     preprocess: &PreprocessParams,
     process: &ProcessParams,
-) -> Result<(NumassEvents, StaticPointParams), PipelineError> {
+) -> Result<(NumassEvents, StaticPointParams), NumassError> {
     let meta_params = StaticPointParams::from_point(meta, &point);
     let raw = extract_waveforms(&point);
     let processed = apply_waveforms_with(&raw, &preprocess.steps, Some(&meta_params))?;
@@ -315,7 +315,7 @@ pub fn extract_processed(
     processed: &ProcessedPoint,
     raw: &NumassWaveformsFast<'_>,
     process: &ProcessParams,
-) -> Result<NumassEvents, PipelineError> {
+) -> Result<NumassEvents, NumassError> {
     raw.iter()
         .map(|(time, frame)| {
             let mut events = extract_frame(&processed[time], frame, &process.algorithm, None)?;
@@ -341,7 +341,7 @@ pub fn extract_frame(
     raw: &NumassFrameFast<'_>,
     algorithm: &impl Extract,
     mut trace: Option<&mut DebugTrace>,
-) -> Result<Vec<NumassEvent>, PipelineError> {
+) -> Result<Vec<NumassEvent>, NumassError> {
     let input = FrameIn { processed, raw };
     let mut events = algorithm.extract(&input, trace.as_deref_mut())?;
     events.sort_by_key(|(pos, _)| *pos);
@@ -356,10 +356,10 @@ pub fn extract_frame(
 /// Built-in keV convertion (according to crate::constants).
 /// TODO: make configurable
 pub fn convert_to_kev(
-    amplitude: &f32,
+    amplitude: f32,
     ch_id: u8,
     algorithm: &Algorithm,
-) -> Result<f32, PipelineError> {
+) -> Result<f32, NumassError> {
     let calibrated = match algorithm {
         Algorithm::Max {} => KEV_COEFF_MAX.get(ch_id as usize).copied(),
         Algorithm::Likhovid { .. } => KEV_COEFF_LIKHOVID.get(ch_id as usize).copied(),
@@ -369,11 +369,11 @@ pub fn convert_to_kev(
         Algorithm::Average {} => KEV_COEFF_AVERAGE.get(ch_id as usize).copied(),
     };
     let Some([a, b]) = calibrated else {
-        return Err(PipelineError::data(format!(
+        return Err(NumassError::data(format!(
             "channel {ch_id} is out of the kev calibration (0..=6)"
         )));
     };
-    Ok(a * *amplitude + b)
+    Ok(a * amplitude + b)
 }
 
 /// Каналы, которые есть и в обработанном кадре, и в сырых кодах.
@@ -393,7 +393,7 @@ fn channels<'a>(input: &FrameIn<'a>) -> Vec<(u8, &'a [f32], usize, &'a [i16])> {
         .collect()
 }
 
-fn extract_max(input: &FrameIn<'_>) -> Result<Vec<NumassEvent>, PipelineError> {
+fn extract_max(input: &FrameIn<'_>) -> Result<Vec<NumassEvent>, NumassError> {
     let mut events = vec![];
     for (channel, samples, delay, _) in channels(input) {
         // Канал без отсчётов (например, скрипт вернул пустой канал) — события нет.
@@ -421,7 +421,7 @@ fn extract_likhovid(
     input: &FrameIn<'_>,
     left: u16,
     right: u16,
-) -> Result<Vec<NumassEvent>, PipelineError> {
+) -> Result<Vec<NumassEvent>, NumassError> {
     let left = left as usize;
     let right = right as usize;
     let mut events = vec![];
@@ -454,7 +454,7 @@ fn extract_first_peak(
     input: &FrameIn<'_>,
     threshold: i16,
     left: u16,
-) -> Result<Vec<NumassEvent>, PipelineError> {
+) -> Result<Vec<NumassEvent>, NumassError> {
     let left = left as usize;
     Ok(channels(input)
         .into_iter()
@@ -482,7 +482,7 @@ fn extract_trapezoid(
     skip: &Option<SkipOption>,
     reset_detection: &HWResetParams,
     trace: Option<&mut DebugTrace>,
-) -> Result<Vec<NumassEvent>, PipelineError> {
+) -> Result<Vec<NumassEvent>, NumassError> {
     let min_length = min_length as usize;
     let threshold = treshold as f32;
     let reset = detect_reset(input.raw, reset_detection);
@@ -595,7 +595,7 @@ fn extract_long_diff(
     input: &FrameIn<'_>,
     reset_detection: &HWResetParams,
     mut trace: Option<&mut DebugTrace>,
-) -> Result<Vec<NumassEvent>, PipelineError> {
+) -> Result<Vec<NumassEvent>, NumassError> {
     const WINDOW: usize = 12;
     let reset = detect_reset(input.raw, reset_detection);
     let mut events = Vec::new();
@@ -604,7 +604,7 @@ fn extract_long_diff(
             // Голова и хвост срезом по WINDOW отсчётов: короче некуда — ошибка
             // данных (сломанная точка или скрипт, укоротивший кадр).
             if samples.len() < WINDOW {
-                return Err(PipelineError::data(format!(
+                return Err(NumassError::data(format!(
                     "channel {channel}: frame has {} samples, LongDiff needs at least {WINDOW}",
                     samples.len()
                 )));
@@ -655,7 +655,7 @@ fn extract_long_diff(
     Ok(events)
 }
 
-fn extract_average(input: &FrameIn<'_>) -> Result<Vec<NumassEvent>, PipelineError> {
+fn extract_average(input: &FrameIn<'_>) -> Result<Vec<NumassEvent>, NumassError> {
     Ok(channels(input)
         .into_iter()
         // Пустой канал (скрипт вернул пустой кадр) — события нет: среднее
@@ -726,7 +726,7 @@ where
 mod tests {
     use std::collections::BTreeMap;
 
-    use crate::error::PipelineError;
+    use crate::error::NumassError;
     use crate::preprocess::{ChannelSamples, PreprocessStep, apply_frame};
     use crate::process::{
         Algorithm, HWResetParams, ProcessParams, convert_to_kev, extract_frame, extract_processed,
@@ -813,7 +813,7 @@ mod tests {
         .unwrap();
         match &events[&10][0] {
             (_, FrameEvent::Event { amplitude, .. }) => {
-                assert_eq!(*amplitude, convert_to_kev(&4.0, 0, &algorithm).unwrap());
+                assert_eq!(*amplitude, convert_to_kev(4.0, 0, &algorithm).unwrap());
             }
             other => panic!("expected max event, got {other:?}"),
         }
@@ -843,7 +843,7 @@ mod tests {
             },
         );
         let err = events.expect_err("unknown channel must fail");
-        assert!(matches!(err, PipelineError::Data(_)), "{err}");
+        assert!(matches!(err, NumassError::Data(_)), "{err}");
     }
 
     /// Кадр короче окна LongDiff (12 отсчётов) — ошибка данных, не паника.
@@ -862,7 +862,7 @@ mod tests {
             None,
         );
         let err = events.expect_err("short frame must fail");
-        assert!(matches!(err, PipelineError::Data(_)), "{err}");
+        assert!(matches!(err, NumassError::Data(_)), "{err}");
     }
 
     /// Канал без отсчётов (скрипт вернул пустой канал) — событие нет, не паника.

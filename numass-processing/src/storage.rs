@@ -12,7 +12,7 @@ use protobuf::Message;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    error::{LoadPointError, PipelineError},
+    error::{LoadPointError, NumassError},
     numass::protos::rsb_event,
     postprocess::PostProcessParams,
     preprocess::{PreprocessParams, StaticPointParams},
@@ -30,8 +30,11 @@ pub async fn process_point(
     preprocess: &PreprocessParams,
     process: &ProcessParams,
     postprocess: Option<&PostProcessParams>,
-) -> Result<Option<(NumassMeta, Option<(NumassEvents, StaticPointParams)>)>, PipelineError> {
-    let meta = load_meta(filepath).await;
+) -> Result<Option<(NumassMeta, Option<(NumassEvents, StaticPointParams)>)>, NumassError> {
+    // Ошибка чтения меты (файл исчез после переименования, битый заголовок,
+    // сетевой сбой) — это НЕ «меты нет»: возвращаем её наверх, чтобы вьювер
+    // показал ошибку точки вместо молчаливого сброса галочки.
+    let meta = load_meta(filepath).await?;
 
     if let Some(NumassMeta::Reply(numass::Reply::AcquirePoint { .. })) = &meta {
         #[cfg(not(target_arch = "wasm32"))]
@@ -47,7 +50,7 @@ pub async fn process_point(
                 None => crate::process::extract_events(meta.clone(), point, preprocess, process)?,
             };
 
-            Ok(Some((meta.clone().unwrap(), Some(events))))
+            Ok(Some((meta.unwrap(), Some(events))))
         }
 
         #[cfg(target_arch = "wasm32")]
@@ -126,9 +129,19 @@ fn region_lengths(header: &dataforge::DFBinaryHeader) -> (usize, usize) {
     }
 }
 
-fn meta_from_parts(header_bytes: &[u8], meta_bytes: Vec<u8>) -> Option<NumassMeta> {
-    let header = read_df_header(header_bytes).ok()?;
-    dataforge::parse_meta(&header, meta_bytes).ok()
+fn meta_from_parts(
+    header_bytes: &[u8],
+    meta_bytes: Vec<u8>,
+) -> Result<Option<NumassMeta>, LoadPointError> {
+    let header = read_df_header(header_bytes).map_err(LoadPointError::DataForge)?;
+    // parse_meta падает и на валидном JSON, который не влезает в NumassMeta
+    // (например, произвольный info-файл): тогда меты как NumassMeta нет,
+    // но это не ошибка чтения — возвращаем Ok(None).
+    match dataforge::parse_meta::<NumassMeta>(&header, meta_bytes) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(dataforge::DFParseError::MetaError(_)) => Ok(None),
+        Err(err) => Err(LoadPointError::DataForge(err)),
+    }
 }
 
 fn point_from_data(data: &[u8]) -> Result<rsb_event::Point, protobuf::Error> {
@@ -205,27 +218,25 @@ pub fn load_meta_json_sync(filepath: &Path) -> Result<serde_json::Value, datafor
 }
 
 /// Load point metadata only from the storage.
+///
+/// `Ok(None)` — файл читается, но его мета не является [`NumassMeta`].
+/// `Err` — файл не открылся/не прочитался (Io/Http) или битый заголовок/мета:
+/// ошибка НЕ теряется, вьювер показывает её как ошибку точки.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn load_meta_sync(filepath: &Path) -> Option<NumassMeta> {
-    // Мета остаётся Option- функцией: недоступный файл (Io/Http) трактуется как «меты нет» —
-    // точка позже сама вернёт ошибку через load_point.
-    let header_bytes = read_range_sync(filepath, 0, DF_HEADER_LEN).ok()?;
-    let header = read_df_header(&header_bytes).ok()?;
+pub fn load_meta_sync(filepath: &Path) -> Result<Option<NumassMeta>, LoadPointError> {
+    let header_bytes = read_range_sync(filepath, 0, DF_HEADER_LEN)?;
+    let header = read_df_header(&header_bytes).map_err(LoadPointError::DataForge)?;
     let (meta_len, _) = region_lengths(&header);
-    let meta_bytes = read_range_sync(filepath, DF_HEADER_LEN as u64, meta_len).ok()?;
+    let meta_bytes = read_range_sync(filepath, DF_HEADER_LEN as u64, meta_len)?;
     meta_from_parts(&header_bytes, meta_bytes)
 }
 
-/// Load point metadata only from the storage.
-pub async fn load_meta(filepath: &Path) -> Option<NumassMeta> {
-    // Мета остаётся Option- функцией: недоступный файл (Io/Http) трактуется как «меты нет» —
-    // точка позже сама вернёт ошибку через load_point.
-    let header_bytes = read_range(filepath, 0, DF_HEADER_LEN).await.ok()?;
-    let header = read_df_header(&header_bytes).ok()?;
+/// Load point metadata only from the storage. См. [`load_meta_sync`] про `Ok(None)`/`Err`.
+pub async fn load_meta(filepath: &Path) -> Result<Option<NumassMeta>, LoadPointError> {
+    let header_bytes = read_range(filepath, 0, DF_HEADER_LEN).await?;
+    let header = read_df_header(&header_bytes).map_err(LoadPointError::DataForge)?;
     let (meta_len, _) = region_lengths(&header);
-    let meta_bytes = read_range(filepath, DF_HEADER_LEN as u64, meta_len)
-        .await
-        .ok()?;
+    let meta_bytes = read_range(filepath, DF_HEADER_LEN as u64, meta_len).await?;
     meta_from_parts(&header_bytes, meta_bytes)
 }
 
@@ -239,8 +250,11 @@ pub async fn load_modified_time(filepath: PathBuf) -> Option<SystemTime> {
 
     #[cfg(target_arch = "wasm32")]
     {
+        // Ошибка PROPFIND здесь не критична: modified останется None,
+        // точка просто пересчитается при следующем apply.
         propfind(&filepath, "0")
             .await
+            .ok()
             .and_then(|entries| entries.into_iter().find_map(|entry| entry.modified))
     }
 }
@@ -291,6 +305,9 @@ pub enum LoadState {
     Loaded,
 }
 
+/// Узел дерева файлового хранилища. Ребёнок директории — `Result`:
+/// ошибка чтения отдельного узла (нет прав, файл исчез, PROPFIND упал)
+/// лежит прямо в дереве, вьювер рисует её в treeview вместо паники.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FSRepr {
     File {
@@ -299,7 +316,7 @@ pub enum FSRepr {
     },
     Directory {
         path: PathBuf,
-        children: Vec<FSRepr>,
+        children: Vec<Result<FSRepr, NumassError>>,
         modified: SystemTime,
         #[serde(skip_serializing, default)]
         load_state: LoadState,
@@ -328,60 +345,83 @@ impl FSRepr {
         unimplemented!()
     }
 
+    fn load_error(message: String) -> NumassError {
+        NumassError::Load(message)
+    }
+
+    /// List `path` from the storage. Ошибки доступа (нет файла, нет прав,
+    /// сетевой сбой PROPFIND) возвращаются [`NumassError::Load`] вместо паники;
+    /// ошибка отдельного ребёнка — `Err` в соответствующем элементе `children`.
     #[cfg(not(target_arch = "wasm32"))]
-    pub async fn ls(path: PathBuf) -> FSRepr {
-        let meta = tokio::fs::metadata(&path).await.unwrap();
+    pub async fn ls(path: PathBuf) -> Result<FSRepr, NumassError> {
+        let load = Self::load_error;
+        let meta = tokio::fs::metadata(&path)
+            .await
+            .map_err(|err| load(format!("cannot stat {path:?}: {err}")))?;
 
         if meta.is_file() {
-            return FSRepr::File {
+            return Ok(FSRepr::File {
                 path,
-                modified: meta.modified().unwrap(),
-            };
+                modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            });
         }
 
         if meta.is_dir() {
-            let mut read_dir = tokio::fs::read_dir(&path).await.unwrap();
+            let mut read_dir = tokio::fs::read_dir(&path)
+                .await
+                .map_err(|err| load(format!("cannot read dir {path:?}: {err}")))?;
 
             let mut children = vec![];
-            while let Ok(Some(child)) = read_dir.next_entry().await {
-                let meta = child.metadata().await.unwrap();
+            while let Some(child) = read_dir
+                .next_entry()
+                .await
+                .map_err(|err| load(format!("cannot read entry in {path:?}: {err}")))?
+            {
                 let path = child.path();
-                if meta.is_file() {
-                    children.push(FSRepr::File {
-                        path,
-                        modified: meta.modified().unwrap(),
-                    });
-                } else if meta.is_dir() {
-                    children.push(FSRepr::Directory {
-                        path,
-                        children: vec![],
-                        modified: meta.modified().unwrap(),
-                        load_state: LoadState::NotLoaded,
-                    });
-                }
+                // Ошибка метаданных одного ребёнка не роняет весь листинг:
+                // кладём Err прямо в children.
+                let child_repr = match child.metadata().await {
+                    Ok(meta) => {
+                        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                        if meta.is_file() {
+                            Ok(FSRepr::File { path, modified })
+                        } else if meta.is_dir() {
+                            Ok(FSRepr::Directory {
+                                path,
+                                children: vec![],
+                                modified,
+                                load_state: LoadState::NotLoaded,
+                            })
+                        } else {
+                            Err(load(format!("{path:?} is neither file nor directory")))
+                        }
+                    }
+                    Err(err) => Err(load(format!("cannot stat {path:?}: {err}"))),
+                };
+                children.push(child_repr);
             }
-            FSRepr::Directory {
+            Ok(FSRepr::Directory {
                 path,
                 children,
-                modified: meta.modified().unwrap(),
+                modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
                 load_state: LoadState::NotLoaded,
-            }
+            })
         } else {
-            panic!("neither file, nor directory!")
+            Err(load(format!("{path:?} is neither file nor directory")))
         }
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub async fn ls(path: PathBuf) -> FSRepr {
+    pub async fn ls(path: PathBuf) -> Result<FSRepr, NumassError> {
         let entries = propfind(&path, "1")
             .await
-            .unwrap_or_else(|| panic!("PROPFIND {path:?}"));
+            .map_err(|err| Self::load_error(format!("PROPFIND {path:?}: {err}")))?;
         let self_entry = entries.iter().find(|entry| entry.path == path);
         let modified = self_entry
             .and_then(|entry| entry.modified)
             .unwrap_or(SystemTime::UNIX_EPOCH);
         if self_entry.is_some_and(|entry| !entry.is_dir) {
-            return FSRepr::File { path, modified };
+            return Ok(FSRepr::File { path, modified });
         }
 
         let children = entries
@@ -390,62 +430,81 @@ impl FSRepr {
             .map(|entry| {
                 let modified = entry.modified.unwrap_or(SystemTime::UNIX_EPOCH);
                 if entry.is_dir {
-                    FSRepr::Directory {
+                    Ok(FSRepr::Directory {
                         path: entry.path,
                         children: vec![],
                         modified,
                         load_state: LoadState::NotLoaded,
-                    }
+                    })
                 } else {
-                    FSRepr::File {
+                    Ok(FSRepr::File {
                         path: entry.path,
                         modified,
-                    }
+                    })
                 }
             })
             .collect();
 
-        FSRepr::Directory {
+        Ok(FSRepr::Directory {
             path,
             children,
             modified,
             load_state: LoadState::NotLoaded,
-        }
+        })
     }
 
+    /// Expand one directory level: перезаписывает `children`/`modified`
+    /// свежим листингом, ошибку пишет в `error` и оставляет `children` как есть.
     pub async fn expand(
         path: PathBuf,
-        children: &mut Vec<FSRepr>,
+        children: &mut Vec<Result<FSRepr, NumassError>>,
         modified: &mut SystemTime,
         load_state: &mut LoadState,
     ) {
         *load_state = LoadState::Loaded;
-        let updated = FSRepr::ls(path.to_owned()).await;
-        if let FSRepr::Directory {
-            children: children_upd,
-            modified: modified_upd,
-            ..
-        } = updated
-        {
-            let mut to_merge = children_upd
-                .into_iter()
-                .map(|child| (child.to_filename(), child))
-                .collect::<std::collections::HashMap<_, _>>();
-            for child in children.iter() {
-                if let Some(place) = to_merge.get_mut(&child.to_filename()) {
-                    *place = child.clone() // TODO: update modified time in children
+        match FSRepr::ls(path.to_owned()).await {
+            Ok(FSRepr::Directory {
+                children: children_upd,
+                modified: modified_upd,
+                ..
+            }) => {
+                // Сливаем свежий листинг со старым: узлы, которые раньше
+                // прочитались с ошибкой, заменяются свежими Ok/Err.
+                let mut to_merge = children_upd
+                    .into_iter()
+                    .map(|child| {
+                        let name = child.as_ref().map(|c| c.to_filename()).unwrap_or_default();
+                        (name, child)
+                    })
+                    .collect::<std::collections::HashMap<_, _>>();
+                for child in children.iter() {
+                    let name = child.as_ref().map(|c| c.to_filename()).unwrap_or_default();
+                    if let Some(place) = to_merge.get_mut(&name) {
+                        *place = child.clone() // TODO: update modified time in children
+                    }
                 }
-            }
-            *children = to_merge.into_values().collect::<Vec<_>>();
-            children.sort_by(|v1, v2| {
-                natord::compare(
-                    v1.to_filename().as_os_str().to_str().unwrap(),
-                    v2.to_filename().as_os_str().to_str().unwrap(),
-                )
-            });
+                *children = to_merge.into_values().collect::<Vec<_>>();
+                children.sort_by(|v1, v2| {
+                    let n1 = v1.as_ref().map(|c| c.to_filename()).unwrap_or_default();
+                    let n2 = v2.as_ref().map(|c| c.to_filename()).unwrap_or_default();
+                    natord::compare(
+                        n1.as_os_str().to_str().unwrap_or_default(),
+                        n2.as_os_str().to_str().unwrap_or_default(),
+                    )
+                });
 
-            *modified = modified_upd;
-        };
+                *modified = modified_upd;
+            }
+            Ok(FSRepr::File { .. }) => {
+                // Каталог стал файлом (или наоборот): вся директория — одна ошибка.
+                *children = vec![Err(Self::load_error(format!(
+                    "{path:?} is no longer a directory"
+                )))];
+            }
+            Err(err) => {
+                *children = vec![Err(err)];
+            }
+        }
     }
 
     pub async fn expand_reccurently(&mut self) {
@@ -468,12 +527,16 @@ impl FSRepr {
                             FSRepr::expand(path.to_path_buf(), children, modified, load_state)
                                 .await;
                             for ele in children.iter_mut() {
-                                next.push(ele);
+                                if let Ok(ele) = ele {
+                                    next.push(ele);
+                                }
                             }
                         }
                         LoadState::Loaded => {
                             for ele in children.iter_mut() {
-                                next.push(ele);
+                                if let Ok(ele) = ele {
+                                    next.push(ele);
+                                }
                             }
                         }
                         LoadState::NotLoaded => {}
@@ -501,38 +564,60 @@ impl FSRepr {
                 {
                     match load_state {
                         LoadState::Loaded => {
-                            if let FSRepr::Directory {
-                                children: mut children_new,
-                                modified: modified_new,
-                                ..
-                            } = FSRepr::ls(path.to_owned()).await
-                            {
-                                children_new.iter_mut().for_each(|child_new| {
-                                    if let Some(child) = children.iter().find(|child| {
-                                        child.to_filename() == child_new.to_filename()
-                                    }) && let (
-                                        FSRepr::Directory {
-                                            load_state: LoadState::Loaded,
-                                            ..
-                                        },
-                                        FSRepr::Directory { load_state, .. },
-                                    ) = (child, child_new)
-                                    {
-                                        *load_state = LoadState::Loaded;
-                                    }
-                                });
-                                children_new.sort_by(|v1, v2| {
-                                    natord::compare(
-                                        v1.to_filename().as_os_str().to_str().unwrap(),
-                                        v2.to_filename().as_os_str().to_str().unwrap(),
-                                    )
-                                });
-                                *children = children_new;
-                                *modified = modified_new;
+                            match FSRepr::ls(path.to_owned()).await {
+                                Ok(FSRepr::Directory {
+                                    children: mut children_new,
+                                    modified: modified_new,
+                                    ..
+                                }) => {
+                                    children_new.iter_mut().for_each(|child_new| {
+                                        if let Some(child) = children.iter().find(|child| {
+                                            let n1 = child.as_ref().ok().map(|c| c.to_filename());
+                                            let n2 =
+                                                child_new.as_ref().ok().map(|c| c.to_filename());
+                                            n1.is_some() && n1 == n2
+                                        }) && let (
+                                            Ok(FSRepr::Directory {
+                                                load_state: LoadState::Loaded,
+                                                ..
+                                            }),
+                                            Ok(FSRepr::Directory { load_state, .. }),
+                                        ) = (child, child_new)
+                                        {
+                                            *load_state = LoadState::Loaded;
+                                        }
+                                    });
+                                    children_new.sort_by(|v1, v2| {
+                                        let n1 = v1
+                                            .as_ref()
+                                            .map(|c| c.to_filename())
+                                            .unwrap_or_default();
+                                        let n2 = v2
+                                            .as_ref()
+                                            .map(|c| c.to_filename())
+                                            .unwrap_or_default();
+                                        natord::compare(
+                                            n1.as_os_str().to_str().unwrap_or_default(),
+                                            n2.as_os_str().to_str().unwrap_or_default(),
+                                        )
+                                    });
+                                    *children = children_new;
+                                    *modified = modified_new;
+                                }
+                                Ok(FSRepr::File { .. }) => {
+                                    *children = vec![Err(Self::load_error(format!(
+                                        "{path:?} is no longer a directory"
+                                    )))];
+                                }
+                                Err(err) => {
+                                    *children = vec![Err(err)];
+                                }
                             }
 
                             for ele in children.iter_mut() {
-                                next.push(ele);
+                                if let Ok(ele) = ele {
+                                    next.push(ele);
+                                }
                             }
                         }
                         LoadState::NeedLoad => {}
@@ -553,9 +638,10 @@ struct ListingEntry {
 }
 
 /// Depth `0` or `1` PROPFIND of `filepath` under `/files`.
-/// `None` when the resource is missing or the response is not 207.
+/// `Err` when the resource is missing, the response is not 207, or the XML
+/// does not parse — callers turn it into a UI error instead of a panic.
 #[cfg(target_arch = "wasm32")]
-async fn propfind(filepath: &Path, depth: &str) -> Option<Vec<ListingEntry>> {
+async fn propfind(filepath: &Path, depth: &str) -> Result<Vec<ListingEntry>, String> {
     const BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <D:propfind xmlns:D="DAV:">
   <D:prop>
@@ -569,21 +655,32 @@ async fn propfind(filepath: &Path, depth: &str) -> Option<Vec<ListingEntry>> {
         .header("Depth", depth)
         .header("Content-Type", "application/xml; charset=utf-8")
         .body(BODY)
-        .unwrap()
+        .map_err(|err| err.to_string())?
         .send()
         .await
-        .ok()?;
-    if response.status() != 207 {
-        return None;
+        .map_err(|err| err.to_string())?;
+    let status = response.status();
+    if status != 207 {
+        let text = response.text().await.unwrap_or_default();
+        return Err(format!("HTTP {status}: {}", first_line(&text)));
     }
-    let xml = response.text().await.ok()?;
-    Some(parse_propfind(&xml))
+    let xml = response.text().await.map_err(|err| err.to_string())?;
+    parse_propfind(&xml)
+}
+
+/// Первая строка многострочного текста ошибки: в дереве файлов показываем
+/// только её, полный текст — в tooltip/collapsible.
+#[cfg(target_arch = "wasm32")]
+fn first_line(text: &str) -> &str {
+    text.lines().next().unwrap_or_default().trim()
 }
 
 #[cfg(target_arch = "wasm32")]
-fn parse_propfind(xml: &str) -> Vec<ListingEntry> {
-    let root = xmltree::Element::parse(xml.as_bytes()).unwrap();
-    root.children
+fn parse_propfind(xml: &str) -> Result<Vec<ListingEntry>, String> {
+    let root = xmltree::Element::parse(xml.as_bytes())
+        .map_err(|err| format!("broken PROPFIND XML: {err}"))?;
+    Ok(root
+        .children
         .iter()
         .filter_map(|node| match node {
             xmltree::XMLNode::Element(response) if response.name == "response" => Some(response),
@@ -603,7 +700,7 @@ fn parse_propfind(xml: &str) -> Vec<ListingEntry> {
                     .is_some(),
             }
         })
-        .collect()
+        .collect())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -653,4 +750,41 @@ fn http_date(value: &str) -> Option<SystemTime> {
         return None;
     }
     Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(timestamp as u64))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FSRepr, NumassError};
+    use crate::storage::LoadState;
+    use std::path::PathBuf;
+    use std::time::SystemTime;
+
+    #[test]
+    fn directory_with_error_child_serde_roundtrip() {
+        // Узел с ошибкой сериализуется/читается обратно: ошибка живёт в дереве.
+        let mut root = FSRepr::new(PathBuf::from("/data"));
+        if let FSRepr::Directory { children, .. } = &mut root {
+            children.push(Err(NumassError::Load(
+                "cannot stat /data/run1: gone".to_owned(),
+            )));
+            children.push(Ok(FSRepr::File {
+                path: PathBuf::from("/data/p1"),
+                modified: SystemTime::UNIX_EPOCH,
+            }));
+        }
+        let json = serde_json::to_string(&root).unwrap();
+        let back: FSRepr = serde_json::from_str(&json).unwrap();
+        let FSRepr::Directory {
+            children,
+            load_state,
+            ..
+        } = back
+        else {
+            panic!("root must be directory")
+        };
+        assert_eq!(load_state, LoadState::NotLoaded);
+        assert_eq!(children.len(), 2);
+        assert!(children[0].is_err());
+        assert!(children[1].is_ok());
+    }
 }

@@ -4,7 +4,7 @@ use crate::{ChunkedData, TimestampStats};
 use egui::{Visuals, mutex::Mutex};
 use egui_plot::{Legend, Points};
 use numass_processing::{
-    error::PipelineError,
+    error::NumassError,
     numass::{NumassMeta, protos::rsb_event},
     postprocess::{PostProcessParams, post_process},
     preprocess::{PreprocessParams, StaticPointParams, extract_waveforms},
@@ -57,7 +57,7 @@ async fn point_to_chunks(
     process: ProcessParams,
     postprocess: PostProcessParams,
     limit: Time,
-) -> Result<ChunkedData<Chunk>, PipelineError> {
+) -> Result<ChunkedData<Chunk>, NumassError> {
     let limit_ns = time_ns(limit);
     let bound_ns = acquisition_time(meta.clone()).map(timestamps_bound);
 
@@ -166,7 +166,14 @@ impl BundleViewer {
                 }
             }
 
-            let meta_local = load_meta(&filepath).await;
+            // Err меты (файл исчез, битый заголовок) — в банер ошибки, как и load_point.
+            let meta_local = match load_meta(&filepath).await {
+                Ok(meta_local) => meta_local,
+                Err(err) => {
+                    *error.lock() = Some(err.to_string());
+                    return;
+                }
+            };
             *meta.lock() = meta_local;
 
             BundleViewer::recalculate_chunks(

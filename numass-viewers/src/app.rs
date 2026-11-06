@@ -10,9 +10,10 @@ use egui::Visuals;
 use egui_plot::{HLine, Legend, Plot, PlotPoint, Points, VLine};
 
 use numass_processing::{
+    error::NumassError,
     histogram::PointHistogram,
     preprocess::StaticPointParams,
-    storage::LoadState,
+    storage::{FSRepr, LoadState},
     types::time_ns,
     utils::construct_filename,
     viewer::{EMPTY_POINT, ViewerState},
@@ -21,10 +22,7 @@ use numass_processing::{
 
 #[cfg(not(target_arch = "wasm32"))]
 use {
-    crate::process_point,
-    home::home_dir,
-    numass_processing::{storage::FSRepr, viewer::PointState},
-    tokio::spawn,
+    crate::process_point, home::home_dir, numass_processing::viewer::PointState, tokio::spawn,
     which::which,
 };
 
@@ -33,7 +31,7 @@ use {
     crate::process_point,
     eframe::web_sys::window,
     numass_processing::{
-        storage::{FSRepr, api_url},
+        storage::api_url,
         viewer::{PointState, ToROOTOptions, ViewerMode},
     },
     wasm_bindgen::prelude::*,
@@ -67,10 +65,11 @@ struct FileTreeState {
 }
 
 pub struct DataViewerApp {
+    /// Корень дерева файлов; `Err` — ошибка самого корня (показываем в treeview).
     #[cfg(not(target_arch = "wasm32"))]
-    pub root: Arc<tokio::sync::Mutex<Option<FSRepr>>>,
+    pub root: Arc<tokio::sync::Mutex<Option<Result<FSRepr, NumassError>>>>,
     #[cfg(target_arch = "wasm32")]
-    pub root: Arc<std::sync::Mutex<Option<FSRepr>>>,
+    pub root: Arc<std::sync::Mutex<Option<Result<FSRepr, NumassError>>>>,
 
     select_single: bool,
 
@@ -156,10 +155,12 @@ impl DataViewerApp {
             spawn(async move {
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(root_path) = rfd::FileDialog::new().pick_folder() {
-                    root.lock().await.replace(FSRepr::new(root_path));
+                    root.lock().await.replace(Ok(FSRepr::new(root_path)));
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
+                    // Ошибка листинга корня (нет соединения, 404 и т.п.) —
+                    // показываем в дереве вместо паники: корень-Err.
                     let root_local = FSRepr::ls(PathBuf::new()).await;
                     root.lock().unwrap().replace(root_local);
                 }
@@ -172,18 +173,21 @@ impl DataViewerApp {
     ///
     /// * `root` - delocked [root](DataViewerApp::root) instance (used to prevent multiple lockings since we should already have a copy).
     ///
-    fn files_reload_button(&mut self, ui: &mut Ui, root: &Option<FSRepr>) {
-        let path = root.clone().map(|root| root.to_filename());
+    fn files_reload_button(&mut self, ui: &mut Ui, root: &Option<Result<FSRepr, NumassError>>) {
+        let path = root
+            .clone()
+            .and_then(|root| root.ok())
+            .map(|root| root.to_filename());
         if path.is_some()
             && ui.button("reload").clicked()
-            && let Some(mut root) = root.clone()
+            && let Some(Ok(mut root)) = root.clone()
         {
             let root_out = Arc::clone(&self.root);
 
             spawn(async move {
                 root.update_reccurently().await;
                 if let Ok(mut out) = root_out.try_lock() {
-                    out.replace(root);
+                    out.replace(Ok(root));
                 }
             });
         }
@@ -406,7 +410,9 @@ impl DataViewerApp {
                     let mut root = root.clone();
 
                     spawn(async move {
-                        root.expand_reccurently().await;
+                        if let Ok(root) = &mut root {
+                            root.expand_reccurently().await;
+                        }
                         if let Ok(mut out) = root_out.try_lock() {
                             out.replace(root);
                         }
@@ -416,10 +422,11 @@ impl DataViewerApp {
         });
     }
 
-    /// Recursive file tree drawer with logic embedded
+    /// Recursive file tree drawer with logic embedded. Узел — `Result`:
+    /// `Err` (ошибка чтения корня/подкаталога/файла) рисуем в treeview.
     fn file_tree_entry(
         ui: &mut egui::Ui,
-        entry: &mut FSRepr,
+        entry: &mut Result<FSRepr, NumassError>,
         select_single: &bool,
         name_contains: &str,
         needs_to_be_marked: bool,
@@ -427,7 +434,8 @@ impl DataViewerApp {
         state_after: &mut FileTreeState,
     ) {
         match entry {
-            FSRepr::File { path, .. } => {
+            Err(err) => crate::error_label(ui, err),
+            Ok(FSRepr::File { path, .. }) => {
                 let key = path.to_str().unwrap().to_string();
                 if name_contains.is_empty() || key.contains(name_contains) {
                     let cache = opened_files.entry(key.clone()).or_insert(EMPTY_POINT);
@@ -467,17 +475,10 @@ impl DataViewerApp {
                         }
                     });
 
-                    // Ошибка скрипта/данных при обработке этой точки: не падаем,
-                    // показываем первую строку + полный текст по наведению.
+                    // Ошибка загрузки/обработки этой точки: не падаем, показываем
+                    // кратко (первая строка), полный текст — в свернутом collapsible.
                     if let Some(error) = &cache.error {
-                        let first_line = error.lines().next().unwrap_or_default();
-                        ui.label(
-                            egui::RichText::new(first_line)
-                                .small()
-                                .monospace()
-                                .color(ui.visuals().error_fg_color),
-                        )
-                        .on_hover_text(error);
+                        crate::error_label(ui, error);
                     }
 
                     if let Some(point) = exclusive_point {
@@ -502,12 +503,12 @@ impl DataViewerApp {
                 }
             }
 
-            FSRepr::Directory {
+            Ok(FSRepr::Directory {
                 path,
                 children,
                 load_state,
                 ..
-            } => {
+            }) => {
                 // The storage root has an empty path and thus no file name;
                 // display it as "/".
                 let name = path
@@ -518,6 +519,8 @@ impl DataViewerApp {
                     .id_salt(path.to_str().unwrap())
                     .show(ui, |ui| {
                         for child in children {
+                            // Err узла (ls/expand не удался): ошибка прямо в хедере
+                            // ребёнка, полный текст — в свернутом collapsible.
                             DataViewerApp::file_tree_entry(
                                 ui,
                                 child,
@@ -526,7 +529,7 @@ impl DataViewerApp {
                                 needs_to_be_marked,
                                 opened_files,
                                 state_after,
-                            )
+                            );
                         }
                     });
 

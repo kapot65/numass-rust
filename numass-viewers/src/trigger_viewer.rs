@@ -57,7 +57,14 @@ impl TriggerViewer {
         let limit_ms = viewer.bin_size;
 
         spawn(async move {
-            let meta_local = load_meta(&filepath).await;
+            // Err меты (файл исчез, битый заголовок) — в банер ошибки, как и load_point.
+            let meta_local = match load_meta(&filepath).await {
+                Ok(meta_local) => meta_local,
+                Err(err) => {
+                    *error.lock() = Some(err.to_string());
+                    return;
+                }
+            };
             meta.lock().clone_from(&meta_local);
 
             match load_point(&filepath).await {

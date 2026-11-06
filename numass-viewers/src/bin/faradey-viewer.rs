@@ -6,6 +6,7 @@ use {
     chrono::NaiveDateTime,
     eframe::egui::{self, Ui, mutex::Mutex},
     egui_plot::{Legend, Line, Plot, Points},
+    numass_processing::error::NumassError,
     numass_processing::numass::{self, ExternalMeta, NumassMeta, Reply},
     numass_processing::storage::FSRepr,
     numass_processing::storage::LoadState,
@@ -57,7 +58,7 @@ async fn main() {
     let app = FaradeyViewerApp::default();
 
     if let Some(directory) = opt.directory {
-        *app.root.try_lock().unwrap() = Some(FSRepr::new(directory))
+        *app.root.try_lock().unwrap() = Some(Ok(FSRepr::new(directory)))
     }
 
     let native_options = eframe::NativeOptions::default();
@@ -96,6 +97,9 @@ struct FaradeyPointState {
     pub values: Option<Vec<f64>>,
     pub start_time: Option<NaiveDateTime>,
     pub hv: Option<f64>,
+    /// Ошибка загрузки/обработки точки: показывается в дереве файлов.
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -106,14 +110,16 @@ const EMPTY_FARADEY_POINT: FaradeyPointState = FaradeyPointState {
     values: None,
     hv: None,
     start_time: None,
+    error: None,
 };
 
-// TODO: add error handling
+/// Ошибка загрузки (файл переименован/удалён после листинга, битые данные) —
+/// возвращается строкой: в дереве файлов показываем её вместо данных.
 #[cfg(not(target_arch = "wasm32"))]
-async fn process_faradey_point(filepath: PathBuf) -> Option<FaradeyPointState> {
+async fn process_faradey_point(filepath: PathBuf) -> Result<FaradeyPointState, String> {
     let modified = numass_processing::storage::load_modified_time(filepath.clone()).await; // TODO: remove clone
 
-    let meta = load_meta(&filepath).await;
+    let meta = load_meta(&filepath).await.map_err(|err| err.to_string())?;
     let (hv, start_time) = if let Some(NumassMeta::Reply(Reply::AcquirePoint {
         // acquisition_time, // TODO: take start time from meta
         start_time,
@@ -130,44 +136,45 @@ async fn process_faradey_point(filepath: PathBuf) -> Option<FaradeyPointState> {
         (None, None)
     };
 
-    let table_data = if let Ok(mut point_file) = tokio::fs::File::open(&filepath).await {
-        let message = dataforge::read_df_message::<numass::NumassMeta>(&mut point_file)
-            .await
-            .unwrap();
-        message.data.unwrap()
-    } else {
-        panic!("{filepath:?} open failed")
-    };
+    let mut point_file = tokio::fs::File::open(&filepath)
+        .await
+        .map_err(|err| format!("cannot open {filepath:?}: {err}"))?;
+    let message = dataforge::read_df_message::<numass::NumassMeta>(&mut point_file)
+        .await
+        .map_err(|err| format!("cannot read {filepath:?}: {err}"))?;
+    let table_data = message
+        .data
+        .ok_or_else(|| format!("{filepath:?}: message without data"))?;
 
     let (times_millis, values): (Vec<_>, Vec<_>) = table_data
         .lines()
         .skip(1)
         .filter_map(|line| {
-            line.map(|line| {
-                let parts = line.split('\t').collect::<Vec<_>>();
+            let line = line.ok()?;
+            let parts = line.split('\t').collect::<Vec<_>>();
 
-                let timestamp = DateTime::parse_from_rfc3339(parts[0]).unwrap();
+            let timestamp = DateTime::parse_from_rfc3339(parts[0]).ok()?;
 
-                let value = parts[1].parse::<f64>().unwrap();
-                (timestamp.timestamp_millis(), value)
-            })
-            .ok()
+            let value = parts[1].parse::<f64>().ok()?;
+            Some((timestamp.timestamp_millis(), value))
         })
         .unzip();
 
-    Some(FaradeyPointState {
+    Ok(FaradeyPointState {
         modified,
         opened: true,
         times_millis: Some(times_millis),
         values: Some(values),
         start_time,
         hv,
+        error: None,
     })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub struct FaradeyViewerApp {
-    pub root: Arc<tokio::sync::Mutex<Option<FSRepr>>>,
+    /// Корень дерева файлов; `Err` — ошибка самого корня (показываем в treeview).
+    pub root: Arc<tokio::sync::Mutex<Option<Result<FSRepr, NumassError>>>>,
 
     select_single: bool,
 
@@ -186,7 +193,7 @@ impl FaradeyViewerApp {
             let root = Arc::clone(&self.root);
             spawn(async move {
                 if let Some(root_path) = rfd::FileDialog::new().pick_folder() {
-                    root.lock().await.replace(FSRepr::new(root_path));
+                    root.lock().await.replace(Ok(FSRepr::new(root_path)));
                 }
             });
         }
@@ -197,18 +204,21 @@ impl FaradeyViewerApp {
     ///
     /// * `root` - delocked [root](DataViewerApp::root) instance (used to prevent multiple lockings since we should already have a copy).
     ///
-    fn files_reload_button(&mut self, ui: &mut Ui, root: &Option<FSRepr>) {
-        let path = root.clone().map(|root| root.to_filename());
+    fn files_reload_button(&mut self, ui: &mut Ui, root: &Option<Result<FSRepr, NumassError>>) {
+        let path = root
+            .clone()
+            .and_then(|root| root.ok())
+            .map(|root| root.to_filename());
         if path.is_some()
             && ui.button("reload").clicked()
-            && let Some(mut root) = root.clone()
+            && let Some(Ok(mut root)) = root.clone()
         {
             let root_out = Arc::clone(&self.root);
 
             spawn(async move {
                 root.update_reccurently().await;
                 if let Ok(mut out) = root_out.try_lock() {
-                    out.replace(root);
+                    out.replace(Ok(root));
                 }
             });
         }
@@ -286,7 +296,9 @@ impl FaradeyViewerApp {
                     let mut root = root.clone();
 
                     spawn(async move {
-                        root.expand_reccurently().await;
+                        if let Ok(root) = &mut root {
+                            root.expand_reccurently().await;
+                        }
                         if let Ok(mut out) = root_out.try_lock() {
                             out.replace(root);
                         }
@@ -296,10 +308,11 @@ impl FaradeyViewerApp {
         });
     }
 
-    /// Recursive file tree drawer with logic embedded
+    /// Recursive file tree drawer with logic embedded. Узел — `Result`:
+    /// `Err` (ошибка чтения корня/подкаталога/файла) рисуем в treeview.
     fn file_tree_entry(
         ui: &mut egui::Ui,
-        entry: &mut FSRepr,
+        entry: &mut Result<FSRepr, NumassError>,
         select_single: &bool,
         name_contains: &str,
         needs_to_be_marked: bool,
@@ -307,7 +320,8 @@ impl FaradeyViewerApp {
         state_after: &mut FileTreeState,
     ) {
         match entry {
-            FSRepr::File { path, .. } => {
+            Err(err) => numass_viewers::error_label(ui, err),
+            Ok(FSRepr::File { path, .. }) => {
                 let key = path.to_str().unwrap().to_string();
                 if name_contains.is_empty() || key.contains(name_contains) {
                     let cache = opened_files
@@ -335,6 +349,11 @@ impl FaradeyViewerApp {
                         ui.label(filename);
                     });
 
+                    // Ошибка загрузки/обработки точки: кратко, полный текст — в свернутом collapsible.
+                    if let Some(error) = &cache.error {
+                        numass_viewers::error_label(ui, error);
+                    }
+
                     if let Some(point) = exclusive_point {
                         for (key, cache) in opened_files.iter_mut() {
                             if key != &point {
@@ -357,12 +376,12 @@ impl FaradeyViewerApp {
                 }
             }
 
-            FSRepr::Directory {
+            Ok(FSRepr::Directory {
                 path,
                 children,
                 load_state,
                 ..
-            } => {
+            }) => {
                 let header =
                     egui::CollapsingHeader::new(path.file_name().unwrap().to_str().unwrap())
                         .id_salt(path.to_str().unwrap())
@@ -413,9 +432,16 @@ impl FaradeyViewerApp {
             let configuration_local = state.clone();
 
             spawn(async move {
-                let point_state = process_faradey_point(filepath.clone().into()).await;
-
-                let point_state = point_state.unwrap_or(EMPTY_FARADEY_POINT);
+                // Err (файл переименован/удалён, битые данные) — в error точки,
+                // галочка остаётся, в дереве показывается сообщение.
+                let point_state = match process_faradey_point(filepath.clone().into()).await {
+                    Ok(point_state) => point_state,
+                    Err(error) => FaradeyPointState {
+                        opened: true,
+                        error: Some(error),
+                        ..EMPTY_FARADEY_POINT
+                    },
+                };
 
                 let mut conf: egui::mutex::MutexGuard<'_, BTreeMap<String, FaradeyPointState>> =
                     configuration_local.lock();

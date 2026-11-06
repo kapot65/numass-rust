@@ -64,7 +64,7 @@ async fn main() {
                 tokio::spawn(async move {
                     let filepath = PathBuf::from(filepath);
 
-                    let meta = load_meta(&filepath).await;
+                    let meta = load_meta(&filepath).await.expect("load meta");
                     let point = load_point(&filepath).await.expect("load point");
                     let (events, _) = extract_events(
                         meta,

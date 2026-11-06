@@ -312,7 +312,7 @@ impl FilteredViewer {
                 } = event
                 {
                     let amplitude = if process.convert_to_kev {
-                        convert_to_kev(&amplitude, channel, &process.algorithm)
+                        convert_to_kev(amplitude, channel, &process.algorithm)
                             .map_err(|err| err.to_string())?
                     } else {
                         amplitude
@@ -462,7 +462,7 @@ impl FilteredViewer {
                     ..
                 } = event
                 {
-                    *amplitude = convert_to_kev(amplitude, *ch_id, &self.process.algorithm)
+                    *amplitude = convert_to_kev(*amplitude, *ch_id, &self.process.algorithm)
                         .map_err(|err| err.to_string())?;
                 }
             }

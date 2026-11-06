@@ -23,8 +23,8 @@ async fn main() {
 
     let filepath = PathBuf::from(filepath);
 
-    let meta = load_meta(&filepath).await;
-    // no-GUI: битая точка — паника.
+    // no-GUI: битая точка/мета — паника.
+    let meta = load_meta(&filepath).await.expect("load meta");
     let point = load_point(&filepath).await.expect("load point");
 
     let (frames, _) = numass_processing::process::extract_events(

@@ -15,36 +15,43 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyType};
 use pyo3_polars::PyDataFrame;
 
-use crate::error::{LoadPointError, PipelineError};
+use crate::error::{LoadPointError, NumassError};
 use crate::postprocess::{ChannelIgnore, PostProcessParams};
 use crate::preprocess::PreprocessParams;
 use crate::process::{Algorithm, HWResetParams, HistParams, ProcessParams};
 
-/// Ошибка пайплайна → исключение Python (не паника, не BaseException).
+/// Ошибка пайплайна/загрузки → исключение Python (не паника, не BaseException).
 ///
 /// Ошибка компиляции скрипта — `SyntaxError`, его исполнения — `RuntimeError`,
-/// данные вне ожиданий пайплайна — `ValueError`.
-fn pipeline_error(err: PipelineError) -> PyErr {
+/// данные вне ожиданий пайплайна — `ValueError`, загрузка из хранилища —
+/// `OSError`/`ConnectionError` (по префиксу текста) или `ValueError`.
+fn pipeline_error(err: NumassError) -> PyErr {
     match err {
-        PipelineError::Script(ulua::Error::SyntaxError { message, .. }) => {
-            PySyntaxError::new_err(message)
+        NumassError::ScriptSyntax(message) => PySyntaxError::new_err(message),
+        NumassError::ScriptRuntime(message) => PyRuntimeError::new_err(message),
+        NumassError::Data(message) => PyValueError::new_err(message),
+        NumassError::Load(message) => {
+            if message.starts_with("cannot read point file")
+                || message.starts_with("cannot stat")
+                || message.starts_with("cannot open")
+                || message.starts_with("cannot read")
+            {
+                PyOSError::new_err(message)
+            } else if message.starts_with("cannot load point over http")
+                || message.starts_with("PROPFIND")
+            {
+                PyConnectionError::new_err(message)
+            } else {
+                PyValueError::new_err(message)
+            }
         }
-        PipelineError::Script(err) => PyRuntimeError::new_err(err.to_string()),
-        PipelineError::Data(message) => PyValueError::new_err(message),
-        PipelineError::Load(err) => load_point_error(err),
     }
 }
 
-/// Ошибка загрузки/разбора точки → исключение Python:
-/// файл/сеть — `OSError`/`ConnectionError`, битые данные — `ValueError`.
+/// Ошибка загрузки/разбора точки (внутренний тип чтения) → исключение Python.
 #[cfg(not(target_arch = "wasm32"))]
 fn load_point_error(err: LoadPointError) -> PyErr {
-    match err {
-        LoadPointError::Io(err) => PyOSError::new_err(err.to_string()),
-        LoadPointError::Http(message) => PyConnectionError::new_err(message),
-        LoadPointError::DataForge(err) => PyValueError::new_err(err.to_string()),
-        LoadPointError::Proto(err) => PyValueError::new_err(err.to_string()),
-    }
+    pipeline_error(NumassError::from(err))
 }
 
 #[cfg(feature = "stubgen")]
@@ -600,7 +607,7 @@ fn extract_frame(
 #[cfg_attr(feature = "stubgen", pyo3_stub_gen::derive::gen_stub_pyfunction)]
 #[pyfunction]
 fn convert_to_kev(amplitude: f32, ch_id: u8, algorithm: Algorithm) -> PyResult<f32> {
-    crate::process::convert_to_kev(&amplitude, ch_id, &algorithm).map_err(pipeline_error)
+    crate::process::convert_to_kev(amplitude, ch_id, &algorithm).map_err(pipeline_error)
 }
 
 /// `StaticPointParams::from_point` словарём. В биндингах `StaticPointParams` — только dict.

@@ -45,7 +45,7 @@ async fn main() -> eframe::Result<()> {
             install_image_loaders(&ctx.egui_ctx);
             let app = app::DataViewerApp::default();
             if let Some(directory) = opt.directory {
-                *app.root.try_lock().unwrap() = Some(FSRepr::new(directory))
+                *app.root.try_lock().unwrap() = Some(Ok(FSRepr::new(directory)))
             }
             Ok(Box::new(app))
         }),

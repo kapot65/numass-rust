@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use numass_processing::preprocess::ProcessedFrame;
 use numass_processing::{
     debug_trace::DebugTrace,
-    error::PipelineError,
+    error::NumassError,
     preprocess::{PreprocessStep, ProcessedPoint, StaticPointParams, apply_frame_traced},
     types::NumassWaveformsFast,
 };
@@ -115,7 +115,7 @@ pub(crate) async fn apply_waveforms_with(
     waveforms: &NumassWaveformsFast<'_>,
     steps: &[PreprocessStep],
     point: Option<&StaticPointParams>,
-) -> Result<ProcessedPoint, PipelineError> {
+) -> Result<ProcessedPoint, NumassError> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         numass_processing::preprocess::apply_waveforms_with(waveforms, steps, point)
@@ -148,9 +148,9 @@ pub(crate) async fn apply_waveforms_with(
             // Сейчас одна задача — один ответ; новые варианты WorkerTask
             // добавятся сюда же ветками.
             Ok(WorkerResult::Script(script_reply)) => {
-                script_reply.result.map_err(PipelineError::Data)
+                script_reply.result.map_err(NumassError::Data)
             }
-            Err(err) => Err(PipelineError::Data(err)),
+            Err(err) => Err(NumassError::Data(err)),
         }
     }
 }
@@ -308,7 +308,7 @@ fn dispatch_script(task: ScriptTask) -> ScriptReply {
 pub(crate) async fn apply_open_frame(
     frame: &BTreeMap<u8, Vec<i16>>,
     steps: &[PreprocessStep],
-) -> Result<(ProcessedFrame, DebugTrace), PipelineError> {
+) -> Result<(ProcessedFrame, DebugTrace), NumassError> {
     if !steps
         .iter()
         .any(|step| matches!(step, PreprocessStep::Script { .. }))
@@ -341,7 +341,7 @@ pub(crate) async fn apply_open_frame(
             trace: None,
         },
     };
-    let processed = result.result.map_err(PipelineError::Data)?;
+    let processed = result.result.map_err(NumassError::Data)?;
     let trace = result.trace.unwrap_or_default();
     Ok((processed.into_values().next().unwrap_or_default(), trace))
 }

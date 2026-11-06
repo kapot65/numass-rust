@@ -127,14 +127,19 @@ async fn main() {
                 State(args): State<Opt>,
                 Path(filepath): Path<PathBuf>,
             | async move {
-            let Ok(mut point_file) = tokio::fs::File::open(args.directory.join(filepath)).await else {
-                return StatusCode::NOT_FOUND.into_response();
-            };
-            let meta = read_df_header_and_meta::<serde_json::Value>(&mut point_file)
-                .await
-                .ok()
-                .map(|(_, meta)| meta);
-            Json(meta).into_response()
+            // Ошибки — HTTP-статус + текст, не silent None: клиент показывает
+            // текст пользователю.
+            let result: Result<Response, (StatusCode, String)> = async {
+                let mut point_file = tokio::fs::File::open(args.directory.join(&filepath))
+                    .await
+                    .map_err(|err| (StatusCode::NOT_FOUND, format!("cannot open {filepath:?}: {err}")))?;
+                let (_, meta) = read_df_header_and_meta::<serde_json::Value>(&mut point_file)
+                    .await
+                    .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, format!("cannot read meta of {filepath:?}: {err}")))?;
+                Ok(Json(meta).into_response())
+            }
+            .await;
+            result
         }))
         .route("/api/process/hist/{*path}", get(|
                 State(args): State<Opt>,

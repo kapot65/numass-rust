@@ -81,7 +81,7 @@ fn main() {
         point.channels.len(),
     );
 
-    let meta = load_meta_sync(&point_path);
+    let meta = load_meta_sync(&point_path).expect("load_meta_sync failed");
     let static_params = StaticPointParams::from_point(meta, &point);
     let raw = extract_waveforms(&point);
     let frames = raw.len();

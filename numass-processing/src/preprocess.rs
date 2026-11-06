@@ -11,7 +11,7 @@ use numass::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::error::PipelineError;
+use crate::error::NumassError;
 use crate::{
     debug_trace::DebugTrace,
     histogram::PointHistogram,
@@ -304,7 +304,7 @@ pub type ProcessedPoint = BTreeMap<u64, ProcessedFrame>;
 pub fn apply_waveforms(
     waveforms: &NumassWaveformsFast<'_>,
     steps: &[PreprocessStep],
-) -> Result<ProcessedPoint, PipelineError> {
+) -> Result<ProcessedPoint, NumassError> {
     apply_waveforms_with(waveforms, steps, None)
 }
 
@@ -315,7 +315,7 @@ pub fn apply_waveforms_with(
     waveforms: &NumassWaveformsFast<'_>,
     steps: &[PreprocessStep],
     point: Option<&StaticPointParams>,
-) -> Result<ProcessedPoint, PipelineError> {
+) -> Result<ProcessedPoint, NumassError> {
     let mut buffers = waveforms
         .iter()
         .map(|(time, frame)| (*time, materialize(frame)))
@@ -329,7 +329,7 @@ pub fn apply_waveforms_with(
 pub fn apply_frame(
     frame: &NumassFrameFast<'_>,
     steps: &[PreprocessStep],
-) -> Result<ProcessedFrame, PipelineError> {
+) -> Result<ProcessedFrame, NumassError> {
     apply_frame_traced(frame, steps, None)
 }
 
@@ -342,7 +342,7 @@ pub fn apply_frame_traced(
     frame: &NumassFrameFast<'_>,
     steps: &[PreprocessStep],
     trace: Option<&mut DebugTrace>,
-) -> Result<ProcessedFrame, PipelineError> {
+) -> Result<ProcessedFrame, NumassError> {
     let mut buffers = BTreeMap::from([(0, materialize(frame))]);
     apply_steps(&mut buffers, steps, None, trace)?;
     Ok(buffers.remove(&0).unwrap())
@@ -368,7 +368,7 @@ fn apply_steps(
     steps: &[PreprocessStep],
     point: Option<&StaticPointParams>,
     mut trace: Option<&mut DebugTrace>,
-) -> Result<(), PipelineError> {
+) -> Result<(), NumassError> {
     // Первый проваленный шаг останавливает цепочку: дальнейшие шаги
     // и кадры не тратятся.
     for step in steps {
@@ -382,7 +382,7 @@ fn apply_step(
     step: &PreprocessStep,
     point: Option<&StaticPointParams>,
     trace: Option<&mut DebugTrace>,
-) -> Result<(), PipelineError> {
+) -> Result<(), NumassError> {
     match step {
         PreprocessStep::Fir {
             left,
@@ -647,7 +647,6 @@ pub fn waveforms_fast_copy(waveforms: NumassWaveformsFast) -> NumassWaveforms {
 
 mod tests {
     use super::*;
-    use crate::{error::PipelineError, script::ScriptError};
 
     #[test]
     fn preprocess_serde_uses_base_unit_seconds() {
@@ -990,7 +989,7 @@ mod tests {
         assert_eq!(&samples[1..], &[2.0, 3.0, 4.0]);
     }
 
-    /// Сломанный скрипт — ошибка [`PipelineError`], а не паника: во вьювере её
+    /// Сломанный скрипт — ошибка [`NumassError`], а не паника: во вьювере её
     /// показывает пользователь, в batch-коде паникает уже вызывающий шаг.
     #[test]
     fn broken_script_is_data_error_not_panic() {
@@ -1004,10 +1003,8 @@ mod tests {
                 source: "return function(frame".to_owned(),
             }],
         );
-        let PipelineError::Script(ScriptError::SyntaxError { message, .. }) =
-            parsed.expect_err("syntax must fail")
-        else {
-            panic!("pars failure must be Script(ScriptError::SyntaxError)")
+        let NumassError::ScriptSyntax(message) = parsed.expect_err("syntax must fail") else {
+            panic!("parse failure must be NumassError::ScriptSyntax")
         };
         assert!(message.contains("Expected"), "{message}");
 
@@ -1018,10 +1015,8 @@ mod tests {
                 source: "return function(frame) error('boom in script') end".to_owned(),
             }],
         );
-        let PipelineError::Script(ScriptError::RuntimeError(message)) =
-            run.expect_err("runtime must fail")
-        else {
-            panic!("runtime failure must be Script(ScriptError::RuntimeError)")
+        let NumassError::ScriptRuntime(message) = run.expect_err("runtime must fail") else {
+            panic!("runtime failure must be NumassError::ScriptRuntime")
         };
         assert!(message.contains("boom in script"), "{message}");
     }

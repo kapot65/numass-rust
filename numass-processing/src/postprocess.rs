@@ -14,7 +14,7 @@ use crate::{
         DebugTrace, TraceCurve, TraceMarker, TraceMarkers, TraceStyle, channel_color,
         trace_postprocess_events,
     },
-    error::PipelineError,
+    error::NumassError,
     preprocess::{CUTOFF_BIN_SIZE, StaticPointParams},
     types::{FrameEvent, NumassEvent, NumassEvents, time_ns},
 };
@@ -106,7 +106,7 @@ fn merge_close_frames(
     mut amplitudes: NumassEvents,
     merge_len: u16,
     static_params: &StaticPointParams,
-) -> Result<NumassEvents, PipelineError> {
+) -> Result<NumassEvents, NumassError> {
     // Нечего сливать: без раннего выхода вычитание `len - 1` вылетает в underflow.
     if amplitudes.len() < 2 {
         return Ok(amplitudes);
@@ -156,7 +156,7 @@ fn merge_close_frames(
 pub fn post_process(
     process_result: (NumassEvents, StaticPointParams),
     params: &PostProcessParams,
-) -> Result<(NumassEvents, StaticPointParams), PipelineError> {
+) -> Result<(NumassEvents, StaticPointParams), NumassError> {
     let (mut amplitudes, preprocess_params) = process_result;
 
     if let Some(frame_len) = params.merge_frames {
@@ -175,7 +175,7 @@ pub fn post_process(
         amplitudes = amplitudes
             .into_iter()
             .map(|(time, events)| Ok((time, post_process_frame(events, params, None)?)))
-            .collect::<Result<NumassEvents, PipelineError>>()?;
+            .collect::<Result<NumassEvents, NumassError>>()?;
     }
 
     ignore_channels(&params.ignore_channels.into(), &mut amplitudes);
@@ -315,7 +315,7 @@ pub fn post_process_frame(
     mut events: Vec<NumassEvent>,
     params: &PostProcessParams,
     mut trace: Option<&mut DebugTrace>,
-) -> Result<Vec<NumassEvent>, PipelineError> {
+) -> Result<Vec<NumassEvent>, NumassError> {
     if !params.merge_close_events {
         if let Some(trace) = trace {
             trace_postprocess_events(&events, trace);
