@@ -191,9 +191,16 @@ fn waveform_bin(x_ns: f64) -> i64 {
 /// Это происходит как минимум с сеанса 2024_03
 /// Судя по всему это константная величина
 /// TODO: найти точное значение
+///
+/// Значение выше порога, но меньше константы, вычесть нельзя: это не сдвиг
+/// известной константой. Такое время возвращается как есть — его разбирает
+/// [`repair_frame_times`](crate::utils::repair_frame_times).
 pub fn correct_frame_time(time: u64) -> u64 {
-    if time > 0xf000_0000_0000_0000 {
-        time - 0xffff_fff9_03da_0000
+    const SHIFT_THRESHOLD: u64 = 0xf000_0000_0000_0000;
+    const SHIFT: u64 = 0xffff_fff9_03da_0000;
+
+    if time > SHIFT_THRESHOLD {
+        time.checked_sub(SHIFT).unwrap_or(time)
     } else {
         time
     }
@@ -452,6 +459,23 @@ mod tests {
     fn bin_time_is_tick_per_bin() {
         assert_eq!(time_ns(bin_time(0)), 0);
         assert_eq!(time_ns(bin_time(5)), 5 * TICK_NS as u64);
+    }
+
+    /// Границы известной поправки: ниже порога время не трогаем,
+    /// выше — вычитаем константу, а невычитаемые значения оставляем
+    /// для сегментного ремонта (иначе unsigned underflow).
+    #[test]
+    fn correct_frame_time_never_underflows() {
+        use super::correct_frame_time;
+
+        const THRESHOLD: u64 = 0xf000_0000_0000_0000;
+        const SHIFT: u64 = 0xffff_fff9_03da_0000;
+
+        assert_eq!(correct_frame_time(SHIFT + 1_000), 1_000);
+        assert_eq!(correct_frame_time(SHIFT), 0);
+        assert_eq!(correct_frame_time(THRESHOLD), THRESHOLD);
+        assert_eq!(correct_frame_time(THRESHOLD + 1), THRESHOLD + 1);
+        assert_eq!(correct_frame_time(SHIFT - 1), SHIFT - 1);
     }
 
     #[test]
