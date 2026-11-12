@@ -122,16 +122,24 @@ fn merge_close_frames(
         let frames_delta = amplitudes[idx].0 - amplitudes[idx - 1].0;
         if frames_delta < u64::from(merge_len) {
             // Смещение может уйти в минус (дельта меньше длины кадра — обычный
-            // случай для слипания): считаем в i64 и приводим к u16, как раньше
-            // делала Release-сборка (Debug паниковал на underflow).
-            let frame_offset = (frames_delta as i64 - frame_len) as u16;
+            // случай для слипания): считаем в i128 и переносим в `u64` с проверкой.
+            let frame_offset = frames_delta as i128 - frame_len as i128;
 
             let amplitudes_2 = amplitudes[idx].1.clone(); // clone to avoid borrowing issues
-            amplitudes[idx - 1].1.extend(
-                amplitudes_2
-                    .into_iter()
-                    .map(|(offset, event)| (offset.wrapping_add(frame_offset), event)),
-            );
+            let shifted = amplitudes_2
+                .into_iter()
+                .map(|(offset, event)| {
+                    let shifted = offset as i128 + frame_offset;
+                    u64::try_from(shifted)
+                        .map(|shifted| (shifted, event))
+                        .map_err(|_| {
+                            NumassError::data(format!(
+                                "merge frames: shifted position {shifted} ns does not fit u64"
+                            ))
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            amplitudes[idx - 1].1.extend(shifted);
 
             to_remove.push(idx);
         }
@@ -425,7 +433,7 @@ mod tests {
     use crate::debug_trace::{DebugTrace, TraceStyle};
     use crate::types::FrameEvent;
 
-    fn event(pos: u16, channel: u8, amplitude: f32) -> (u16, FrameEvent) {
+    fn event(pos: u64, channel: u8, amplitude: f32) -> (u64, FrameEvent) {
         (
             pos,
             FrameEvent::Event {
@@ -462,6 +470,22 @@ mod tests {
         assert_eq!(channel, 5);
         assert_eq!(amplitude, 10.0);
         assert_eq!(size, 0);
+    }
+
+    /// Позиция — `u64`: слияние не заворачивает события за 65 535 нс.
+    #[test]
+    fn events_beyond_u16_keep_their_position() {
+        let events = vec![event(70_000, 0, 10.0), event(70_008, 1, 4.0)];
+        let params = PostProcessParams {
+            merge_close_events: true,
+            ignore_borders: true,
+            ..PostProcessParams::default()
+        };
+
+        let merged = post_process_frame(events, &params, None).unwrap();
+
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].0, 70_000);
     }
 
     /// След не меняет слияние. Связка пишется только в записывающий след.

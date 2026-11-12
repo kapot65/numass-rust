@@ -76,7 +76,7 @@ async fn point_to_chunks(
                 channel, amplitude, ..
             } = event
             {
-                let time = frame_time + u64::from(offset);
+                let time = frame_time + offset;
                 let chunk_num = chunk_index(time, limit_ns)?;
 
                 while chunks.len() <= chunk_num {

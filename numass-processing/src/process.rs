@@ -384,6 +384,13 @@ pub fn convert_to_kev(
 ///
 /// Кортеж: номер канала, отсчёты `f32`, `delay`, сырой сигнал `i16`.
 /// `'a` — время жизни данных кадра, а не короткой ссылки на [`FrameIn`].
+/// Позиция отсчёта в событии: номер бина → наносекунды.
+///
+/// Без сужения до `u16`: позиция события — `u64`, как и ключ кадра.
+fn position_ns(bin: usize) -> u64 {
+    bin as u64 * u64::from(TICK_NS)
+}
+
 fn channels<'a>(input: &FrameIn<'a>) -> Vec<(u8, &'a [f32], usize, &'a [i16])> {
     input
         .processed
@@ -410,7 +417,7 @@ fn extract_max(input: &FrameIn<'_>) -> Result<Vec<NumassEvent>, NumassError> {
             continue;
         };
         events.push((
-            (index + delay) as u16 * TICK_NS,
+            position_ns(index + delay),
             FrameEvent::Event {
                 channel,
                 amplitude: *amplitude,
@@ -443,7 +450,7 @@ fn extract_likhovid(
         let crop = &samples[start..end];
         let amplitude = crop.iter().sum::<f32>() / crop.len() as f32;
         events.push((
-            (index + delay) as u16 * TICK_NS,
+            position_ns(index + delay),
             FrameEvent::Event {
                 channel,
                 amplitude,
@@ -467,7 +474,7 @@ fn extract_first_peak(
                 let start = pos.saturating_sub(left);
                 let amplitude = samples[start..].iter().sum::<f32>() / 50.0;
                 (
-                    (pos + delay) as u16 * TICK_NS,
+                    position_ns(pos + delay),
                     FrameEvent::Event {
                         channel,
                         amplitude,
@@ -548,7 +555,7 @@ fn extract_trapezoid(
                     // событию в тех же единицах АЦП.
                     let norm = if delay == 0 { length } else { delay };
                     events.push((
-                        (index + delay) as u16 * TICK_NS,
+                        position_ns(index + delay),
                         FrameEvent::Event {
                             channel,
                             amplitude: energy / norm as f32,
@@ -565,7 +572,7 @@ fn extract_trapezoid(
 
     if let Some((reset_start, reset_end)) = reset {
         events.push((
-            reset_start as u16 * TICK_NS,
+            position_ns(reset_start),
             FrameEvent::Reset {
                 size: (reset_end - reset_start) as u16,
             },
@@ -587,7 +594,7 @@ fn overflow_event(
 ) -> NumassEvent {
     let end = reset.map(|(reset_start, _)| reset_start).unwrap_or(raw_len);
     (
-        idx as u16 * TICK_NS,
+        position_ns(idx),
         FrameEvent::Overflow {
             channel,
             size: end.abs_diff(idx) as u16,
@@ -650,7 +657,7 @@ fn extract_long_diff(
 
     if let Some((reset_start, reset_end)) = reset {
         events.push((
-            reset_start as u16 * TICK_NS,
+            position_ns(reset_start),
             FrameEvent::Reset {
                 size: (reset_end - reset_start) as u16,
             },
@@ -736,6 +743,25 @@ mod tests {
         Algorithm, HWResetParams, ProcessParams, convert_to_kev, extract_frame, extract_processed,
     };
     use crate::types::{FrameEvent, TICK_NS};
+
+    /// Позиция события — `u64`: большой `delay` не режется до 65 535 нс.
+    #[test]
+    fn extracted_position_is_not_narrowed_to_u16() {
+        let processed = BTreeMap::from([(
+            0u8,
+            ChannelSamples {
+                samples: vec![1.0, 2.0, 3.0],
+                delay: 10_000,
+            },
+        )]);
+        let raw_samples = [1i16, 2, 3];
+        let raw = BTreeMap::from([(0u8, raw_samples.as_slice())]);
+
+        let events = extract_frame(&processed, &raw, &Algorithm::Max {}, None).unwrap();
+
+        // максимум — третий отсчёт: (index + delay) * TICK_NS
+        assert_eq!(events[0].0, (2 + 10_000) * u64::from(TICK_NS));
+    }
 
     #[test]
     fn average_reads_mean_of_standardized_frame() {
@@ -932,7 +958,7 @@ mod tests {
             .find(|(_, event)| matches!(event, FrameEvent::Event { .. }))
             .unwrap();
         // позиция события — в наносекундах: (индекс + задержка) * TICK_NS
-        assert_eq!(*pos, (1 + 1 + 1 + 1) * TICK_NS);
+        assert_eq!(*pos, (1 + 1 + 1 + 1) * u64::from(TICK_NS));
         match event {
             FrameEvent::Event {
                 amplitude, size, ..

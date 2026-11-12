@@ -457,7 +457,7 @@ pub fn trace_postprocess_events(events: &[NumassEvent], trace: &mut DebugTrace) 
 }
 
 /// Конец события: позиция (нс) плюс длина в отсчётах АЦП.
-fn event_end(pos: u16, size: u16) -> f64 {
+fn event_end(pos: u64, size: u16) -> f64 {
     (nanoseconds(pos as f64) + bin_time(size as usize)).get::<nanosecond>()
 }
 

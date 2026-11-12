@@ -59,8 +59,12 @@ pub type NumassWaveformsFast<'a> = BTreeMap<u64, NumassFrameFast<'a>>;
 
 /// Numass processed events type (both for processing + postprocessing and processing only).
 pub type NumassEvents = BTreeMap<u64, Vec<NumassEvent>>;
-/// Numass event (position in waveform in ns, amplitude).
-pub type NumassEvent = (u16, FrameEvent);
+/// Numass event: позиция в кадре и событие.
+///
+/// Позиция — в наносекундах и `u64`, как ключ кадра: группировка по времени
+/// может вывести событие за диапазон `u16` (65 535 нс), а `wrapping_add`
+/// искажал бы позиции молча.
+pub type NumassEvent = (u64, FrameEvent);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FrameEvent {
