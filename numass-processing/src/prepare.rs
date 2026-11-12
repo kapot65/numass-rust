@@ -190,6 +190,29 @@ pub fn prepare_point(
     Ok(PreparedPoint { point, stats })
 }
 
+/// Максимум чанков у вьюверов.
+///
+/// Мусорный таймстамп, не прошедший ремонт (или точка без метаданных с ремонтом
+/// выключенным), иначе поднял бы `time / limit` до миллиардов пустых чанков и
+/// уронил wasm по памяти. 1e6 чанков — часы при шаге 1 мс.
+pub const MAX_VIEW_CHUNKS: usize = 1_000_000;
+
+/// Индекс чанка `limit_ns` для подготовленного времени, с защитой от мусора.
+///
+/// `limit_ns = 0` трактуется как 1 нс: шаг 0 не имеет смысла и не должен
+/// делить на ноль.
+pub fn chunk_index(time: u64, limit_ns: u64) -> Result<usize, NumassError> {
+    let chunk = time / limit_ns.max(1);
+    if chunk >= MAX_VIEW_CHUNKS as u64 {
+        return Err(NumassError::data(format!(
+            "point timestamp {time} ns does not fit the view timeline \
+             ({MAX_VIEW_CHUNKS} chunks of {limit_ns} ns); \
+             turn repair timestamps on to put broken frames back on the timeline"
+        )));
+    }
+    Ok(chunk as usize)
+}
+
 /// Acquisition time для ремонта или контекстная ошибка.
 fn acquisition_time(meta: Option<&NumassMeta>) -> Result<Time, NumassError> {
     match meta {
@@ -208,7 +231,7 @@ fn acquisition_time(meta: Option<&NumassMeta>) -> Result<Time, NumassError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{RepairStats, prepare_point};
+    use super::{RepairStats, chunk_index, prepare_point};
     use crate::error::NumassError;
     use numass::{NumassMeta, Reply, ReplyStatus, protos::rsb_event};
 
@@ -369,6 +392,15 @@ mod tests {
         let err = prepare_point(None, point(&[0, 0]), false).unwrap_err();
         assert!(matches!(err, NumassError::Data(_)));
         assert!(err.to_string().contains("two frames"), "{err}");
+    }
+
+    #[test]
+    fn chunk_index_caps_absurd_timestamps() {
+        assert_eq!(chunk_index(1_500_000, 1_000_000).unwrap(), 1);
+        assert_eq!(chunk_index(5, 0).unwrap(), 5);
+
+        let err = chunk_index(u64::MAX, 1).unwrap_err();
+        assert!(err.to_string().contains("does not fit"), "{err}");
     }
 
     #[test]

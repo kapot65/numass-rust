@@ -1,17 +1,16 @@
 use std::{path::PathBuf, sync::Arc};
 
-use crate::TimestampStats;
+use crate::RepairStats;
 use egui::{Color32, Visuals, mutex::Mutex};
 use egui_plot::{GridMark, Legend, VLine};
 use numass_processing::{
     histogram::PointHistogram,
     numass::{NumassMeta, Reply, protos::rsb_event},
+    prepare::prepare_point,
     preprocess::{CUTOFF_BIN_SIZE, StaticPointParams},
     storage::{load_meta, load_point},
     types::{Time, millisecond, nanosecond, nanoseconds, second, time_ns},
-    utils::{
-        correct_frame_time, format_time, plot_hover_label, repair_frame_times, timestamps_bound,
-    },
+    utils::{format_time, plot_hover_label},
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -24,7 +23,7 @@ pub struct TriggerViewer {
     meta: Arc<Mutex<Option<NumassMeta>>>,
     point: Arc<Mutex<Option<rsb_event::Point>>>,
     trigger_density: Arc<Mutex<Option<PointHistogram>>>,
-    stats: Arc<Mutex<TimestampStats>>,
+    stats: Arc<Mutex<RepairStats>>,
     static_params: Arc<Mutex<Option<StaticPointParams>>>,
     /// Ошибка загрузки/парсинга точки или неподходящей меты: показывается
     /// вместо spinner, вьюер не падает.
@@ -40,7 +39,7 @@ impl TriggerViewer {
         let viewer = TriggerViewer {
             meta: Arc::new(Mutex::new(None)),
             point: Arc::new(Mutex::new(None)),
-            stats: Arc::new(Mutex::new(TimestampStats::default())),
+            stats: Arc::new(Mutex::new(RepairStats::default())),
             static_params: Arc::new(Mutex::new(None)),
             trigger_density: Arc::new(Mutex::new(None)),
             error: Arc::new(Mutex::new(None)),
@@ -74,9 +73,19 @@ impl TriggerViewer {
                     return;
                 }
                 Ok(point_local) => {
+                    // Ремонт таймстампов — один раз на точку, до построения
+                    // плотности и bad-block detection.
+                    let prepared = match prepare_point(meta_local.as_ref(), point_local, true) {
+                        Ok(prepared) => prepared,
+                        Err(err) => {
+                            *error.lock() = Some(err.to_string());
+                            return;
+                        }
+                    };
+
                     // TODO: optimize to prevent double processing of point data
                     let static_params_local =
-                        match StaticPointParams::from_point(meta_local.clone(), &point_local) {
+                        match StaticPointParams::from_point(meta_local.clone(), &prepared.point) {
                             Ok(params) => params,
                             Err(err) => {
                                 *error.lock() = Some(err.to_string());
@@ -84,8 +93,9 @@ impl TriggerViewer {
                             }
                         };
                     *static_params.lock() = Some(static_params_local);
+                    *stats.lock() = prepared.stats;
 
-                    *point.lock() = Some(point_local);
+                    *point.lock() = Some(prepared.point);
                 }
             }
 
@@ -96,7 +106,6 @@ impl TriggerViewer {
                 TriggerViewer::calc_density(
                     point,
                     trigger_density,
-                    stats,
                     Time::new::<millisecond>(limit_ms as f64),
                     Time::new::<second>(f64::from(acquisition_time)),
                 )
@@ -111,10 +120,9 @@ impl TriggerViewer {
 
     /// Calculates the density of triggers over time.
     ///
-    /// Времена кадров проходят тот же ремонт, что и в остальных вьюверах
-    /// ([`repair_frame_times`]): сегменты сбоя ставятся следом за валидной
-    /// шкалой, мусор отбрасывается. Ось растягивается до конца
-    /// отремонтированной шкалы, чтобы поправленные триггеры были видны.
+    /// Точка уже подготовлена [`prepare_point`]: её времена нормализованы
+    /// и сегменты сбоя стоят на своей шкале. Ось растягивается до конца
+    /// подготовленной шкалы, чтобы поправленные триггеры были видны.
     ///
     /// # Arguments
     /// * `bin_size` - A size of each time bin.
@@ -123,55 +131,32 @@ impl TriggerViewer {
     async fn calc_density(
         point: Arc<Mutex<Option<rsb_event::Point>>>,
         trigger_density: Arc<Mutex<Option<PointHistogram>>>,
-        stats: Arc<Mutex<TimestampStats>>,
         bin_size: Time,
         acquisition_time: Time,
     ) {
         if let Some(point) = point.lock().as_ref() {
-            let bound_ns = timestamps_bound(acquisition_time);
-
-            // (канал, время кадра) всех кадров; ось плотности — наносекунды
-            let frames: Vec<(u8, u64)> = point
+            let max_time = point
                 .channels
                 .iter()
-                .flat_map(|channel| {
-                    channel
-                        .blocks
-                        .iter()
-                        .flat_map(|block| block.frames.iter())
-                        .map(move |frame| (channel.id as u8, correct_frame_time(frame.time)))
-                })
-                .collect();
-            let times: Vec<u64> = frames.iter().map(|&(_, time)| time).collect();
-            let repair = repair_frame_times(&times, bound_ns);
-
-            let range_end = repair
-                .times
-                .iter()
-                .flatten()
-                .copied()
+                .flat_map(|channel| channel.blocks.iter())
+                .flat_map(|block| block.frames.iter())
+                .map(|frame| frame.time)
                 .max()
-                .unwrap_or(0)
-                .max(time_ns(acquisition_time))
-                + 1; // add() не считает значение точно на границе
+                .unwrap_or(0);
+            let range_end = max_time.max(time_ns(acquisition_time)) + 1; // add() не считает значение точно на границе
             let mut trigger_density_local = PointHistogram::new_step(
                 0.0..range_end as f32,
                 bin_size.get::<nanosecond>() as f32,
             );
 
-            let mut dropped = 0;
-            for ((channel, _), time) in frames.iter().zip(&repair.times) {
-                match time {
-                    Some(time) => trigger_density_local.add(*channel, *time as f32),
-                    None => dropped += 1,
+            for channel in &point.channels {
+                for block in &channel.blocks {
+                    for frame in &block.frames {
+                        trigger_density_local.add(channel.id as u8, frame.time as f32);
+                    }
                 }
             }
 
-            *stats.lock() = TimestampStats {
-                repaired: repair.repaired,
-                shifts_ns: repair.shifts_ns,
-                dropped,
-            };
             *trigger_density.lock() = Some(trigger_density_local);
         }
     }
@@ -192,11 +177,9 @@ impl eframe::App for TriggerViewer {
             ui.checkbox(&mut self.per_channel, "show each channel");
             if ui.button("apply").clicked() {
                 *self.trigger_density.lock() = None;
-                *self.stats.lock() = TimestampStats::default();
 
                 let point = Arc::clone(&self.point);
                 let trigger_density = Arc::clone(&self.trigger_density);
-                let stats = Arc::clone(&self.stats);
                 let error = Arc::clone(&self.error);
                 let limit_ms = self.bin_size;
 
@@ -210,7 +193,6 @@ impl eframe::App for TriggerViewer {
                         TriggerViewer::calc_density(
                             point,
                             trigger_density,
-                            stats,
                             Time::new::<millisecond>(limit_ms as f64),
                             Time::new::<second>(f64::from(acquisition_time)),
                         )

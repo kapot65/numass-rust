@@ -6,14 +6,13 @@ use std::{
 
 use app::ProcessingStatus;
 use egui::mutex::Mutex;
-use numass_processing::utils::format_time;
 use numass_processing::{
     debug_trace::TraceLog,
     histogram::{HistogramParams, PointHistogram},
     postprocess::PostProcessParams,
+    prepare::RepairStats,
     preprocess::{PreprocessParams, StaticPointParams},
     process::ProcessParams,
-    types::nanoseconds,
     viewer::{EMPTY_POINT, PointState},
 };
 
@@ -29,61 +28,6 @@ pub mod filtered_viewer;
 pub mod point_viewer;
 pub mod trigger_viewer;
 pub mod worker;
-
-/// Статистика сломанных таймстампов точки: сколько поправлено и сколько
-/// отброшено (ремонт — `numass_processing::utils::repair_frame_times`).
-#[derive(Debug, Clone, Default)]
-pub(crate) struct TimestampStats {
-    /// Сколько таймстампов поправлено ремонтом.
-    pub(crate) repaired: usize,
-    /// Постоянный шаг в наносекундах, вычисаемый из всех таймстампов
-    /// сегмента сбоя; по одному на сегмент.
-    pub(crate) shifts_ns: Vec<u64>,
-    /// Сколько кадров/событий не отрисовано из-за невосстановимого времени.
-    pub(crate) dropped: usize,
-}
-
-impl TimestampStats {
-    /// Короткая сводка по таймстампам для подписи у графика; `None`, если
-    /// ничего не ломалось.
-    ///
-    /// Формат: «3 timestamps repaired (shift 2.5 s), 1 frame dropped»;
-    /// при нескольких сегментах сбоя у каждого своя поправка:
-    /// «… repaired (shifts 1 ms, 8 ms)». `noun` — отбрасываемое в
-    /// единственном числе (frame/event), зависит от вьювера.
-    pub(crate) fn label(&self, noun: &str) -> Option<String> {
-        let mut parts = Vec::new();
-
-        if self.repaired > 0 {
-            let shifts = self
-                .shifts_ns
-                .iter()
-                .map(|&shift| format_time(nanoseconds(shift as f64)))
-                .collect::<Vec<_>>();
-            let repaired = match shifts.as_slice() {
-                // построением у каждого поправленного сегмента есть свой шаг
-                [] => format!("{} repaired", noun_phrase(self.repaired, "timestamp")),
-                [shift] => format!(
-                    "{} repaired (shift {})",
-                    noun_phrase(self.repaired, "timestamp"),
-                    shift
-                ),
-                shifts => format!(
-                    "{} repaired (shifts {})",
-                    noun_phrase(self.repaired, "timestamp"),
-                    shifts.join(", ")
-                ),
-            };
-            parts.push(repaired);
-        }
-
-        if self.dropped > 0 {
-            parts.push(format!("{} dropped", noun_phrase(self.dropped, noun)));
-        }
-
-        (!parts.is_empty()).then(|| parts.join(", "))
-    }
-}
 
 /// Строка [`TraceLog`] в том виде, в каком её видит консоль: `[timestamp]
 /// message`; без таймстампа — просто сообщение.
@@ -102,15 +46,6 @@ pub(crate) fn print_trace_log(line: &str) {
 
     #[cfg(target_arch = "wasm32")]
     web_sys::console::log_1(&wasm_bindgen::JsValue::from_str(line));
-}
-
-/// Существительное, согласованное с числом: «1 frame», «2 events».
-fn noun_phrase(count: usize, noun: &str) -> String {
-    if count == 1 {
-        format!("{count} {noun}")
-    } else {
-        format!("{count} {noun}s")
-    }
 }
 
 /// Ошибка в дереве файлов/точке в одну короткую строку (красным, моноширинным);
@@ -149,7 +84,7 @@ pub fn error_label(ui: &mut egui::Ui, error: &impl std::fmt::Display) {
 /// Данные, разложенные по чанкам, плюс статистика таймстампов.
 pub(crate) struct ChunkedData<T> {
     pub(crate) chunks: Vec<T>,
-    pub(crate) stats: TimestampStats,
+    pub(crate) stats: RepairStats,
 }
 
 /// Program version, taken from the crate metadata at build time.
@@ -339,63 +274,6 @@ async fn load_histogram(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn label_hidden_when_nothing_broken() {
-        assert_eq!(TimestampStats::default().label("frame"), None);
-    }
-
-    #[test]
-    fn label_reports_repaired_and_dropped() {
-        let stats = TimestampStats {
-            repaired: 3,
-            shifts_ns: vec![2_500_000_000],
-            dropped: 1,
-        };
-
-        assert_eq!(
-            stats.label("frame").as_deref(),
-            Some("3 timestamps repaired (shift 2.5 s), 1 frame dropped")
-        );
-    }
-
-    #[test]
-    fn label_uses_singular_forms() {
-        let stats = TimestampStats {
-            repaired: 1,
-            shifts_ns: vec![1_000],
-            dropped: 0,
-        };
-
-        assert_eq!(
-            stats.label("event").as_deref(),
-            Some("1 timestamp repaired (shift 1 µs)")
-        );
-    }
-
-    #[test]
-    fn label_lists_every_shift() {
-        let stats = TimestampStats {
-            repaired: 6,
-            shifts_ns: vec![1_000_000, 8_000_000],
-            dropped: 0,
-        };
-
-        assert_eq!(
-            stats.label("frame").as_deref(),
-            Some("6 timestamps repaired (shifts 1 ms, 8 ms)")
-        );
-    }
-
-    #[test]
-    fn label_counts_dropped_only() {
-        let stats = TimestampStats {
-            dropped: 2,
-            ..TimestampStats::default()
-        };
-
-        assert_eq!(stats.label("event").as_deref(), Some("2 events dropped"));
-    }
 
     #[test]
     fn trace_log_line_keeps_message_and_prefixes_timestamp() {

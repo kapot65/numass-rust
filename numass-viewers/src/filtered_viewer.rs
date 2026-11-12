@@ -8,14 +8,15 @@ use numass_processing::{
     debug_trace::{DebugTrace, trace_processed_frame, trace_raw_frame},
     numass::protos::rsb_event,
     postprocess::{PostProcessParams, post_process_frame},
+    prepare::prepare_point,
     preprocess::{
         PreprocessParams, PreprocessStep, ProcessedFrame, ProcessedPoint, apply_frame_traced,
         extract_waveforms, frame_to_waveform,
     },
     process::{ProcessParams, convert_to_kev, extract_frame},
-    storage::load_point,
+    storage::{load_meta, load_point},
     types::{FrameEvent, NumassFrameFast, NumassWaveformsFast, nanoseconds},
-    utils::{correct_frame_time, format_time, waveform_hover_label},
+    utils::{format_time, waveform_hover_label},
     widgets::{HISTOGRAM_MAX, HISTOGRAM_MIN, UserInput},
 };
 
@@ -141,6 +142,34 @@ impl Default for OpenSlot {
 }
 
 impl FilteredViewer {
+    /// Вьюер с банером ошибки и пустыми данными: загрузка или подготовка точки не удались.
+    fn with_error(
+        preprocess_params: PreprocessParams,
+        process: ProcessParams,
+        postprocess: PostProcessParams,
+        range: Range<f32>,
+        error: String,
+    ) -> Self {
+        Self {
+            preprocess_params,
+            process,
+            postprocess,
+            range,
+            point: Arc::new(rsb_event::Point::default()),
+            processed: Arc::new(Mutex::new(ProcessedPoint::default())),
+            raw_hidden_seeded: false,
+            indexes: Arc::new(Mutex::new(None)),
+            all_frames: Vec::new(),
+            show_all_frames: false,
+            current: 0,
+            error: Arc::new(Mutex::new(Some(error))),
+            reapply_triggers_running: Arc::new(Mutex::new(false)),
+            trace_console: TraceConsole::default(),
+            #[cfg(target_arch = "wasm32")]
+            open: Arc::new(Mutex::new(OpenSlot::default())),
+        }
+    }
+
     pub async fn init_with_point(
         filepath: PathBuf,
         preprocess_params: PreprocessParams,
@@ -150,26 +179,42 @@ impl FilteredViewer {
     ) -> Self {
         // Битый файл — не паника: вьюер открывается с банером ошибки.
         let point = match load_point(&filepath).await {
-            Ok(point) => Arc::new(point),
+            Ok(point) => point,
             Err(err) => {
-                return Self {
+                return Self::with_error(
                     preprocess_params,
                     process,
                     postprocess,
                     range,
-                    point: Arc::new(rsb_event::Point::default()),
-                    processed: Arc::new(Mutex::new(ProcessedPoint::default())),
-                    raw_hidden_seeded: false,
-                    indexes: Arc::new(Mutex::new(None)),
-                    all_frames: Vec::new(),
-                    show_all_frames: false,
-                    current: 0,
-                    error: Arc::new(Mutex::new(Some(err.to_string()))),
-                    reapply_triggers_running: Arc::new(Mutex::new(false)),
-                    trace_console: TraceConsole::default(),
-                    #[cfg(target_arch = "wasm32")]
-                    open: Arc::new(Mutex::new(OpenSlot::default())),
-                };
+                    err.to_string(),
+                );
+            }
+        };
+
+        // Ремонт таймстампов — до waveform extraction; метаданные нужны
+        // для acquisition time, без них режим явно выключается в UI.
+        let meta = match load_meta(&filepath).await {
+            Ok(meta) => meta,
+            Err(err) => {
+                return Self::with_error(
+                    preprocess_params,
+                    process,
+                    postprocess,
+                    range,
+                    err.to_string(),
+                );
+            }
+        };
+        let point = match prepare_point(meta.as_ref(), point, preprocess_params.repair_timestamps) {
+            Ok(prepared) => Arc::new(prepared.point),
+            Err(err) => {
+                return Self::with_error(
+                    preprocess_params,
+                    process,
+                    postprocess,
+                    range,
+                    err.to_string(),
+                );
             }
         };
 
@@ -335,7 +380,7 @@ impl FilteredViewer {
         for channel in &self.point.channels {
             for block in &channel.blocks {
                 for point_frame in &block.frames {
-                    if correct_frame_time(point_frame.time) == time {
+                    if point_frame.time == time {
                         frame.insert(channel.id as u8, frame_to_waveform(point_frame));
                     }
                 }

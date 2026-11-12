@@ -1,20 +1,18 @@
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
-use crate::{ChunkedData, TimestampStats};
+use crate::ChunkedData;
 use egui::{Visuals, mutex::Mutex};
 use egui_plot::{Legend, Points};
 use numass_processing::{
     error::NumassError,
     numass::{NumassMeta, protos::rsb_event},
     postprocess::{PostProcessParams, post_process},
+    prepare::{chunk_index, prepare_point},
     preprocess::{PreprocessParams, StaticPointParams, extract_waveforms},
     process::{ProcessParams, extract_processed},
     storage::{load_meta, load_point},
     types::{FrameEvent, Time, millisecond, nanosecond, nanoseconds, time_ns},
-    utils::{
-        RepairedTimes, acquisition_time, color_for_index, format_time, repair_frame_times,
-        timestamps_bound, waveform_hover_label,
-    },
+    utils::{color_for_index, format_time, waveform_hover_label},
     widgets::UserInput,
 };
 
@@ -44,12 +42,9 @@ pub struct BundleViewer {
 
 /// Раскладывает события по чанкам длиной `limit`.
 ///
-/// Времена кадров (ключи событий, `BTreeMap` — по возрастанию) проходят
-/// тот же ремонт, что и кадры point-viewer: [`repair_frame_times`] ставит
-/// сегменты сбоя следом за валидной шкалой вместо отбрасывания. События
-/// кадров с невосстановимым временем не рисуются и попадают в
-/// `stats.dropped`; сколько поправлено и с какой поправкой — `stats`.
-/// Без `acquisition_time` (нет мета) границы и ремонта нет.
+/// Время кадров нормализуется [`prepare_point`] до extraction: известная
+/// поправка и сегментный ремонт применяются один раз на точку. Кадры
+/// с невосстановимым временем удаляются ремонтом и в `stats.dropped`.
 async fn point_to_chunks(
     meta: Option<NumassMeta>,
     point: rsb_event::Point,
@@ -59,12 +54,13 @@ async fn point_to_chunks(
     limit: Time,
 ) -> Result<ChunkedData<Chunk>, NumassError> {
     let limit_ns = time_ns(limit);
-    let bound_ns = acquisition_time(meta.clone()).map(timestamps_bound);
+    let prepared = prepare_point(meta.as_ref(), point, preprocess.repair_timestamps)?;
+    let stats = prepared.stats.clone();
 
     // Тело `extract_events` с разносом: скриптовый шаг — через `worker`
     // (wasm: отдельный worker-модуль; native: прямой вызов), остальное — локально.
-    let meta_params = StaticPointParams::from_point(meta.clone(), &point)?;
-    let raw = extract_waveforms(&point);
+    let meta_params = StaticPointParams::from_point(meta, &prepared.point)?;
+    let raw = extract_waveforms(&prepared.point);
     let processed =
         crate::worker::apply_waveforms_with(&raw, &preprocess.steps, Some(&meta_params)).await?;
     let (events, _) = post_process(
@@ -72,51 +68,18 @@ async fn point_to_chunks(
         &postprocess,
     )?;
 
-    let frame_times: Vec<u64> = events.keys().copied().collect();
-    let (frame_times, mut stats) = match bound_ns {
-        Some(bound) => {
-            let RepairedTimes {
-                times,
-                repaired,
-                shifts_ns,
-            } = repair_frame_times(&frame_times, bound);
-            (
-                times,
-                TimestampStats {
-                    repaired,
-                    shifts_ns,
-                    dropped: 0,
-                },
-            )
-        }
-        // без метаданных времена не проверяем — как раньше
-        None => (
-            frame_times.iter().map(|&time| Some(time)).collect(),
-            TimestampStats::default(),
-        ),
-    };
-
     let mut chunks = vec![vec![]];
 
-    for ((_, timed_event), frame_time) in events.into_iter().zip(frame_times) {
-        let Some(frame_time) = frame_time else {
-            // Время кадра невосстановимо: его события не рисуем.
-            stats.dropped += timed_event
-                .iter()
-                .filter(|(_, event)| matches!(event, FrameEvent::Event { .. }))
-                .count();
-            continue;
-        };
-
+    for (frame_time, timed_event) in events {
         for (offset, event) in timed_event {
             if let FrameEvent::Event {
                 channel, amplitude, ..
             } = event
             {
-                let time = frame_time + offset as u64;
-                let chunk_num = (time / limit_ns) as usize;
+                let time = frame_time + u64::from(offset);
+                let chunk_num = chunk_index(time, limit_ns)?;
 
-                while chunks.len() < chunk_num + 1 {
+                while chunks.len() <= chunk_num {
                     chunks.push(vec![])
                 }
 
@@ -322,7 +285,7 @@ impl eframe::App for BundleViewer {
                     }
                 });
 
-                if let Some(label) = data.stats.label("event") {
+                if let Some(label) = data.stats.label("frame") {
                     ui.weak(label);
                 }
 

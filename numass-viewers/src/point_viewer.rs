@@ -1,16 +1,15 @@
 use std::{path::PathBuf, sync::Arc};
 
-use crate::{ChunkedData, TimestampStats};
+use crate::ChunkedData;
 use egui::{Visuals, mutex::Mutex};
 use egui_plot::{GridMark, Legend};
 use numass_processing::{
-    numass::protos::rsb_event,
+    error::NumassError,
+    numass::{NumassMeta, protos::rsb_event},
+    prepare::{chunk_index, prepare_point},
     storage::{load_meta, load_point},
     types::{ProcessedWaveform, RawWaveform, Time, millisecond, nanoseconds, time_ns},
-    utils::{
-        EguiLine, RepairedTimes, acquisition_time, color_for_index, correct_frame_time,
-        format_time, repair_frame_times, timestamps_bound, waveform_hover_label,
-    },
+    utils::{EguiLine, color_for_index, format_time, waveform_hover_label},
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -36,84 +35,43 @@ pub struct PointViewer {
     error: Arc<Mutex<Option<String>>>,
 }
 
-/// Кадры точки с исправленными таймстампами: (время, канал, кадр).
-fn frames_with_times(
-    point: &rsb_event::Point,
-) -> Vec<(u64, u8, &rsb_event::point::channel::block::Frame)> {
-    let mut frames = vec![];
+/// Раскладывает подготовленные кадры по чанкам длиной `limit`.
+///
+/// Время кадров уже нормализовано [`prepare_point`]: известная поправка
+/// и сегментный ремонт применяются один раз на точку, а не в каждом вьювере.
+/// Без acquisition-метаданных ремонт невозможен — точка показывается на своей
+/// шкале (это режим просмотра сырых файлов).
+fn point_to_chunks(
+    meta: Option<&NumassMeta>,
+    point: rsb_event::Point,
+    limit: Time,
+) -> Result<ChunkedData<Chunk>, NumassError> {
+    let limit_ns = time_ns(limit);
+    let prepared = prepare_point(meta, point, meta.is_some())?;
 
-    for channel in &point.channels {
+    let mut chunks = vec![vec![]];
+
+    for channel in &prepared.point.channels {
         for block in &channel.blocks {
             for frame in &block.frames {
-                frames.push((correct_frame_time(frame.time), channel.id as u8, frame));
+                let chunk_num = chunk_index(frame.time, limit_ns)?;
+                while chunks.len() <= chunk_num {
+                    chunks.push(vec![])
+                }
+
+                chunks[chunk_num].push((
+                    channel.id as u8,
+                    nanoseconds((frame.time % limit_ns) as f64),
+                    ProcessedWaveform::from(&RawWaveform::from(frame)),
+                ));
             }
         }
     }
 
-    frames
-}
-
-/// Раскладывает кадры по чанкам длиной `limit`.
-///
-/// Кадры с мусорным таймстампом не теряются: [`repair_frame_times`]
-/// «ремонтирует» их по модели сбоя из [`correct_frame_time`] (константа,
-/// примешанная начиная с определенного триггера) и ставит следом за
-/// валидной шкалой. Статистика — сколько поправлено (`stats.repaired`,
-/// `stats.shifts_ns`) и сколько кадров отброшено как мусор (`stats.dropped`).
-/// Без `acquisition_time` границы и ремонта нет.
-fn point_to_chunks(
-    point: rsb_event::Point,
-    limit: Time,
-    acquisition: Option<Time>,
-) -> ChunkedData<Chunk> {
-    let limit_ns = time_ns(limit);
-    let frames = frames_with_times(&point);
-    let times: Vec<u64> = frames.iter().map(|(time, ..)| *time).collect();
-
-    let (times, mut stats) = match acquisition.map(timestamps_bound) {
-        Some(bound) => {
-            let RepairedTimes {
-                times,
-                repaired,
-                shifts_ns,
-            } = repair_frame_times(&times, bound);
-            (
-                times,
-                TimestampStats {
-                    repaired,
-                    shifts_ns,
-                    dropped: 0,
-                },
-            )
-        }
-        // без метаданных времена не проверяем — как раньше
-        None => (
-            times.iter().map(|&time| Some(time)).collect(),
-            TimestampStats::default(),
-        ),
-    };
-
-    let mut chunks = vec![vec![]];
-
-    for ((_, channel, frame), time) in frames.into_iter().zip(times) {
-        let Some(time) = time else {
-            stats.dropped += 1;
-            continue;
-        };
-
-        let chunk_num = (time / limit_ns) as usize;
-        while chunks.len() < chunk_num + 1 {
-            chunks.push(vec![])
-        }
-
-        chunks[chunk_num].push((
-            channel,
-            nanoseconds((time % limit_ns) as f64),
-            ProcessedWaveform::from(&RawWaveform::from(frame)),
-        ));
-    }
-
-    ChunkedData { chunks, stats }
+    Ok(ChunkedData {
+        chunks,
+        stats: prepared.stats,
+    })
 }
 
 /// Ближайший непустой чанк перед `current` (не включая его).
@@ -151,19 +109,20 @@ impl PointViewer {
             match load_point(&filepath).await {
                 Ok(point) => {
                     // Err меты (файл исчез, битый заголовок) — не паника: та же ошибка в банер.
-                    let acquisition = match load_meta(&filepath).await {
-                        Ok(meta) => acquisition_time(meta),
+                    let meta = match load_meta(&filepath).await {
+                        Ok(meta) => meta,
                         Err(err) => {
                             *error.lock() = Some(err.to_string());
                             *state.lock() = AppState::FirstLoad;
                             return;
                         }
                     };
-                    *data.lock() = Some(point_to_chunks(
-                        point,
-                        Time::new::<millisecond>(1.0),
-                        acquisition,
-                    ));
+                    // Без метаданных ремонт невозможен — шкала точки как есть;
+                    // мусорный таймстамп отсекает `chunk_index`.
+                    match point_to_chunks(meta.as_ref(), point, Time::new::<millisecond>(1.0)) {
+                        Ok(chunked) => *data.lock() = Some(chunked),
+                        Err(err) => *error.lock() = Some(err.to_string()),
+                    }
                     *state.lock() = AppState::FirstLoad;
                 }
                 // Битый файл — не паника: вьюер показывает ошибку вместо данных.
@@ -298,34 +257,56 @@ impl eframe::App for PointViewer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use numass_processing::types::second;
+    use numass_processing::numass::{NumassMeta, Reply, ReplyStatus};
 
-    /// Точка с одним каналом и кадрами с данными таймстампами (нс).
-    fn point_with_times(times: &[u64]) -> rsb_event::Point {
+    /// Точка из заданных каналов; кадр — два отсчёта.
+    fn point_with_channels(channels: &[&[u64]]) -> rsb_event::Point {
         use rsb_event::point::{
             Channel,
             channel::{Block, block::Frame},
         };
 
         rsb_event::Point {
-            channels: vec![Channel {
-                id: 1,
-                blocks: vec![Block {
-                    time: 0,
-                    frames: times
-                        .iter()
-                        .map(|&time| Frame {
-                            time,
-                            data: vec![0, 0],
-                            ..Default::default()
-                        })
-                        .collect(),
+            channels: channels
+                .iter()
+                .enumerate()
+                .map(|(id, times)| Channel {
+                    id: id as u64 + 1,
+                    blocks: vec![Block {
+                        time: 0,
+                        frames: times
+                            .iter()
+                            .map(|&time| Frame {
+                                time,
+                                data: vec![0, 0],
+                                ..Default::default()
+                            })
+                            .collect(),
+                        ..Default::default()
+                    }],
                     ..Default::default()
-                }],
-                ..Default::default()
-            }],
+                })
+                .collect(),
             ..Default::default()
         }
+    }
+
+    /// Точка с одним каналом и кадрами с данными таймстампами (нс).
+    fn point_with_times(times: &[u64]) -> rsb_event::Point {
+        point_with_channels(&[times])
+    }
+
+    fn meta() -> Option<NumassMeta> {
+        let start_time = chrono::DateTime::from_timestamp(0, 0).unwrap().naive_utc();
+        Some(NumassMeta::Reply(Reply::AcquirePoint {
+            acquisition_time: 30.0,
+            start_time,
+            end_time: start_time,
+            external_meta: None,
+            config: None,
+            zero_suppression: None,
+            status: ReplyStatus::Ok,
+        }))
     }
 
     /// Мусорный таймстамп, который correct_frame_time не исправляет:
@@ -336,19 +317,17 @@ mod tests {
     fn garbage_timestamps_are_repaired_not_dropped() {
         // Раньше кадр с таким таймстампом поднимал chunk_num до ~10^13
         // (capacity overflow на wasm32), а первый фикс отбрасывал его совсем.
-        let point = point_with_times(&[
-            0,
-            1_500_000,
-            // известная константа — correct_frame_time исправляет
-            0xffff_fff9_03da_0000 + 2_500_000,
+        let point = point_with_channels(&[
+            &[
+                0,
+                1_500_000,
+                // известная константа — correct_frame_time исправляет
+                0xffff_fff9_03da_0000 + 2_500_000,
+            ],
             // неизвестная — «ремонтируется», кадр рисуем
-            GARBAGE_TIME,
+            &[GARBAGE_TIME],
         ]);
-        let data = point_to_chunks(
-            point,
-            Time::new::<millisecond>(1.0),
-            Some(Time::new::<second>(30.0)),
-        );
+        let data = point_to_chunks(meta().as_ref(), point, Time::new::<millisecond>(1.0)).unwrap();
 
         // все 4 кадра нарисованы; сломанный встал сразу за валидной шкалой
         assert_eq!(data.chunks.len(), 3);
@@ -363,19 +342,12 @@ mod tests {
     #[test]
     fn each_broken_segment_gets_its_own_anchor() {
         const GARBAGE_TIME_2: u64 = 0xc000_0000_0000_0000;
-        let point = point_with_times(&[
-            0,
-            1_000_000,
-            GARBAGE_TIME,
-            GARBAGE_TIME + 500_000,
-            GARBAGE_TIME_2,
-            GARBAGE_TIME_2 + 500_000,
+        let point = point_with_channels(&[
+            &[0, 1_000_000],
+            &[GARBAGE_TIME, GARBAGE_TIME + 500_000],
+            &[GARBAGE_TIME_2, GARBAGE_TIME_2 + 500_000],
         ]);
-        let data = point_to_chunks(
-            point,
-            Time::new::<millisecond>(1.0),
-            Some(Time::new::<second>(30.0)),
-        );
+        let data = point_to_chunks(meta().as_ref(), point, Time::new::<millisecond>(1.0)).unwrap();
 
         // оба сегмента сбоя нарисованы, каждый — за концом предыдущей шкалы
         assert_eq!(data.chunks.len(), 3);
@@ -393,18 +365,15 @@ mod tests {
     fn unrecoverable_frames_are_counted() {
         // сегмент сбоя «дрейфует» шагами меньше bound (31 с), но суммарный
         // сдвиг хвоста (40 с) его превышает: хвост — мусор внутри сегмента
-        let point = point_with_times(&[
-            0,
-            1_000_000,
-            GARBAGE_TIME,
-            GARBAGE_TIME + 20_000_000_000,
-            GARBAGE_TIME + 40_000_000_000,
+        let point = point_with_channels(&[
+            &[0, 1_000_000],
+            &[
+                GARBAGE_TIME,
+                GARBAGE_TIME + 20_000_000_000,
+                GARBAGE_TIME + 40_000_000_000,
+            ],
         ]);
-        let data = point_to_chunks(
-            point,
-            Time::new::<millisecond>(1.0),
-            Some(Time::new::<second>(30.0)),
-        );
+        let data = point_to_chunks(meta().as_ref(), point, Time::new::<millisecond>(1.0)).unwrap();
 
         assert_eq!(data.stats.dropped, 1);
         assert_eq!(data.stats.repaired, 2);
@@ -416,16 +385,16 @@ mod tests {
     fn shifted_timestamps_are_normalized_to_first_frame() {
         // ко всем временам примешана неизвестная константа:
         // чанки идут от начала точки, кадры не теряются
-        let point = point_with_times(&[
-            GARBAGE_TIME,
-            GARBAGE_TIME + 500_000,
-            GARBAGE_TIME + 1_500_000,
-        ]);
         let data = point_to_chunks(
-            point,
+            meta().as_ref(),
+            point_with_times(&[
+                GARBAGE_TIME,
+                GARBAGE_TIME + 500_000,
+                GARBAGE_TIME + 1_500_000,
+            ]),
             Time::new::<millisecond>(1.0),
-            Some(Time::new::<second>(30.0)),
-        );
+        )
+        .unwrap();
 
         assert_eq!(data.chunks.len(), 2);
         assert_eq!(data.chunks[0].len(), 2);
@@ -438,10 +407,11 @@ mod tests {
     #[test]
     fn empty_point_yields_single_empty_chunk() {
         let data = point_to_chunks(
+            meta().as_ref(),
             rsb_event::Point::default(),
             Time::new::<millisecond>(1.0),
-            Some(Time::new::<second>(30.0)),
-        );
+        )
+        .unwrap();
 
         assert_eq!(data.chunks.len(), 1);
         assert!(data.chunks[0].is_empty());
