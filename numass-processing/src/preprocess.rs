@@ -62,7 +62,13 @@ pub struct StaticPointParams {
 
 impl StaticPointParams {
     /// Извлекает параметры точки из метаданных и кадра.
-    pub fn from_point(meta: Option<NumassMeta>, point: &rsb_event::Point) -> Self {
+    ///
+    /// Ошибка данных — отсутствие acquisition-метаданных или кадра, из которого
+    /// можно прочитать длину: после ремонта таймстампов точка может остаться пустой.
+    pub fn from_point(
+        meta: Option<NumassMeta>,
+        point: &rsb_event::Point,
+    ) -> Result<Self, NumassError> {
         // метаданные хранят время набора в секундах
         use crate::types::second;
 
@@ -74,7 +80,9 @@ impl StaticPointParams {
         {
             (Time::new::<second>(f64::from(acquisition_time)), start_time)
         } else {
-            panic!("acquisition_time/start_time not found in metadata")
+            return Err(NumassError::data(
+                "point metadata is missing acquisition time (acquire_point reply)",
+            ));
         };
 
         let hv = if let Some(NumassMeta::Reply(Reply::AcquirePoint {
@@ -109,42 +117,39 @@ impl StaticPointParams {
 
             let mut bad_blocks = BTreeSet::new();
 
-            trigger_density_local.channels[&0]
-                .iter()
-                .enumerate()
-                .for_each(|(idx, count)| {
+            // У пустой точки (все кадры отброшены ремонтом) канала 0 нет:
+            // плохих блоков тоже нет.
+            if let Some(density) = trigger_density_local.channels.get(&0) {
+                density.iter().enumerate().for_each(|(idx, count)| {
                     if (idx + 1) as u64 * CHECK_BIN_SIZE <= acquisition_ns && *count == 0.0 {
                         let block_idx = (idx as u64 * CHECK_BIN_SIZE) / CUTOFF_BIN_SIZE;
                         bad_blocks.insert(block_idx as usize);
                     }
                 });
+            }
 
             bad_blocks
         };
 
-        let frame_len = bin_time(
-            point
-                .channels
-                .first()
-                .unwrap()
-                .blocks
-                .first()
-                .unwrap()
-                .frames
-                .first()
-                .unwrap()
-                .data
-                .len()
-                / 2,
-        );
+        let frame_len = point
+            .channels
+            .first()
+            .and_then(|channel| channel.blocks.first())
+            .and_then(|block| block.frames.first())
+            .map(|frame| bin_time(frame.data.len() / 2))
+            .ok_or_else(|| {
+                NumassError::data(
+                    "point has no frames: cannot read the frame length (all frames were dropped?)",
+                )
+            })?;
 
-        Self {
+        Ok(Self {
             acquisition_time,
             start_time,
             frame_len,
             hv,
             bad_blocks,
-        }
+        })
     }
 
     /// Эффективное время набора точки: [`acquisition_time`](Self::acquisition_time)
@@ -710,6 +715,53 @@ mod tests {
     fn missing_repair_timestamps_deserializes_as_enabled() {
         let params: PreprocessParams = serde_json::from_str(r#"{"steps":[]}"#).unwrap();
         assert!(params.repair_timestamps);
+    }
+
+    fn point_with_frames() -> rsb_event::Point {
+        rsb_event::Point {
+            channels: vec![rsb_event::point::Channel {
+                id: 0,
+                blocks: vec![rsb_event::point::channel::Block {
+                    frames: vec![rsb_event::point::channel::block::Frame {
+                        time: 0,
+                        data: vec![0; 8],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn acquire_meta() -> NumassMeta {
+        use crate::types::second;
+
+        let start_time = chrono::DateTime::from_timestamp(0, 0).unwrap().naive_utc();
+        NumassMeta::Reply(Reply::AcquirePoint {
+            acquisition_time: Time::new::<second>(10.0).get::<second>() as f32,
+            start_time,
+            end_time: start_time,
+            external_meta: None,
+            config: None,
+            zero_suppression: None,
+            status: numass::ReplyStatus::Ok,
+        })
+    }
+
+    #[test]
+    fn from_point_without_metadata_is_data_error() {
+        let err = StaticPointParams::from_point(None, &point_with_frames()).unwrap_err();
+        assert!(matches!(err, NumassError::Data(_)));
+        assert!(err.to_string().contains("acquisition time"), "{err}");
+    }
+
+    #[test]
+    fn from_point_without_frames_is_data_error() {
+        let point = rsb_event::Point::default();
+        let err = StaticPointParams::from_point(Some(acquire_meta()), &point).unwrap_err();
+        assert!(err.to_string().contains("no frames"), "{err}");
     }
 
     fn one_frame(waveform: &[i16]) -> (NumassWaveformsFast<'_>, ProcessedFrame) {

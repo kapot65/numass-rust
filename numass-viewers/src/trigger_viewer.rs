@@ -76,7 +76,13 @@ impl TriggerViewer {
                 Ok(point_local) => {
                     // TODO: optimize to prevent double processing of point data
                     let static_params_local =
-                        StaticPointParams::from_point(meta_local.clone(), &point_local);
+                        match StaticPointParams::from_point(meta_local.clone(), &point_local) {
+                            Ok(params) => params,
+                            Err(err) => {
+                                *error.lock() = Some(err.to_string());
+                                return;
+                            }
+                        };
                     *static_params.lock() = Some(static_params_local);
 
                     *point.lock() = Some(point_local);

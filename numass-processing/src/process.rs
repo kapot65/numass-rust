@@ -297,7 +297,7 @@ pub fn extract_events(
     preprocess: &PreprocessParams,
     process: &ProcessParams,
 ) -> Result<(NumassEvents, StaticPointParams), NumassError> {
-    let meta_params = StaticPointParams::from_point(meta, &point);
+    let meta_params = StaticPointParams::from_point(meta, &point)?;
     let raw = extract_waveforms(&point);
     let processed = apply_waveforms_with(&raw, &preprocess.steps, Some(&meta_params))?;
     let events = extract_processed(&processed, &raw, process)?;

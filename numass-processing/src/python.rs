@@ -641,7 +641,8 @@ fn from_point(
             "acquisition_time/start_time not found in metadata",
         ));
     }
-    let static_params = crate::preprocess::StaticPointParams::from_point(Some(meta), &point.inner);
+    let static_params = crate::preprocess::StaticPointParams::from_point(Some(meta), &point.inner)
+        .map_err(pipeline_error)?;
     let value = serde_json::to_value(&static_params).map_err(serde_error)?;
     json_to_py(py, &value)
 }
