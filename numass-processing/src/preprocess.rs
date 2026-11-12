@@ -213,7 +213,12 @@ pub enum PreprocessStep {
 /// (widgets.rs) и в `script/luau/defs.d.luau`.
 pub const AVERAGE_SCRIPT: &str = include_str!("script/luau/average.luau");
 
-/// Упорядоченный список шагов waveform → waveform.
+/// Serde-дефолт `repair_timestamps`: включён, в отличие от `bool::default()`.
+fn repair_timestamps_default() -> bool {
+    true
+}
+
+/// Упорядоченный список шагов waveform → waveform плюс общая настройка точки.
 #[cfg_attr(feature = "stubgen", pyo3_stub_gen::derive::gen_stub_pyclass)]
 #[cfg_attr(
     feature = "python",
@@ -221,6 +226,12 @@ pub const AVERAGE_SCRIPT: &str = include_str!("script/luau/average.luau");
 )]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PreprocessParams {
+    /// Ремонт таймстампов точки до waveform extraction.
+    ///
+    /// Это не waveform-шаг: место фиксировано до bad-block detection
+    /// и [`extract_waveforms`]. Полный контракт — [`crate::prepare::prepare_point`].
+    #[serde(default = "repair_timestamps_default")]
+    pub repair_timestamps: bool,
     pub steps: Vec<PreprocessStep>,
 }
 
@@ -232,13 +243,18 @@ impl Default for PreprocessParams {
 }
 
 impl PreprocessParams {
+    /// Настоящий no-op: ни шагов, ни ремонта таймстампов.
     pub fn empty() -> Self {
-        Self { steps: Vec::new() }
+        Self {
+            repair_timestamps: false,
+            steps: Vec::new(),
+        }
     }
 
     /// FIR + пик по точке. Сохраняет числа прежнего Trapezoid.
     pub fn trapezoid() -> Self {
         Self {
+            repair_timestamps: true,
             steps: vec![Self::fir_step(), Self::point_step()],
         }
     }
@@ -246,6 +262,7 @@ impl PreprocessParams {
     /// Только FIR, без пика по точке. Для одного живого кадра.
     pub fn trapezoid_fir() -> Self {
         Self {
+            repair_timestamps: true,
             steps: vec![Self::fir_step()],
         }
     }
@@ -253,6 +270,7 @@ impl PreprocessParams {
     /// Голова кадра + инверсия. Сохраняет числа прежнего Average.
     pub fn average() -> Self {
         Self {
+            repair_timestamps: true,
             steps: vec![
                 PreprocessStep::Baseline(Baseline::Head { bins: HEAD_BINS }),
                 PreprocessStep::Invert {},
@@ -675,6 +693,23 @@ mod tests {
             time_ns(preprocess.acquisition_time)
         );
         assert_eq!(time_ns(decoded.frame_len), time_ns(preprocess.frame_len));
+    }
+
+    /// Ремонт таймстампов включён во всех обычных пресетах, кроме настоящего no-op `empty()`.
+    #[test]
+    fn repair_timestamps_defaults_per_preset() {
+        assert!(PreprocessParams::default().repair_timestamps);
+        assert!(PreprocessParams::average().repair_timestamps);
+        assert!(PreprocessParams::trapezoid().repair_timestamps);
+        assert!(PreprocessParams::trapezoid_fir().repair_timestamps);
+        assert!(!PreprocessParams::empty().repair_timestamps);
+    }
+
+    /// Старый JSON без поля трактуется как «ремонт включён», а не `false`.
+    #[test]
+    fn missing_repair_timestamps_deserializes_as_enabled() {
+        let params: PreprocessParams = serde_json::from_str(r#"{"steps":[]}"#).unwrap();
+        assert!(params.repair_timestamps);
     }
 
     fn one_frame(waveform: &[i16]) -> (NumassWaveformsFast<'_>, ProcessedFrame) {

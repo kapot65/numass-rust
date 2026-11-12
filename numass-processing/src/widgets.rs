@@ -183,8 +183,16 @@ impl UserInput for HistogramParams {
 impl UserInput for PreprocessParams {
     fn input(&self, ui: &mut egui::Ui, _: &egui::Context) -> Self {
         let mut steps = self.steps.clone();
+        let mut repair_timestamps = self.repair_timestamps;
 
         block(ui, "Preprocess", |ui| {
+            ui.checkbox(&mut repair_timestamps, "repair timestamps")
+                .on_hover_text(
+                    "Put broken frame timestamps on the point timeline before waveform steps. \
+                     Needs acquisition metadata; turn it off for files without metadata.",
+                );
+            ui.separator();
+
             let mut remove = None;
 
             for (idx, step) in steps.iter_mut().enumerate() {
@@ -364,7 +372,10 @@ impl UserInput for PreprocessParams {
             });
         });
 
-        PreprocessParams { steps }
+        PreprocessParams {
+            repair_timestamps,
+            steps,
+        }
     }
 }
 

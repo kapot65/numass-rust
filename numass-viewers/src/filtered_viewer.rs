@@ -726,7 +726,10 @@ mod tests {
     /// Конструктор вьюера без загрузки файла: только поля, нужные навигации.
     fn viewer_for_navigation(all_frames: Vec<u64>, triggers: Vec<u64>) -> FilteredViewer {
         FilteredViewer {
-            preprocess_params: PreprocessParams { steps: vec![] },
+            preprocess_params: PreprocessParams {
+                repair_timestamps: false,
+                steps: vec![],
+            },
             process: ProcessParams::default(),
             postprocess: PostProcessParams::default(),
             range: 0.0..1.0,

@@ -107,11 +107,18 @@ fn numass_processing(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg_attr(feature = "stubgen", pyo3_stub_gen::derive::gen_stub_pymethods)]
 #[pymethods]
 impl PreprocessParams {
-    /// Цепочка шагов. Без аргументов — [`PreprocessParams::default`] (`average`).
+    /// Цепочка шагов и ремонт таймстампов точки. Без аргументов —
+    /// [`PreprocessParams::default`] (`average`, ремонт включён).
     #[new]
-    #[pyo3(signature = (steps = PreprocessParams::default().steps))]
-    fn new(steps: Vec<crate::preprocess::PreprocessStep>) -> Self {
-        Self { steps }
+    #[pyo3(signature = (
+        steps = PreprocessParams::default().steps,
+        repair_timestamps = PreprocessParams::default().repair_timestamps,
+    ))]
+    fn new(steps: Vec<crate::preprocess::PreprocessStep>, repair_timestamps: bool) -> Self {
+        Self {
+            repair_timestamps,
+            steps,
+        }
     }
 
     /// Пустая цепочка: кадр проходит без предобработки.
