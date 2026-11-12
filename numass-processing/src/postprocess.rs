@@ -429,8 +429,11 @@ pub fn post_process_frame(
 
 #[cfg(test)]
 mod tests {
-    use super::{PostProcessParams, post_process_frame};
+    use std::collections::BTreeMap;
+
+    use super::{PostProcessParams, merge_close_frames, post_process_frame};
     use crate::debug_trace::{DebugTrace, TraceStyle};
+    use crate::preprocess::StaticPointParams;
     use crate::types::FrameEvent;
 
     fn event(pos: u64, channel: u8, amplitude: f32) -> (u64, FrameEvent) {
@@ -442,6 +445,47 @@ mod tests {
                 size: 1,
             },
         )
+    }
+
+    fn static_params(frame_len_bins: usize) -> StaticPointParams {
+        use crate::types::{Time, bin_time, second};
+
+        StaticPointParams {
+            hv: 16e3,
+            start_time: chrono::DateTime::from_timestamp(0, 0).unwrap().naive_utc(),
+            acquisition_time: Time::new::<second>(30.0),
+            frame_len: bin_time(frame_len_bins),
+            bad_blocks: std::collections::BTreeSet::new(),
+        }
+    }
+
+    /// Соседние кадры сливаются: ключ — первого, позиция сдвигается на
+    /// `delta - frame_len`.
+    #[test]
+    fn merge_close_frames_keeps_first_key_and_shifts_positions() {
+        let events = BTreeMap::from([
+            (1_000u64, vec![event(0, 0, 1.0)]),
+            (1_064u64, vec![event(8, 1, 2.0)]),
+        ]);
+
+        let merged = merge_close_frames(events, 100, &static_params(8)).unwrap();
+
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[&1_000].len(), 2);
+        assert_eq!(merged[&1_000][1].0, 8);
+    }
+
+    /// Расстояние не меньше порога — кадры остаются раздельными.
+    #[test]
+    fn merge_close_frames_respects_threshold() {
+        let events = BTreeMap::from([
+            (1_000u64, vec![event(0, 0, 1.0)]),
+            (1_128u64, vec![event(8, 1, 2.0)]),
+        ]);
+
+        let merged = merge_close_frames(events, 100, &static_params(8)).unwrap();
+
+        assert_eq!(merged.len(), 2);
     }
 
     /// Сплит в самом начале кадра: `idx - 1` не должен уходить в underflow.
