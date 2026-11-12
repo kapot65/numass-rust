@@ -11,6 +11,7 @@ pub mod debug_plotly;
 pub mod debug_trace;
 pub mod error;
 pub mod postprocess;
+pub mod prepare;
 pub mod preprocess;
 pub mod process;
 pub mod script;
