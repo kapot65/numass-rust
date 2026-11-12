@@ -530,7 +530,7 @@ mod tests {
             100u64,
             vec![
                 (
-                    16u16,
+                    16u64,
                     FrameEvent::Event {
                         channel: 3,
                         amplitude: 55.5,
@@ -538,13 +538,13 @@ mod tests {
                     },
                 ),
                 (
-                    32u16,
+                    32u64,
                     FrameEvent::Overflow {
                         channel: 1,
                         size: 4,
                     },
                 ),
-                (48u16, FrameEvent::Reset { size: 8 }),
+                (48u64, FrameEvent::Reset { size: 8 }),
             ],
         )]);
         let df = events.to_polars();
@@ -568,8 +568,8 @@ mod tests {
     #[test]
     fn empty_event_vec_keeps_schema() {
         let events: Vec<NumassEvent> = vec![
-            (0u16, FrameEvent::Frame { size: 5 }),
-            (8u16, FrameEvent::Frame { size: 6 }),
+            (0u64, FrameEvent::Frame { size: 5 }),
+            (8u64, FrameEvent::Frame { size: 6 }),
         ];
         let df = events.to_polars();
         assert_eq!(df.height(), 2);

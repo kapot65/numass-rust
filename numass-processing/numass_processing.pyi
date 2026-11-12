@@ -336,16 +336,27 @@ class PostProcessParams:
 @typing.final
 class PreprocessParams:
     r"""
-    Упорядоченный список шагов waveform → waveform.
+    Упорядоченный список шагов waveform → waveform плюс общая настройка точки.
     """
+    @property
+    def repair_timestamps(self) -> builtins.bool:
+        r"""
+        Ремонт таймстампов точки до waveform extraction.
+
+        Это не waveform-шаг: место фиксировано до bad-block detection
+        и [`extract_waveforms`]. Полный контракт — [`crate::prepare::prepare_point`].
+        """
+    @repair_timestamps.setter
+    def repair_timestamps(self, value: builtins.bool) -> None: ...
     @property
     def steps(self) -> builtins.list[PreprocessStep]: ...
     @steps.setter
     def steps(self, value: typing.Sequence[PreprocessStep]) -> None: ...
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
-    def __new__(cls, steps: typing.Sequence[PreprocessStep] = ...) -> PreprocessParams:
+    def __new__(cls, steps: typing.Sequence[PreprocessStep] = ..., repair_timestamps: builtins.bool = ...) -> PreprocessParams:
         r"""
-        Цепочка шагов. Без аргументов — [`PreprocessParams::default`] (`average`).
+        Цепочка шагов и ремонт таймстампов точки. Без аргументов —
+        [`PreprocessParams::default`] (`average`, ремонт включён).
         """
     @classmethod
     def empty(cls) -> PreprocessParams:
@@ -548,8 +559,8 @@ def from_point(point: Point, meta: dict[str, typing.Any]) -> dict[str, typing.An
     Времена в словаре (`acquisition_time`, `frame_len`) — числа в секундах:
     базовая единица uom, в которой serde сериализует [`Time`].
     
-    `meta` читается как `NumassMeta`. Без ответа `aquired_point` функция
-    возвращает ошибку: в Rust в этом месте паника.
+    `meta` читается как `NumassMeta`. Без ответа `aquired_point` или у пустой
+    точки (все кадры отброшены ремонтом) — `ValueError` с текстом ошибки данных.
     """
 
 def load_meta(path: builtins.str | os.PathLike | pathlib.Path) -> dict[str, typing.Any]:

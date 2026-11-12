@@ -619,8 +619,8 @@ fn convert_to_kev(amplitude: f32, ch_id: u8, algorithm: Algorithm) -> PyResult<f
 /// Времена в словаре (`acquisition_time`, `frame_len`) — числа в секундах:
 /// базовая единица uom, в которой serde сериализует [`Time`].
 ///
-/// `meta` читается как `NumassMeta`. Без ответа `aquired_point` функция
-/// возвращает ошибку: в Rust в этом месте паника.
+/// `meta` читается как `NumassMeta`. Без ответа `aquired_point` или у пустой
+/// точки (все кадры отброшены ремонтом) — `ValueError` с текстом ошибки данных.
 #[cfg_attr(feature = "stubgen", pyo3_stub_gen::derive::gen_stub_pyfunction)]
 #[cfg_attr(not(feature = "stubgen"), pyo3_stub_gen_derive::remove_gen_stub)]
 #[pyfunction]
@@ -633,14 +633,6 @@ fn from_point(
     >,
 ) -> PyResult<Py<PyAny>> {
     let meta = parse_json_dict::<numass::NumassMeta>(py, meta.bind(py))?;
-    if !matches!(
-        meta,
-        numass::NumassMeta::Reply(numass::Reply::AcquirePoint { .. })
-    ) {
-        return Err(PyValueError::new_err(
-            "acquisition_time/start_time not found in metadata",
-        ));
-    }
     let static_params = crate::preprocess::StaticPointParams::from_point(Some(meta), &point.inner)
         .map_err(pipeline_error)?;
     let value = serde_json::to_value(&static_params).map_err(serde_error)?;
