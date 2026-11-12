@@ -342,18 +342,24 @@ class PreprocessParams:
     def repair_timestamps(self) -> builtins.bool:
         r"""
         Ремонт таймстампов точки до waveform extraction.
-
+        
         Это не waveform-шаг: место фиксировано до bad-block detection
         и [`extract_waveforms`]. Полный контракт — [`crate::prepare::prepare_point`].
         """
     @repair_timestamps.setter
-    def repair_timestamps(self, value: builtins.bool) -> None: ...
+    def repair_timestamps(self, value: builtins.bool) -> None:
+        r"""
+        Ремонт таймстампов точки до waveform extraction.
+        
+        Это не waveform-шаг: место фиксировано до bad-block detection
+        и [`extract_waveforms`]. Полный контракт — [`crate::prepare::prepare_point`].
+        """
     @property
     def steps(self) -> builtins.list[PreprocessStep]: ...
     @steps.setter
     def steps(self, value: typing.Sequence[PreprocessStep]) -> None: ...
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
-    def __new__(cls, steps: typing.Sequence[PreprocessStep] = ..., repair_timestamps: builtins.bool = ...) -> PreprocessParams:
+    def __new__(cls, steps: typing.Sequence[PreprocessStep] = ..., repair_timestamps: builtins.bool = True) -> PreprocessParams:
         r"""
         Цепочка шагов и ремонт таймстампов точки. Без аргументов —
         [`PreprocessParams::default`] (`average`, ремонт включён).
@@ -439,9 +445,10 @@ class PreprocessStep:
         r"""
         Luau-скрипт. Мутирует тот же кадр, что FIR и baseline.
         
-        Скрипт возвращает `function(frame)`. На время вызова доступны
-        глобалы `static_params` (таблица `StaticPointParams` или `nil`, если
-        метаданных нет) и `host` (таблица функций хоста `ScriptHost`).
+        Скрипт возвращает `function(frame, trace)`. Второй аргумент — таблица
+        [`DebugTrace`] или `nil`, его можно не объявлять. На время вызова
+        доступны глобалы `static_params` (таблица `StaticPointParams` или `nil`,
+        если метаданных нет) и `host` (таблица функций хоста `ScriptHost`).
         Формат кадра описан в `AVERAGE_SCRIPT`.
         """
         __match_args__ = ("source",)
@@ -533,9 +540,12 @@ def convert_to_kev(amplitude: builtins.float, ch_id: builtins.int, algorithm: Al
     Те же аргументы, что `process::convert_to_kev`. Ошибка канала вне калибровки — `ValueError`.
     """
 
-def extract_frame(processed: ProcessedFrame, frame: Frame, algorithm: Algorithm) -> FrameEvents:
+def extract_frame(processed: ProcessedFrame, frame: Frame, algorithm: Algorithm, trace: dict[str, typing.Any] | None = None) -> FrameEvents:
     r"""
-    Те же аргументы, что `process::extract_frame`, без egui.
+    Те же аргументы, что `process::extract_frame`.
+    
+    `trace` — словарь [`DebugTrace`]. `{}` принимается и возвращается
+    заполненным; `None` и пропущенный аргумент след не пишут.
     """
 
 def extract_processed(processed: ProcessedPoint, waveforms: Waveforms, process: ProcessParams, meta: dict[str, typing.Any] | None = None) -> NumassEvents:
@@ -583,8 +593,10 @@ def post_process(events: NumassEvents, preprocess: dict[str, typing.Any], params
     `static_params` — словарь из `from_point`. Перед шагом он читается как `StaticPointParams`.
     """
 
-def post_process_frame(events: FrameEvents, params: PostProcessParams) -> FrameEvents:
+def post_process_frame(events: FrameEvents, params: PostProcessParams, trace: dict[str, typing.Any] | None = None) -> FrameEvents:
     r"""
-    Те же аргументы, что `postprocess::post_process_frame`, без egui.
+    Те же аргументы, что `postprocess::post_process_frame`.
+    
+    `trace` — как у `extract_frame`: пустой словарь заполняется, `None` не пишет.
     """
 

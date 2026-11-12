@@ -586,7 +586,7 @@ fn extract_frame(
     frame: &Frame,
     algorithm: Algorithm,
     #[gen_stub(override_type(
-        type_repr = "dict[str, typing.Any] | None = None",
+        type_repr = "dict[str, typing.Any] | None",
         imports = ("typing")
     ))]
     trace: Option<Py<PyDict>>,
@@ -672,7 +672,7 @@ fn post_process_frame(
     events: &FrameEvents,
     params: PostProcessParams,
     #[gen_stub(override_type(
-        type_repr = "dict[str, typing.Any] | None = None",
+        type_repr = "dict[str, typing.Any] | None",
         imports = ("typing")
     ))]
     trace: Option<Py<PyDict>>,
