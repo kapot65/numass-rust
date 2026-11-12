@@ -225,7 +225,7 @@ fn merge_splits(mut events: Vec<NumassEvent>, trace: Option<&mut DebugTrace>) ->
         ) = events[idx]
         {
             if channel == 5 {
-                let mut idx_past = (idx - 1) as isize;
+                let mut idx_past = idx as isize - 1;
                 while idx_past >= 0 && events[idx_past as usize].0.abs_diff(offset) < 200 {
                     if let (
                         _offset_past,
@@ -434,6 +434,34 @@ mod tests {
                 size: 1,
             },
         )
+    }
+
+    /// Сплит в самом начале кадра: `idx - 1` не должен уходить в underflow.
+    #[test]
+    fn split_merge_handles_event_at_frame_start() {
+        let events = vec![event(0, 5, 7.0), event(8, 0, 3.0)];
+        let params = PostProcessParams {
+            merge_close_events: true,
+            merge_splits_first: true,
+            ..PostProcessParams::default()
+        };
+
+        let merged = post_process_frame(events, &params, None).unwrap();
+
+        // канал 6 (внутренний 5) суммирует соседа и остаётся в начале кадра
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].0, 0);
+        let FrameEvent::Event {
+            channel,
+            amplitude,
+            size,
+        } = merged[0].1
+        else {
+            panic!("split merge must keep an event");
+        };
+        assert_eq!(channel, 5);
+        assert_eq!(amplitude, 10.0);
+        assert_eq!(size, 0);
     }
 
     /// След не меняет слияние. Связка пишется только в записывающий след.
