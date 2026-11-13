@@ -7,10 +7,12 @@
 //! между загрузкой точки и [`StaticPointParams::from_point`](crate::preprocess::StaticPointParams::from_point).
 //!
 //! Два алгоритма:
-//! - [`correct_frame_time`] — известная константа, применяется всегда и ровно
-//!   один раз;
-//! - [`repair_frame_times`] — сегментный ремонт по acquisition time,
-//!   включается настройкой [`TimestampParams::repair`](crate::preprocess::TimestampParams::repair).
+//! - [`correct_frame_time`] — известная константа: применяется внутри
+//!   [`repair_frame_times`] после underflow-проверки, ровно один раз;
+//! - [`repair_frame_times`] — три фазы: сначала точное восстановление
+//!   underflow (вычитание acquisition time по модулю 2^64), затем известная
+//!   константа (если `correct`), затем сегментный ремонт.
+//!   Включается настройкой [`TimestampParams::repair`](crate::preprocess::TimestampParams::repair).
 
 use std::collections::BTreeSet;
 
@@ -20,8 +22,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     error::NumassError,
     preprocess::TimestampParams,
-    types::{Time, nanoseconds, second},
-    utils::{correct_frame_time, format_time, repair_frame_times, timestamps_bound},
+    types::{Time, nanoseconds, second, time_ns},
+    utils::{format_time, repair_frame_times, timestamps_bound},
 };
 
 /// Учётная статистика нормализации таймстампов точки.
@@ -32,7 +34,7 @@ use crate::{
 pub struct RepairStats {
     /// Сколько таймстампов изменено известной поправкой.
     pub corrected: usize,
-    /// Сколько таймстампов сдвинуто ремонтом.
+    /// Сколько таймстампов поставлено на шкалу underflow- или сегментным ремонтом.
     pub repaired: usize,
     /// Постоянный шаг каждого сегмента сбоя в наносекундах: сегмент
     /// заякоривается за концом предыдущей шкалы.
@@ -131,12 +133,12 @@ pub struct PreparedPoint {
 /// 1. Если выключен, точка остаётся сырой; `correct` и `drop_duplicates`
 ///    не действуют. Дубликаты всё равно отклоняются: silent overwrite
 ///    в extraction запрещён.
-/// 2. Если включён и [`TimestampParams::correct`] —
-///    [`correct_frame_time`] применяется ровно один раз.
-/// 3. Сегментный [`repair_frame_times`] по acquisition time; шкала
-///    отсчитывается от самого раннего кадра. Без metadata — ошибка.
-/// 4. Удаляет кадры с невосстановимым временем.
-/// 5. Проверяет уникальность `(channel, timestamp)`: одинаковое время
+/// 2. Если включён — [`repair_frame_times`] по acquisition time: сначала
+///    underflow-модель (вычитание acquisition time по модулю 2^64), затем
+///    [`correct_frame_time`] (если `correct`), затем сегментный ремонт.
+///    Шкала отсчитывается от самого раннего кадра. Без metadata — ошибка.
+/// 3. Удаляет кадры с невосстановимым временем.
+/// 4. Проверяет уникальность `(channel, timestamp)`: одинаковое время
 ///    у разных каналов — нормальный общий триггер, а два кадра одного
 ///    канала после нормализации — ошибка данных. С
 ///    [`TimestampParams::drop_duplicates`] первый кадр остаётся, остальные
@@ -147,8 +149,9 @@ pub fn prepare_point(
     timestamps: TimestampParams,
 ) -> Result<PreparedPoint, NumassError> {
     let enabled = timestamps.repair;
-    let bound = if enabled {
-        Some(timestamps_bound(acquisition_time(meta)?))
+    let timeline = if enabled {
+        let acquisition = acquisition_time(meta)?;
+        Some((time_ns(acquisition), timestamps_bound(acquisition)))
     } else {
         None
     };
@@ -156,30 +159,24 @@ pub fn prepare_point(
     // Порядок обхода задаёт порядок кадров в `times`; тот же порядок
     // используется при записи результата обратно.
     let mut stats = RepairStats::default();
-    let mut times = Vec::new();
+    let mut raw_times = Vec::new();
     for channel in &point.channels {
         for block in &channel.blocks {
             for frame in &block.frames {
-                times.push(if enabled && timestamps.correct {
-                    let corrected = correct_frame_time(frame.time);
-                    if corrected != frame.time {
-                        stats.corrected += 1;
-                    }
-                    corrected
-                } else {
-                    frame.time
-                });
+                raw_times.push(frame.time);
             }
         }
     }
-    let times: Vec<Option<u64>> = match bound {
-        Some(bound) => {
-            let repaired = repair_frame_times(&times, bound);
+    let times: Vec<Option<u64>> = match timeline {
+        Some((acquisition_ns, bound)) => {
+            let repaired =
+                repair_frame_times(&raw_times, acquisition_ns, bound, timestamps.correct);
             stats.repaired = repaired.repaired;
+            stats.corrected = repaired.corrected;
             stats.shifts_ns = repaired.shifts_ns;
             repaired.times
         }
-        None => times.into_iter().map(Some).collect(),
+        None => raw_times.into_iter().map(Some).collect(),
     };
 
     let stage = if enabled {
@@ -369,6 +366,29 @@ mod tests {
         assert_eq!(prepared.stats.corrected, 2);
         assert_eq!(prepared.stats.repaired, 0);
         assert!(prepared.stats.dropped == 0 && prepared.stats.duplicates == 0);
+    }
+
+    /// Underflow (сеанс 2026_10): из времени кадров вычли acquisition time
+    /// по модулю 2^64 — кадры восстанавливаются прибавлением acq_ns.
+    #[test]
+    fn underflow_is_restored_with_acquisition_ns() {
+        const ACQ: u64 = 200_000_000_000; // meta(200.0)
+        let bad1 = 18_000_000_000u64.wrapping_sub(ACQ);
+        let bad2 = 199_997_000_000u64.wrapping_sub(ACQ);
+        let prepared = prepare_point(
+            Some(&meta(200.0)),
+            point(&[0, bad1, bad2]),
+            TimestampParams::default(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            times_of(&prepared.point)[0],
+            [0, 18_000_000_000, 199_997_000_000]
+        );
+        assert_eq!(prepared.stats.corrected, 0);
+        assert_eq!(prepared.stats.repaired, 2);
+        assert_eq!(prepared.stats.shifts_ns, [ACQ]);
     }
 
     #[test]

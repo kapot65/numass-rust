@@ -338,9 +338,13 @@ mod tests {
     }
 
     fn meta() -> Option<NumassMeta> {
+        meta_with(30.0)
+    }
+
+    fn meta_with(acquisition_time: f32) -> Option<NumassMeta> {
         let start_time = chrono::DateTime::from_timestamp(0, 0).unwrap().naive_utc();
         Some(NumassMeta::Reply(Reply::AcquirePoint {
-            acquisition_time: 30.0,
+            acquisition_time,
             start_time,
             end_time: start_time,
             external_meta: None,
@@ -369,7 +373,9 @@ mod tests {
             &[GARBAGE_TIME],
         ]);
         let data = point_to_chunks(
-            meta().as_ref(),
+            // 10 s: известная константа (~30 s) вне underflow-окна,
+            // поэтому кадр исправляется именно correct_frame_time.
+            meta_with(10.0).as_ref(),
             point,
             Time::new::<millisecond>(1.0),
             TimestampParams::default(),

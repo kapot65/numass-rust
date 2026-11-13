@@ -229,42 +229,68 @@ pub fn timestamps_bound(acquisition_time: Time) -> u64 {
 }
 
 /// Результат [`repair_frame_times`].
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct RepairedTimes {
     /// Положение каждого кадра от начала точки в наносекундах или `None`
     /// для безнадёжного мусора.
     pub times: Vec<Option<u64>>,
-    /// Сколько таймстампов поправлено (сдвинуто на поправку).
+    /// Сколько кадров поставлено на шкалу underflow- или сегментным ремонтом.
     pub repaired: usize,
-    /// Постоянный шаг в наносекундах, вычисаемый из всех таймстампов
+    /// Сколько кадров исправлено известной константой
+    /// ([`correct_frame_time`]). Не пересекается с [`Self::repaired`]:
+    /// там underflow и сегменты.
+    pub corrected: usize,
+    /// Постоянный шаг в наносекундах, вычитаемый из всех таймстампов
     /// сегмента сбоя; по одному на сегмент — каждый следующий сегмент
-    /// заякоривается за концом предыдущей шкалы.
+    /// заякоривается за концом предыдущей шкалы. Для underflow-сегмента
+    /// шаг равен `acquisition_ns`.
     pub shifts_ns: Vec<u64>,
+}
+
+/// Добавляет шаг в сводку без дублей, сохраняя порядок появления.
+fn push_shift(shifts: &mut Vec<u64>, shift: u64) {
+    if !shifts.contains(&shift) {
+        shifts.push(shift);
+    }
 }
 
 /// «Ремонтирует» времена кадров, к которым примешалась неизвестная константа,
 /// вместо того чтобы их отбрасывать.
 ///
-/// Модель сбоя — как в [`correct_frame_time`]: начиная с определенного
-/// триггера к времени кадров прибавляется константа, и кадры продолжают
-/// идти с обычными интервалами. Поэтому кадры в пределах `bound` от начала
-/// шкалы считаются валидными и идут как есть, а остальные образуют сегменты
-/// (кадры с интервалами не больше `bound`), и каждый сегмент ставится сразу
-/// за концом предыдущей шкалы — внутренние интервалы сохраняются. Сегмент
-/// длиннее `bound` — не сдвиг константой, а мусор: такой хвост отбрасывается.
-pub fn repair_frame_times(times: &[u64], bound: u64) -> RepairedTimes {
+/// Кадры в пределах `bound` от начала шкалы `t0` считаются валидными
+/// и идут как есть. Остальные обрабатываются тремя фазами — сначала точная
+/// починка, потом всё, что меняет данные:
+///
+/// 1. **Underflow** (точная обратимая модель): из времени кадра вычли
+///    `acquisition_ns` по модулю 2^64 (integer overflow в железе). Кадр
+///    восстанавливается как `time.wrapping_add(acquisition_ns)`, если попадает
+///    в `[t0, t0 + bound]`. Фаза идёт первой: её диапазон пересекается
+///    с [`correct_frame_time`] (`SHIFT = 2^64 - 30.000152576 s`), и `correct`
+///    для underflow-кадра дал бы маленькое, но ложное время в начале записи.
+/// 2. **Известная константа** (если `correct`): [`correct_frame_time`]
+///    (сеанс 2024_03), если вычитание даёт валидное время.
+/// 3. **Сегментный ремонт**: оставшиеся кадры образуют сегменты (интервалы
+///    не больше `bound`) и ставятся сразу за концом уже набранной шкалы;
+///    внутренние интервалы сохраняются. Сегмент длиннее `bound` — не сдвиг
+///    константой, а мусор: такой хвост отбрасывается (`None`).
+///
+/// Каждая фаза работает только со своим списком: кадр, починенный точной
+/// или константной моделью, не участвует в разбиении на сегменты и не
+/// сдвигает `prev`, поэтому сегменты не «прилипают» к чужим якорям.
+pub fn repair_frame_times(
+    times: &[u64],
+    acquisition_ns: u64,
+    bound: u64,
+    correct: bool,
+) -> RepairedTimes {
     let Some(t0) = times.iter().min().copied() else {
-        return RepairedTimes {
-            times: Vec::new(),
-            repaired: 0,
-            shifts_ns: Vec::new(),
-        };
+        return RepairedTimes::default();
     };
 
     let mut repaired = vec![None; times.len()];
+    let mut timeline_end = 0;
 
     // Валидная шкала — кадры в пределах bound от начала.
-    let mut timeline_end = 0;
     for (slot, &time) in repaired.iter_mut().zip(times) {
         let relative = time - t0;
         if relative <= bound {
@@ -281,49 +307,71 @@ pub fn repair_frame_times(times: &[u64], bound: u64) -> RepairedTimes {
         .collect();
     broken.sort_unstable_by_key(|&(_, time)| time);
 
-    let Some(&(_, first_time)) = broken.first() else {
-        return RepairedTimes {
-            times: repaired,
-            repaired: 0,
-            shifts_ns: Vec::new(),
-        };
+    let mut stats = RepairedTimes {
+        times: repaired,
+        ..RepairedTimes::default()
     };
 
-    let mut repaired_count = 0;
-    let mut shifts = Vec::new();
-
-    let mut anchor = timeline_end;
-    let mut segment_start = first_time;
-    let mut prev = first_time;
-    for &(idx, time) in &broken {
-        // Разрыв больше bound — начался новый сегмент сбоя: якорь — конец
-        // уже набранной шкалы.
-        if time - prev > bound {
-            segment_start = time;
-            anchor = timeline_end;
+    // 1. Точная починка: underflow.
+    let mut unresolved = Vec::with_capacity(broken.len());
+    for (idx, relative) in broken {
+        let restored = (t0 + relative).wrapping_add(acquisition_ns);
+        if restored >= t0 && restored - t0 <= bound {
+            let placed = restored - t0;
+            stats.times[idx] = Some(placed);
+            stats.repaired += 1;
+            push_shift(&mut stats.shifts_ns, acquisition_ns);
+            timeline_end = timeline_end.max(placed);
+        } else {
+            unresolved.push((idx, relative));
         }
-        prev = time;
-
-        if time - segment_start > bound {
-            continue; // не сдвиг константой, а мусор внутри сегмента
-        }
-
-        let placed = anchor + (time - segment_start);
-        repaired[idx] = Some(placed);
-        repaired_count += 1;
-        // поправка внутри сегмента постоянна (сдвиг его первого кадра);
-        // разные сегменты могут совпадать только случайно — не раздуваем
-        if shifts.last() != Some(&(segment_start - anchor)) {
-            shifts.push(segment_start - anchor);
-        }
-        timeline_end = timeline_end.max(placed);
     }
 
-    RepairedTimes {
-        times: repaired,
-        repaired: repaired_count,
-        shifts_ns: shifts,
+    // 2. Коррекция, которая меняет данные: известная константа.
+    if correct {
+        let mut remaining = Vec::with_capacity(unresolved.len());
+        for (idx, relative) in unresolved {
+            let raw = t0 + relative;
+            let corrected = correct_frame_time(raw);
+            if corrected != raw && corrected >= t0 && corrected - t0 <= bound {
+                let placed = corrected - t0;
+                stats.times[idx] = Some(placed);
+                stats.corrected += 1;
+                timeline_end = timeline_end.max(placed);
+            } else {
+                remaining.push((idx, relative));
+            }
+        }
+        unresolved = remaining;
     }
+
+    // 3. Сегментный ремонт: то, что не объяснилось точной моделью.
+    if let Some(&(_, first)) = unresolved.first() {
+        let mut anchor = timeline_end;
+        let mut segment_start = first;
+        let mut prev = first;
+
+        for (idx, relative) in unresolved {
+            // Разрыв больше bound — новый сегмент; якорь — конец шкалы.
+            if relative - prev > bound {
+                segment_start = relative;
+                anchor = timeline_end;
+            }
+            prev = relative;
+
+            if relative - segment_start > bound {
+                continue; // не сдвиг константой, а мусор внутри сегмента
+            }
+
+            let placed = anchor + (relative - segment_start);
+            stats.times[idx] = Some(placed);
+            stats.repaired += 1;
+            push_shift(&mut stats.shifts_ns, segment_start.saturating_sub(anchor));
+            timeline_end = timeline_end.max(placed);
+        }
+    }
+
+    stats
 }
 
 /// Parabolic event amplitude correction correction
@@ -481,7 +529,7 @@ mod tests {
     #[test]
     fn repair_frame_times_anchors_broken_segment_after_valid_timeline() {
         let times = [0, 100, 200, 1_000_000, 1_000_150];
-        let repaired = repair_frame_times(&times, 1_000);
+        let repaired = repair_frame_times(&times, 0, 1_000, false);
 
         // валидные кадры идут как есть
         assert_eq!(repaired.times[..3], [Some(0), Some(100), Some(200)]);
@@ -497,7 +545,7 @@ mod tests {
     fn repair_frame_times_each_segment_gets_own_anchor() {
         // два разных сегмента сбоя: каждый ставится за концом предыдущего
         let times = [0, 1_000_000, 5_000_000, 5_000_500, 9_000_000, 9_000_500];
-        let repaired = repair_frame_times(&times, 2_000_000);
+        let repaired = repair_frame_times(&times, 0, 2_000_000, false);
 
         assert_eq!(repaired.times[0], Some(0));
         assert_eq!(repaired.times[1], Some(1_000_000));
@@ -514,7 +562,7 @@ mod tests {
     fn repair_frame_times_drops_garbage_beyond_segment_span() {
         // интервалы 500 ≤ bound → один сегмент, но его длина 1200 > bound:
         // хвост — не сдвиг константой, а мусор
-        let repaired = repair_frame_times(&[0, 1_000_000, 1_000_500, 1_001_200], 1_000);
+        let repaired = repair_frame_times(&[0, 1_000_000, 1_000_500, 1_001_200], 0, 1_000, false);
 
         assert_eq!(repaired.times[0], Some(0));
         assert_eq!(repaired.times[1], Some(0));
@@ -522,5 +570,86 @@ mod tests {
         assert_eq!(repaired.times[3], None);
         assert_eq!(repaired.repaired, 2);
         assert_eq!(repaired.shifts_ns, [1_000_000]);
+    }
+
+    /// Underflow: из времени кадров вычли acquisition_ns по модулю 2^64
+    /// (сеанс 2026_10, точка 261020_20kV) — восстанавливаем прибавлением.
+    #[test]
+    fn repair_frame_times_restores_underflow_with_acquisition_ns() {
+        const ACQ: u64 = 200_000_000_000; // 200 s
+        let bound = ACQ + 1_000_000_000;
+        // истинные времена 0, 100, 180 s, 180 s + 50 ns; "сломанные" —
+        // за вычетом 200 s по модулю 2^64
+        let bad1 = 180_000_000_000u64.wrapping_sub(ACQ);
+        let bad2 = 180_000_050_000u64.wrapping_sub(ACQ);
+        let times = [0, 100, bad1, bad2];
+        let repaired = repair_frame_times(&times, ACQ, bound, true);
+
+        assert_eq!(
+            repaired.times,
+            [
+                Some(0),
+                Some(100),
+                Some(180_000_000_000),
+                Some(180_000_050_000)
+            ]
+        );
+        assert_eq!(repaired.repaired, 2);
+        assert_eq!(repaired.corrected, 0);
+        assert_eq!(repaired.shifts_ns, [ACQ]);
+    }
+
+    /// Underflow имеет приоритет над correct_frame_time: их области
+    /// пересекаются, и correct для underflow-кадра дал бы валидное, но
+    /// ложное время в начале записи.
+    #[test]
+    fn repair_frame_times_underflow_wins_over_known_constant() {
+        const ACQ: u64 = 200_000_000_000; // 200 s
+        let bound = ACQ + 1_000_000_000;
+        const SHIFT: u64 = 0xffff_fff9_03da_0000; // 2^64 - 30.000152576 s
+        // истинное время 190 s → raw = 190 s - 200 s (mod 2^64);
+        // correct_frame_time(raw) = raw - SHIFT = 160 s — тоже валидно, но ложно
+        let raw = 190_000_000_000u64.wrapping_sub(ACQ);
+        assert!(raw > 0xf000_0000_0000_0000);
+        assert!(raw - SHIFT <= bound); // correct дал бы валидное время
+        let repaired = repair_frame_times(&[0, raw], ACQ, bound, true);
+
+        assert_eq!(repaired.times, [Some(0), Some(190_000_000_000)]);
+        assert_eq!(repaired.repaired, 1);
+        assert_eq!(repaired.corrected, 0);
+    }
+
+    /// Известная константа (сеанс 2024_03): кадры вне underflow-диапазона
+    /// исправляются correct_frame_time, если время после вычитания валидно.
+    #[test]
+    fn repair_frame_times_applies_known_constant_after_underflow_miss() {
+        const SHIFT: u64 = 0xffff_fff9_03da_0000;
+        // acq маленький: underflow-окно [2^64 - acq - bound, 2^64) не покрывает SHIFT
+        let repaired = repair_frame_times(&[0, SHIFT + 500, SHIFT + 1_000], 1_000, 11_000, true);
+
+        assert_eq!(repaired.times, [Some(0), Some(500), Some(1_000)]);
+        assert_eq!(repaired.repaired, 0);
+        assert_eq!(repaired.corrected, 2);
+        assert!(repaired.shifts_ns.is_empty());
+    }
+
+    /// Кадры, починенные точной или константной моделью, не участвуют
+    /// в сегментном ремонте: их время не становится `prev`/якорем для
+    /// оставшихся сегментов.
+    #[test]
+    fn resolved_frames_do_not_pollute_the_segment_state() {
+        const SHIFT: u64 = 0xffff_fff9_03da_0000;
+        // bound = 20 µs, acq = 1 µs: underflow-окно не покрывает SHIFT.
+        // Второй кадр исправляется константой (19.8 µs ≤ bound),
+        // третий — уже нет (20.2 µs > bound) и остаётся сегментному ремонту.
+        let repaired =
+            repair_frame_times(&[0, SHIFT + 19_800, SHIFT + 20_200], 1_000, 20_000, true);
+
+        assert_eq!(repaired.times[1], Some(19_800));
+        // сегмент якорится за концом уже набранной шкалы (19_800),
+        // а не за старым `anchor` валидной части
+        assert_eq!(repaired.times[2], Some(19_800));
+        assert_eq!(repaired.corrected, 1);
+        assert_eq!(repaired.repaired, 1);
     }
 }
