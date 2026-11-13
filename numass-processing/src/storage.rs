@@ -57,7 +57,7 @@ pub async fn process_point(
             let query = crate::process::HistParams {
                 preprocess: preprocess.clone(),
                 process: process.clone(),
-                postprocess: postprocess.copied(),
+                postprocess: postprocess.cloned(),
             }
             .to_query_string();
             let response = gloo::net::http::Request::get(&format!(

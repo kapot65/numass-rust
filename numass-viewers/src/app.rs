@@ -275,7 +275,7 @@ impl DataViewerApp {
                             filepath: PathBuf::from(name),
                             preprocess: self.processing_params.preprocess.clone(),
                             process: self.processing_params.process.clone(),
-                            postprocess: self.processing_params.post_process,
+                            postprocess: self.processing_params.post_process.clone(),
                         }
                         .to_query_string();
                         window()
@@ -1141,7 +1141,7 @@ impl eframe::App for DataViewerApp {
                             filepath: PathBuf::from(filepath),
                             preprocess: self.processing_params.preprocess.clone(),
                             process: self.processing_params.process.clone(),
-                            postprocess: self.processing_params.post_process,
+                            postprocess: self.processing_params.post_process.clone(),
                             range: left_border..right_border,
                         }
                         .to_query_string();
@@ -1277,7 +1277,7 @@ impl eframe::App for DataViewerApp {
                             filepath: PathBuf::from(filepath),
                             preprocess: self.processing_params.preprocess.clone(),
                             process: self.processing_params.process.clone(),
-                            postprocess: self.processing_params.post_process,
+                            postprocess: self.processing_params.post_process.clone(),
                         }
                         .to_query_string();
                         window()
