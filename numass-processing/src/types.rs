@@ -66,7 +66,7 @@ pub type NumassEvents = BTreeMap<u64, Vec<NumassEvent>>;
 /// искажал бы позиции молча.
 pub type NumassEvent = (u64, FrameEvent);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum FrameEvent {
     Event {
         channel: u8,

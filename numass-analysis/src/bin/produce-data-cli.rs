@@ -16,7 +16,7 @@ use tokio::sync::Mutex;
 
 use numass_analysis::CorrectionCoeffs;
 use numass_processing::{
-    postprocess::PostProcessParams,
+    postprocess::{PostProcessParams, PostProcessStep},
     preprocess::PreprocessParams,
     process::ProcessParams,
     storage::process_point,
@@ -176,7 +176,14 @@ async fn main() {
             let coeffs = Arc::clone(&coeffs);
 
             let processing = opts.processing.clone();
-            let post_processing = opts.post_processing;
+            let post_processing = opts.post_processing.clone();
+            // Прежняя эвристика: эффективное время берётся, когда включены
+            // и слияние событий, и вырезание плохих блоков.
+            let effective_time = post_processing.contains(&PostProcessStep::DropBadBlocks {})
+                && post_processing
+                    .steps
+                    .iter()
+                    .any(|step| matches!(step, PostProcessStep::MergeEvents { .. }));
 
             tokio::spawn(async move {
                 // let mut hist = PointHistogram::new(hist_params.range, hist_params.bins);
@@ -248,7 +255,7 @@ async fn main() {
                         }
                     });
 
-                    if post_processing.merge_close_events && post_processing.cut_bad_blocks {
+                    if effective_time {
                         out_point.time += preprocess.effective_time().get::<second>();
                     } else {
                         out_point.time += 30.0; // TODO: remove hardcode

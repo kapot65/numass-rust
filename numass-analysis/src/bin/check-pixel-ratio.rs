@@ -74,7 +74,7 @@ async fn main() {
             let main_channel_local = main_channel;
 
             let process_local = process.clone();
-            let postprocess_local = postprocess;
+            let postprocess_local = postprocess.clone();
 
             let singles_range = singles_range.clone();
 

@@ -4,7 +4,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use crate::{
     histogram::HistogramParams,
-    postprocess::PostProcessParams,
+    postprocess::{MergeChannelRule, PostProcessParams, PostProcessStep},
     preprocess::{
         AVERAGE_SCRIPT, Baseline, CHECK_BIN_SIZE, CHECK_HV_THRESHOLD, CUTOFF_BIN_SIZE, FIR_CENTER,
         FIR_LEFT, FIR_RIGHT, HEAD_BINS, POINT_BASELINE_MAX, POINT_BASELINE_MIN,
@@ -83,10 +83,6 @@ fn fit_slider_rail(ui: &mut egui::Ui) {
 
 fn block(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
     collapsing(ui, title, title, true, |_| {}, body);
-}
-
-fn block_closed(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
-    collapsing(ui, title, title, false, |_| {}, body);
 }
 
 fn step_title(step: &PreprocessStep) -> &'static str {
@@ -491,123 +487,143 @@ impl UserInput for ProcessParams {
 
 impl UserInput for PostProcessParams {
     fn input(&self, ui: &mut egui::Ui, ctx: &egui::Context) -> Self {
-        let mut cut_bad_blocks = self.cut_bad_blocks;
-        let mut merge_frames = self.merge_frames;
-        let mut merge_splits_first = self.merge_splits_first;
-        let mut merge_close_events = self.merge_close_events;
-        let mut ignore_borders = self.ignore_borders;
-        let mut ignore_channels: [bool; 7] = self.ignore_channels.to_owned().into();
+        let mut steps = self.steps.clone();
 
-        block(ui, "Postprocessing params", |ui| {
-            ui.checkbox(&mut cut_bad_blocks, "cut_bad_blocks")
-                .on_hover_text(format!(
-                    "
-                point is splitted into {} s length blocks
-                each block is also be splitted into {} s subblock
-                the block is considered bad if any of its subblocks contains 0 events
-                the cutting applies only on points with HV < {} keV
-                ",
-                    CUTOFF_BIN_SIZE as f32 * 1e-9,
-                    CHECK_BIN_SIZE as f32 * 1e-9,
-                    CHECK_HV_THRESHOLD * 1e-3
-                ));
+        block(ui, "Postprocessing", |ui| {
+            let mut remove = None;
 
-            ui.horizontal(|ui| {
-                let mut merge_frames_checked = merge_frames.is_some();
-                if ui
-                    .checkbox(&mut merge_frames_checked, "merge frames")
-                    .on_hover_text(
-                        "
-                    Merge events between close frames into one.
-                    Loop goes from end to start merging any frame to previous one
-                    if the distance between them is less than treshold.
-                    This operation applies before any other postprocessing.
-                    "
-                        .to_string(),
-                    )
-                    .clicked()
-                {
-                    if merge_frames_checked {
-                        merge_frames = Some(5000);
-                    } else {
-                        merge_frames = None;
-                    }
-                }
-
-                if merge_frames_checked {
-                    // The checkbox already took part of this row. A rail sized for the whole
-                    // column overflows by that much and drags the panel across the window.
-                    fit_slider_rail(ui);
-                    let mut merge_frames_value = merge_frames.unwrap();
-                    if ui
-                        .add(egui::Slider::new(&mut merge_frames_value, 1000..=65535).text("ns"))
-                        .changed()
-                    {
-                        merge_frames = Some(merge_frames_value);
-                    }
-                }
-            });
-
-            ui.checkbox(&mut merge_splits_first, "merge splits first")
-                .on_hover_text(
-                    "
-                    split - neighboring events with time delta < 200 ns
-                    splits will be merged into one event in random order
-                    (based on which one is first)
-                    this will be processed before main merging
-                    ",
-                );
-            ui.checkbox(&mut merge_close_events, "merge close events")
-                .on_hover_text(
-                    "
-                    Merging scheme:
-                    idx_1 - An event into which other events merge (goes from first to end)
-                    idx_2 - The event that will be merged into idx_1 (goes from end to idx_1)
-                    each idx_2.ch_id checks for neigborhooding with idx_1.ch_id
-                    if idx_1 and idx_2 are neigbors => idx_1.amp += idx_2.amp and idx_2 will be removed
-                    "
-                );
-            ui.checkbox(&mut ignore_borders, "ignore borders")
-                .on_hover_text(
-                    "
-            do not check for neigboorhooding at merging step
-            with this flag every event in frame will be merged into first one
-            ",
-                );
-
-            block_closed(ui, "merge mapping", |ui| {
-                let image = if ctx.global_style().visuals.dark_mode {
-                    egui::include_image!("../resources/detector_dark.svg")
-                } else {
-                    egui::include_image!("../resources/detector_light.svg")
-                };
-                ui.image(image);
-            });
-
-            block_closed(ui, "ignore channels", |ui| {
-                ignore_channels
-                    .iter_mut()
-                    .enumerate()
-                    .collect::<Vec<_>>()
-                    .chunks_mut(3)
-                    .for_each(|chunk| {
-                        ui.horizontal(|ui| {
-                            chunk.iter_mut().for_each(|(idx, ignored)| {
-                                let idx_readable = idx.to_owned() + 1;
-                                ui.checkbox(ignored, format!("{idx_readable}"));
+            for (idx, step) in steps.iter_mut().enumerate() {
+                let removed = collapsing(
+                    ui,
+                    ("postprocess-step", idx),
+                    step.name(),
+                    false,
+                    |ui| ui.button("x").clicked(),
+                    |ui| match step {
+                        PostProcessStep::GroupByTime { max_gap_ns } => {
+                            ui.label(
+                                "Group consecutive records whose effective times differ by less than max gap. \
+                                 Chaining can make a group longer than max gap. This step changes grouping only; \
+                                 it does not sum amplitudes.",
+                            );
+                            fit_slider_rail(ui);
+                            ui.add(egui::Slider::new(max_gap_ns, 1..=100_000).text("max gap, ns"));
+                        }
+                        PostProcessStep::DropBadBlocks {} => {
+                            ui.label(format!(
+                                "Drop every frame or group assigned to a block marked as bad during preprocessing. \
+                                 Bad blocks are detected in {} s blocks using {} s subblocks for points \
+                                 with HV below {} keV. This step does not recompute the bad-block list.",
+                                CUTOFF_BIN_SIZE as f32 * 1e-9,
+                                CHECK_BIN_SIZE as f32 * 1e-9,
+                                CHECK_HV_THRESHOLD * 1e-3
+                            ));
+                        }
+                        PostProcessStep::DropChannels { channels } => {
+                            ui.label(
+                                "Drop Event records from the selected channels. Preserve Overflow, Reset, \
+                                 Frame records and empty groups.",
+                            );
+                            for row in [0u8, 3, 6].iter() {
+                                ui.horizontal(|ui| {
+                                    for channel in *row..(*row + 3).min(7) {
+                                        let mut selected = channels.contains(&channel);
+                                        if ui
+                                            .checkbox(&mut selected, format!("{}", channel + 1))
+                                            .changed()
+                                        {
+                                            if selected {
+                                                channels.push(channel);
+                                            } else {
+                                                channels.retain(|&selected| selected != channel);
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                        PostProcessStep::SuppressBelowAmplitude { threshold } => {
+                            ui.label(
+                                "Drop Event records with amplitude below min amplitude. Records exactly \
+                                 at the threshold are kept. The threshold uses the current amplitude units, \
+                                 which are keV after convert-to-keV conversion.",
+                            );
+                            fit_slider_rail(ui);
+                            ui.add(
+                                egui::Slider::new(threshold, -100.0..=100.0).text("min amplitude"),
+                            );
+                        }
+                        PostProcessStep::LegacySplitMerge {} => {
+                            ui.label(
+                                "Legacy detector compatibility: merge neighboring Event records around \
+                                 channel 6 (internal channel 5) within a continuous window strictly below \
+                                 200 ns, without a topology check. The historical size = 0 behaviour is preserved.",
+                            );
+                        }
+                        PostProcessStep::MergeEvents { channel_rule } => {
+                            ui.label(
+                                "Merge eligible Event records within each current group. The first event in \
+                                 stable time order supplies the output time, channel and size; later amplitudes \
+                                 are added to it.",
+                            );
+                            ui.horizontal(|ui| {
+                                ui.radio_value(
+                                    channel_rule,
+                                    MergeChannelRule::LegacyTopology,
+                                    "legacy topology",
+                                );
+                                ui.radio_value(
+                                    channel_rule,
+                                    MergeChannelRule::AllChannels,
+                                    "all channels",
+                                );
                             });
-                        });
+                            if *channel_rule == MergeChannelRule::LegacyTopology {
+                                let image = if ctx.global_style().visuals.dark_mode {
+                                    egui::include_image!("../resources/detector_dark.svg")
+                                } else {
+                                    egui::include_image!("../resources/detector_light.svg")
+                                };
+                                ui.image(image);
+                            }
+                        }
+                    },
+                );
+                if removed {
+                    remove = Some(idx);
+                }
+            }
+
+            if let Some(idx) = remove {
+                steps.remove(idx);
+            }
+
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("+ group by time").clicked() {
+                    steps.push(PostProcessStep::GroupByTime { max_gap_ns: 5_000 });
+                }
+                if ui.button("+ drop bad blocks").clicked() {
+                    steps.push(PostProcessStep::DropBadBlocks {});
+                }
+                if ui.button("+ drop channels").clicked() {
+                    steps.push(PostProcessStep::DropChannels {
+                        channels: Vec::new(),
                     });
+                }
+                if ui.button("+ zero suppression").clicked() {
+                    steps.push(PostProcessStep::SuppressBelowAmplitude { threshold: 0.0 });
+                }
+                if ui.button("+ legacy split merge").clicked() {
+                    steps.push(PostProcessStep::LegacySplitMerge {});
+                }
+                if ui.button("+ merge events").clicked() {
+                    steps.push(PostProcessStep::MergeEvents {
+                        channel_rule: MergeChannelRule::LegacyTopology,
+                    });
+                }
             });
         });
 
-        PostProcessParams {
-            cut_bad_blocks,
-            merge_frames,
-            merge_splits_first,
-            merge_close_events,
-            ignore_borders,
-            ignore_channels: ignore_channels.into(),
-        }
+        PostProcessParams { steps }
     }
 }

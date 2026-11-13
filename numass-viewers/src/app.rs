@@ -12,6 +12,7 @@ use egui_plot::{HLine, Legend, Plot, PlotPoint, Points, VLine};
 use numass_processing::{
     error::NumassError,
     histogram::PointHistogram,
+    postprocess::PostProcessStep,
     preprocess::StaticPointParams,
     storage::{FSRepr, LoadState},
     types::time_ns,
@@ -567,7 +568,10 @@ impl DataViewerApp {
                 ..
             } = cache
             {
-                let effective_time = if processing_params.post_process.cut_bad_blocks {
+                let effective_time = if processing_params
+                    .post_process
+                    .contains(&PostProcessStep::DropBadBlocks {})
+                {
                     time_ns(preprocess.effective_time()) as f32 * 1e-9
                 } else {
                     time_ns(preprocess.acquisition_time) as f32 * 1e-9
@@ -616,7 +620,10 @@ impl DataViewerApp {
                 ..
             } = cache
             {
-                let effective_time = if processing_params.post_process.cut_bad_blocks {
+                let effective_time = if processing_params
+                    .post_process
+                    .contains(&PostProcessStep::DropBadBlocks {})
+                {
                     time_ns(preprocess.effective_time()) as f32 * 1e-9
                 } else {
                     time_ns(preprocess.acquisition_time) as f32 * 1e-9
@@ -920,7 +927,11 @@ impl eframe::App for DataViewerApp {
                                     ..
                                 } = cache
                                 {
-                                    if self.processing_params.post_process.cut_bad_blocks {
+                                    if self
+                                        .processing_params
+                                        .post_process
+                                        .contains(&PostProcessStep::DropBadBlocks {})
+                                    {
                                         Some([
                                             preprocess.start_time.and_utc().timestamp_millis()
                                                 as f64,
@@ -961,7 +972,11 @@ impl eframe::App for DataViewerApp {
                                     ..
                                 } = cache
                                 {
-                                    if self.processing_params.post_process.cut_bad_blocks {
+                                    if self
+                                        .processing_params
+                                        .post_process
+                                        .contains(&PostProcessStep::DropBadBlocks {})
+                                    {
                                         Some([
                                             preprocess.hv as f64,
                                             *counts as f64
@@ -997,24 +1012,25 @@ impl eframe::App for DataViewerApp {
                                     } = cache
                                     {
                                         // TODO: deduplicate this code
-                                        let point_pos =
-                                            if self.processing_params.post_process.cut_bad_blocks {
-                                                PlotPoint::new(
-                                                    preprocess.hv,
-                                                    *counts as f64
-                                                        / time_ns(preprocess.effective_time())
-                                                            as f64
-                                                        * 1e-9,
-                                                )
-                                            } else {
-                                                PlotPoint::new(
-                                                    preprocess.hv,
-                                                    *counts as f64
-                                                        / time_ns(preprocess.acquisition_time)
-                                                            as f64
-                                                        * 1e-9,
-                                                )
-                                            };
+                                        let point_pos = if self
+                                            .processing_params
+                                            .post_process
+                                            .contains(&PostProcessStep::DropBadBlocks {})
+                                        {
+                                            PlotPoint::new(
+                                                preprocess.hv,
+                                                *counts as f64
+                                                    / time_ns(preprocess.effective_time()) as f64
+                                                    * 1e-9,
+                                            )
+                                        } else {
+                                            PlotPoint::new(
+                                                preprocess.hv,
+                                                *counts as f64
+                                                    / time_ns(preprocess.acquisition_time) as f64
+                                                    * 1e-9,
+                                            )
+                                        };
 
                                         let distance = point_pos.to_pos2().distance(pos.to_pos2());
                                         if distance < 1e5 {

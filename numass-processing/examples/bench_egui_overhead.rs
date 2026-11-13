@@ -18,14 +18,13 @@
 //! «фича egui, но ui = None» в сборке с фичей.
 //!
 //! Известное по чтению кода место, где «фича без рисования» всё равно
-//! работает: в `merge_splits` и `post_process_frame` вектор `merges`
-//! наполняется под `#[cfg(feature = "egui")]` до проверки `if let Some(ui)` —
-//! при `ui = None` собранные пары слияний выбрасываются. Ожидаемый
-//! эффект: разница только на стадии postprocessing.
+//! работает: пакетный прогон не должен собирать геометрию следа.
 
 use std::{hint::black_box, path::Path, time::Instant};
 
-use numass_processing::postprocess::{PostProcessParams, post_process};
+use numass_processing::postprocess::{
+    MergeChannelRule, PostProcessParams, PostProcessStep, post_process,
+};
 use numass_processing::preprocess::{
     PreprocessParams, ProcessedPoint, StaticPointParams, apply_waveforms_with, extract_waveforms,
 };
@@ -163,12 +162,13 @@ fn main() {
         if matches!(*name, "Average" | "Trapezoid") {
             let sp = static_params.clone();
             let post_params = PostProcessParams {
-                cut_bad_blocks: true,
-                merge_frames: Some(3),
-                merge_splits_first: true,
-                merge_close_events: true,
-                ignore_borders: true,
-                ..Default::default()
+                steps: vec![
+                    PostProcessStep::DropBadBlocks {},
+                    PostProcessStep::LegacySplitMerge {},
+                    PostProcessStep::MergeEvents {
+                        channel_rule: MergeChannelRule::AllChannels,
+                    },
+                ],
             };
 
             time_stage(

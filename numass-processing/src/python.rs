@@ -16,7 +16,7 @@ use pyo3::types::{PyDict, PyType};
 use pyo3_polars::PyDataFrame;
 
 use crate::error::{LoadPointError, NumassError};
-use crate::postprocess::{ChannelIgnore, PostProcessParams};
+use crate::postprocess::{MergeChannelRule, PostProcessParams, PostProcessStep};
 use crate::preprocess::PreprocessParams;
 use crate::process::{Algorithm, HWResetParams, HistParams, ProcessParams};
 
@@ -76,7 +76,8 @@ fn numass_processing(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<HWResetParams>()?;
     m.add_class::<Algorithm>()?;
     m.add_class::<ProcessParams>()?;
-    m.add_class::<ChannelIgnore>()?;
+    m.add_class::<MergeChannelRule>()?;
+    m.add_class::<PostProcessStep>()?;
     m.add_class::<PostProcessParams>()?;
     m.add_class::<HistParams>()?;
 
@@ -198,58 +199,12 @@ impl ProcessParams {
 
 #[cfg_attr(feature = "stubgen", pyo3_stub_gen::derive::gen_stub_pymethods)]
 #[pymethods]
-impl ChannelIgnore {
-    #[new]
-    #[pyo3(signature = (
-        ch1 = ChannelIgnore::default().ch1,
-        ch2 = ChannelIgnore::default().ch2,
-        ch3 = ChannelIgnore::default().ch3,
-        ch4 = ChannelIgnore::default().ch4,
-        ch5 = ChannelIgnore::default().ch5,
-        ch6 = ChannelIgnore::default().ch6,
-        ch7 = ChannelIgnore::default().ch7,
-    ))]
-    fn new(ch1: bool, ch2: bool, ch3: bool, ch4: bool, ch5: bool, ch6: bool, ch7: bool) -> Self {
-        Self {
-            ch1,
-            ch2,
-            ch3,
-            ch4,
-            ch5,
-            ch6,
-            ch7,
-        }
-    }
-}
-
-#[cfg_attr(feature = "stubgen", pyo3_stub_gen::derive::gen_stub_pymethods)]
-#[pymethods]
 impl PostProcessParams {
+    /// Упорядоченная цепь шагов. Без аргументов — пустая цепь (no-op).
     #[new]
-    #[pyo3(signature = (
-        cut_bad_blocks = PostProcessParams::default().cut_bad_blocks,
-        merge_frames = PostProcessParams::default().merge_frames,
-        merge_splits_first = PostProcessParams::default().merge_splits_first,
-        merge_close_events = PostProcessParams::default().merge_close_events,
-        ignore_borders = PostProcessParams::default().ignore_borders,
-        ignore_channels = PostProcessParams::default().ignore_channels,
-    ))]
-    fn new(
-        cut_bad_blocks: bool,
-        merge_frames: Option<u16>,
-        merge_splits_first: bool,
-        merge_close_events: bool,
-        ignore_borders: bool,
-        ignore_channels: ChannelIgnore,
-    ) -> Self {
-        Self {
-            cut_bad_blocks,
-            merge_frames,
-            merge_splits_first,
-            merge_close_events,
-            ignore_borders,
-            ignore_channels,
-        }
+    #[pyo3(signature = (steps = Vec::new()))]
+    fn new(steps: Vec<PostProcessStep>) -> Self {
+        Self { steps }
     }
 
     /// JSON этой структуры. Ошибка serde приходит в Python как есть.
