@@ -569,7 +569,7 @@ impl TimestampParams {
     /// подпараметры.
     ///
     /// Скрыт по умолчанию, чтобы не занимать панель: при раскрытии видны
-    /// details и две опции. Выключенный мастер оставляет точку сырой,
+    /// details и подчекбосы. Выключенный мастер оставляет точку сырой,
     /// поэтому подчекбосы становятся недоступны.
     pub fn input_row(&self, ui: &mut egui::Ui) -> Self {
         let mut params = *self;
@@ -597,16 +597,11 @@ impl TimestampParams {
         header.body(|ui| {
             step_details(
                 ui,
-                "Normalize frame timestamps before waveform steps: known offset correction, \
-                 segment repair against acquisition metadata, and duplicate handling.",
+                "Restore broken frame timestamps before waveform steps using the acquisition \
+                 time from metadata: shift the frames back onto the point timeline. Unrecoverable \
+                 frames are dropped; remaining segments are anchored by the segment repair.",
             );
             ui.add_enabled_ui(params.repair, |ui| {
-                ui.checkbox(&mut params.correct, "correct known offset");
-                step_details(
-                    ui,
-                    "Subtract the known constant from timestamps of the affected detector \
-                     sessions.",
-                );
                 ui.checkbox(&mut params.drop_duplicates, "drop duplicate frames");
                 step_details(
                     ui,

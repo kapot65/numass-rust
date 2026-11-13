@@ -338,13 +338,9 @@ mod tests {
     }
 
     fn meta() -> Option<NumassMeta> {
-        meta_with(30.0)
-    }
-
-    fn meta_with(acquisition_time: f32) -> Option<NumassMeta> {
         let start_time = chrono::DateTime::from_timestamp(0, 0).unwrap().naive_utc();
         Some(NumassMeta::Reply(Reply::AcquirePoint {
-            acquisition_time,
+            acquisition_time: 30.0,
             start_time,
             end_time: start_time,
             external_meta: None,
@@ -366,30 +362,28 @@ mod tests {
             &[
                 0,
                 1_500_000,
-                // известная константа — correct_frame_time исправляет
+                // 2024-подобный сдвиг: тот же модулярный сдвиг, что 2026_10
                 0xffff_fff9_03da_0000 + 2_500_000,
             ],
-            // неизвестная — «ремонтируется», кадр рисуем
+            // неизвестная — «ремонтируется» сегментом, кадр рисуем
             &[GARBAGE_TIME],
         ]);
         let data = point_to_chunks(
-            // 10 s: известная константа (~30 s) вне underflow-окна,
-            // поэтому кадр исправляется именно correct_frame_time.
-            meta_with(10.0).as_ref(),
+            meta().as_ref(),
             point,
             Time::new::<millisecond>(1.0),
             TimestampParams::default(),
         )
         .unwrap();
 
-        // все 4 кадра нарисованы; сломанный встал сразу за валидной шкалой
+        // все 4 кадра нарисованы; сломанные встали сразу за валидной шкалой
         assert_eq!(data.chunks.len(), 3);
         assert_eq!(data.chunks.iter().map(Vec::len).sum::<usize>(), 4);
         assert_eq!(data.chunks[2].len(), 2);
         assert_eq!(data.stats.dropped, 0);
-        // сломанный кадр поправлен: сдвинут на (константа − зазор)
-        assert_eq!(data.stats.repaired, 1);
-        assert_eq!(data.stats.shifts_ns, [GARBAGE_TIME - 2_500_000]);
+        // один кадр восстановлен acquisition-сдвигом, второй — сегментом
+        assert_eq!(data.stats.repaired, 2);
+        assert!(data.stats.shifts_ns.contains(&30_000_000_000));
     }
 
     #[test]

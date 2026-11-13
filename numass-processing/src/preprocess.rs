@@ -246,7 +246,7 @@ fn bool_default_true() -> bool {
 /// Что делать с таймстампами кадров до waveform extraction.
 ///
 /// `repair` — главный выключатель блока. Выключен — точка остаётся сырой,
-/// а `correct` и `drop_duplicates` не действуют.
+/// а `drop_duplicates` не действует.
 #[cfg_attr(feature = "stubgen", pyo3_stub_gen::derive::gen_stub_pyclass)]
 #[cfg_attr(
     feature = "python",
@@ -256,16 +256,10 @@ fn bool_default_true() -> bool {
 pub struct TimestampParams {
     /// Главный выключатель нормализации таймстампов.
     ///
-    /// Включён — точная модулярная починка и сегментный ремонт плюс подпараметры.
+    /// Включён — точная модулярная починка по acquisition time и сегментный
+    /// ремонт плюс подпараметры.
     #[serde(default = "bool_default_true")]
     pub repair: bool,
-    /// Разрешить fallback-кандидат известной константы 2024_03.
-    ///
-    /// Это тот же модулярный сдвиг, что underflow; отдельный кандидат нужен,
-    /// потому что acquisition metadata может хранить номинальные 30 s,
-    /// а фактический сдвиг — 30.000152576 s.
-    #[serde(default = "bool_default_true")]
-    pub correct: bool,
     /// Дубли `(channel, timestamp)` удалять, а не отклонять точку.
     ///
     /// Действует при включённом `repair`. По умолчанию дубликат — ошибка
@@ -278,7 +272,6 @@ pub struct TimestampParams {
 impl Default for TimestampParams {
     fn default() -> Self {
         Self {
-            correct: true,
             repair: true,
             drop_duplicates: false,
         }
@@ -289,7 +282,6 @@ impl TimestampParams {
     /// Ничего не трогать: настоящий no-op.
     pub fn empty() -> Self {
         Self {
-            correct: false,
             repair: false,
             drop_duplicates: false,
         }
@@ -791,7 +783,7 @@ mod tests {
     }
 
     /// Ремонт таймстампов включён во всех обычных пресетах, кроме настоящего no-op `empty()`.
-    /// Обычные пресеты включают correct + repair, `empty()` — настоящий no-op.
+    /// Обычные пресеты включают repair, `empty()` — настоящий no-op.
     #[test]
     fn timestamp_defaults_per_preset() {
         assert_eq!(
@@ -816,7 +808,7 @@ mod tests {
         );
     }
 
-    /// Старый JSON без поля трактуется как дефолт (correct + repair), а не no-op.
+    /// Старый JSON без поля трактуется как дефолт (repair включён), а не no-op.
     #[test]
     fn missing_timestamps_deserialize_as_default() {
         let params: PreprocessParams = serde_json::from_str(r#"{"steps":[]}"#).unwrap();

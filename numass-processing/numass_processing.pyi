@@ -347,7 +347,7 @@ class PreprocessParams:
     def __new__(cls, steps: typing.Sequence[PreprocessStep] = ..., timestamps: TimestampParams = ...) -> PreprocessParams:
         r"""
         Цепочка шагов и таймстамп-настройки точки. Без аргументов —
-        [`PreprocessParams::default`] (`average`, correct + repair включены).
+        [`PreprocessParams::default`] (`average`, ремонт включён).
         """
     @classmethod
     def empty(cls) -> PreprocessParams:
@@ -490,39 +490,23 @@ class TimestampParams:
     Что делать с таймстампами кадров до waveform extraction.
     
     `repair` — главный выключатель блока. Выключен — точка остаётся сырой,
-    а `correct` и `drop_duplicates` не действуют.
+    а `drop_duplicates` не действует.
     """
     @property
     def repair(self) -> builtins.bool:
         r"""
         Главный выключатель нормализации таймстампов.
         
-        Включён — точная модулярная починка и сегментный ремонт плюс подпараметры.
+        Включён — точная модулярная починка по acquisition time и сегментный
+        ремонт плюс подпараметры.
         """
     @repair.setter
     def repair(self, value: builtins.bool) -> None:
         r"""
         Главный выключатель нормализации таймстампов.
         
-        Включён — точная модулярная починка и сегментный ремонт плюс подпараметры.
-        """
-    @property
-    def correct(self) -> builtins.bool:
-        r"""
-        Разрешить fallback-кандидат известной константы 2024_03.
-        
-        Это тот же модулярный сдвиг, что underflow; отдельный кандидат нужен,
-        потому что acquisition metadata может хранить номинальные 30 s,
-        а фактический сдвиг — 30.000152576 s.
-        """
-    @correct.setter
-    def correct(self, value: builtins.bool) -> None:
-        r"""
-        Разрешить fallback-кандидат известной константы 2024_03.
-        
-        Это тот же модулярный сдвиг, что underflow; отдельный кандидат нужен,
-        потому что acquisition metadata может хранить номинальные 30 s,
-        а фактический сдвиг — 30.000152576 s.
+        Включён — точная модулярная починка по acquisition time и сегментный
+        ремонт плюс подпараметры.
         """
     @property
     def drop_duplicates(self) -> builtins.bool:
@@ -543,7 +527,7 @@ class TimestampParams:
         одного канала после нормализации нет.
         """
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
-    def __new__(cls, correct: builtins.bool = True, repair: builtins.bool = True, drop_duplicates: builtins.bool = False) -> TimestampParams: ...
+    def __new__(cls, repair: builtins.bool = True, drop_duplicates: builtins.bool = False) -> TimestampParams: ...
 
 @typing.final
 class Waveforms:

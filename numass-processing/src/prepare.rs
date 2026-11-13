@@ -6,13 +6,9 @@
 //! по ключам (карта `raw` и `processed` разъедутся). Место фиксировано:
 //! между загрузкой точки и [`StaticPointParams::from_point`](crate::preprocess::StaticPointParams::from_point).
 //!
-//! Два алгоритма:
-//! - [`correct_frame_time`] — известная константа 2024_03; это тот же
-//!   модулярный сдвиг, что underflow, поэтому в конвейере она участвует
-//!   как fallback-кандидат внутри [`repair_frame_times`];
-//! - [`repair_frame_times`] — точная модель «из времени вычли длительность
-//!   по модулю 2^64» (кандидаты: acquisition time, затем известная константа)
-//!   и сегментный ремонт оставшегося.
+//! Один алгоритм:
+//! - [`repair_frame_times`] — точная модулярная починка (из времени вычли
+//!   acquisition time по модулю 2^64) и сегментный ремонт оставшегося.
 //!   Включается настройкой [`TimestampParams::repair`](crate::preprocess::TimestampParams::repair).
 
 use std::collections::BTreeSet;
@@ -33,9 +29,8 @@ use crate::{
 /// «что и сколько было изменено» без повторного прогона.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepairStats {
-    /// Сколько таймстампов изменено известной поправкой.
-    pub corrected: usize,
-    /// Сколько таймстампов поставлено на шкалу underflow- или сегментным ремонтом.
+    /// Сколько таймстампов поставлено на шкалу модулярным (underflow) или
+    /// сегментным ремонтом.
     pub repaired: usize,
     /// Постоянный шаг каждого сегмента сбоя в наносекундах: сегмент
     /// заякоривается за концом предыдущей шкалы.
@@ -51,7 +46,7 @@ impl RepairStats {
     /// Ничего не ремонтировалось и не удалялось.
     #[must_use]
     pub fn is_clean(&self) -> bool {
-        self.corrected == 0 && self.repaired == 0 && self.dropped == 0 && self.duplicates == 0
+        self.repaired == 0 && self.dropped == 0 && self.duplicates == 0
     }
 
     /// Короткая сводка для подписи у графика; `None`, если ничего не ломалось.
@@ -63,13 +58,6 @@ impl RepairStats {
     #[must_use]
     pub fn label(&self, noun: &str) -> Option<String> {
         let mut parts = Vec::new();
-
-        if self.corrected > 0 {
-            parts.push(format!(
-                "{} corrected",
-                noun_phrase(self.corrected, "timestamp")
-            ));
-        }
 
         if self.repaired > 0 {
             let shifts = self
@@ -131,12 +119,11 @@ pub struct PreparedPoint {
 ///
 /// [`TimestampParams::repair`] — общий выключатель блока:
 ///
-/// 1. Если выключен, точка остаётся сырой; `correct` и `drop_duplicates`
-///    не действуют. Дубликаты всё равно отклоняются: silent overwrite
+/// 1. Если выключен, точка остаётся сырой; `drop_duplicates` не действует.
+///    Дубликаты всё равно отклоняются: silent overwrite
 ///    в extraction запрещён.
 /// 2. Если включён — [`repair_frame_times`] по acquisition time: точная
-///    модель модулярного сдвига (кандидаты: acquisition time, затем известная
-///    константа 2024_03 при `correct`), затем сегментный ремонт оставшихся.
+///    модель модулярного сдвига, затем сегментный ремонт оставшихся.
 ///    Шкала отсчитывается от самого раннего кадра. Без metadata — ошибка.
 /// 3. Удаляет кадры с невосстановимым временем.
 /// 4. Проверяет уникальность `(channel, timestamp)`: одинаковое время
@@ -170,10 +157,8 @@ pub fn prepare_point(
     }
     let times: Vec<Option<u64>> = match timeline {
         Some((acquisition_ns, bound)) => {
-            let repaired =
-                repair_frame_times(&raw_times, acquisition_ns, bound, timestamps.correct);
+            let repaired = repair_frame_times(&raw_times, acquisition_ns, bound);
             stats.repaired = repaired.repaired;
-            stats.corrected = repaired.corrected;
             stats.shifts_ns = repaired.shifts_ns;
             repaired.times
         }
@@ -345,28 +330,12 @@ mod tests {
         assert_eq!(
             prepared.stats,
             RepairStats {
-                corrected: 0,
                 repaired: 2,
                 shifts_ns: vec![4_999_999_800],
                 dropped: 0,
                 duplicates: 0,
             }
         );
-    }
-
-    #[test]
-    fn known_constant_is_subtracted_once() {
-        let prepared = prepare_point(
-            Some(&meta(10.0)),
-            point(&[0, SHIFT + 500, SHIFT + 1_000]),
-            TimestampParams::default(),
-        )
-        .unwrap();
-
-        assert_eq!(times_of(&prepared.point)[0], [0, 500, 1_000]);
-        assert_eq!(prepared.stats.corrected, 2);
-        assert_eq!(prepared.stats.repaired, 0);
-        assert!(prepared.stats.dropped == 0 && prepared.stats.duplicates == 0);
     }
 
     /// Underflow (сеанс 2026_10): из времени кадров вычли acquisition time
@@ -387,7 +356,6 @@ mod tests {
             times_of(&prepared.point)[0],
             [0, 18_000_000_000, 199_997_000_000]
         );
-        assert_eq!(prepared.stats.corrected, 0);
         assert_eq!(prepared.stats.repaired, 2);
         assert_eq!(prepared.stats.shifts_ns, [ACQ]);
     }
@@ -466,14 +434,13 @@ mod tests {
         assert!(err.to_string().contains("two frames"), "{err}");
     }
 
-    /// Выключенный мастер оставляет точку сырой, даже если включён `correct`.
+    /// Выключенный мастер оставляет точку сырой.
     #[test]
     fn master_switch_off_keeps_raw_timestamps() {
         let prepared = prepare_point(
             None,
             point(&[0, SHIFT + 500]),
             TimestampParams {
-                correct: false,
                 repair: false,
                 drop_duplicates: false,
             },
@@ -500,18 +467,6 @@ mod tests {
         assert_eq!(times_of(&prepared.point)[0], [0]);
         assert_eq!(prepared.stats.duplicates, 1);
         assert_eq!(prepared.stats.dropped, 0);
-    }
-
-    #[test]
-    fn label_reports_corrected_timestamps() {
-        let stats = RepairStats {
-            corrected: 2,
-            ..RepairStats::default()
-        };
-        assert_eq!(
-            stats.label("frame").as_deref(),
-            Some("2 timestamps corrected")
-        );
     }
 
     #[test]
@@ -544,7 +499,6 @@ mod tests {
     #[test]
     fn label_reports_repaired_and_dropped() {
         let stats = RepairStats {
-            corrected: 0,
             repaired: 3,
             shifts_ns: vec![2_500_000_000],
             dropped: 1,
@@ -560,7 +514,6 @@ mod tests {
     #[test]
     fn label_uses_singular_forms() {
         let stats = RepairStats {
-            corrected: 0,
             repaired: 1,
             shifts_ns: vec![1_000],
             dropped: 0,
@@ -576,7 +529,6 @@ mod tests {
     #[test]
     fn label_lists_every_shift() {
         let stats = RepairStats {
-            corrected: 0,
             repaired: 6,
             shifts_ns: vec![1_000_000, 8_000_000],
             dropped: 0,

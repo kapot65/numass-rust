@@ -111,13 +111,11 @@ fn numass_processing(m: &Bound<'_, PyModule>) -> PyResult<()> {
 impl TimestampParams {
     #[new]
     #[pyo3(signature = (
-        correct = TimestampParams::default().correct,
         repair = TimestampParams::default().repair,
         drop_duplicates = TimestampParams::default().drop_duplicates,
     ))]
-    fn new(correct: bool, repair: bool, drop_duplicates: bool) -> Self {
+    fn new(repair: bool, drop_duplicates: bool) -> Self {
         Self {
-            correct,
             repair,
             drop_duplicates,
         }
@@ -128,7 +126,7 @@ impl TimestampParams {
 #[pymethods]
 impl PreprocessParams {
     /// Цепочка шагов и таймстамп-настройки точки. Без аргументов —
-    /// [`PreprocessParams::default`] (`average`, correct + repair включены).
+    /// [`PreprocessParams::default`] (`average`, ремонт включён).
     #[new]
     #[pyo3(signature = (
         steps = PreprocessParams::default().steps,
