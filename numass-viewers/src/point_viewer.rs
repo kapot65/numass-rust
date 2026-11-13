@@ -177,7 +177,7 @@ impl eframe::App for PointViewer {
         // Настройка видна и при ошибке подготовки: ею же выключается ремонт
         // для файлов без метаданных.
         egui::Panel::top("controls").show(ui, |ui| {
-            let timestamps = self.preprocess.timestamps.input_compact(ui);
+            let timestamps = self.preprocess.timestamps.input_row(ui);
             if timestamps != self.preprocess.timestamps {
                 self.preprocess.timestamps = timestamps;
                 self.reload();

@@ -489,52 +489,54 @@ class TimestampParams:
     r"""
     Что делать с таймстампами кадров до waveform extraction.
     
-    Это не waveform-шаг: место фиксировано до bad-block detection
-    и [`extract_waveforms`]. Полный контракт — [`crate::prepare::prepare_point`].
+    `repair` — главный выключатель блока. Выключен — точка остаётся сырой,
+    а `correct` и `drop_duplicates` не действуют.
     """
+    @property
+    def repair(self) -> builtins.bool:
+        r"""
+        Главный выключатель нормализации таймстампов.
+        
+        Включён — сегментный ремонт по acquisition metadata плюс подпараметры.
+        """
+    @repair.setter
+    def repair(self, value: builtins.bool) -> None:
+        r"""
+        Главный выключатель нормализации таймстампов.
+        
+        Включён — сегментный ремонт по acquisition metadata плюс подпараметры.
+        """
     @property
     def correct(self) -> builtins.bool:
         r"""
         Вычесть известную константу из таймстампов `correct_frame_time`.
         
-        Работает без метаданных и применяется ровно один раз.
+        Применяется ровно один раз и только при включённом `repair`.
         """
     @correct.setter
     def correct(self, value: builtins.bool) -> None:
         r"""
         Вычесть известную константу из таймстампов `correct_frame_time`.
         
-        Работает без метаданных и применяется ровно один раз.
-        """
-    @property
-    def repair(self) -> builtins.bool:
-        r"""
-        Разложить сегменты с неизвестным сдвигом по общей шкале точки.
-        
-        Требует acquisition-метаданные; невосстановимые кадры удаляются.
-        """
-    @repair.setter
-    def repair(self, value: builtins.bool) -> None:
-        r"""
-        Разложить сегменты с неизвестным сдвигом по общей шкале точки.
-        
-        Требует acquisition-метаданные; невосстановимые кадры удаляются.
+        Применяется ровно один раз и только при включённом `repair`.
         """
     @property
     def drop_duplicates(self) -> builtins.bool:
         r"""
         Дубли `(channel, timestamp)` удалять, а не отклонять точку.
         
-        По умолчанию дубликат — ошибка данных: одинаковое время у разных
-        каналов нормально, а два кадра одного канала после нормализации нет.
+        Действует при включённом `repair`. По умолчанию дубликат — ошибка
+        данных: одинаковое время у разных каналов нормально, а два кадра
+        одного канала после нормализации нет.
         """
     @drop_duplicates.setter
     def drop_duplicates(self, value: builtins.bool) -> None:
         r"""
         Дубли `(channel, timestamp)` удалять, а не отклонять точку.
         
-        По умолчанию дубликат — ошибка данных: одинаковое время у разных
-        каналов нормально, а два кадра одного канала после нормализации нет.
+        Действует при включённом `repair`. По умолчанию дубликат — ошибка
+        данных: одинаковое время у разных каналов нормально, а два кадра
+        одного канала после нормализации нет.
         """
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     def __new__(cls, correct: builtins.bool = True, repair: builtins.bool = True, drop_duplicates: builtins.bool = False) -> TimestampParams: ...

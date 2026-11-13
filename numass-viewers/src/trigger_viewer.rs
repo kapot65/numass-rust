@@ -247,7 +247,7 @@ impl eframe::App for TriggerViewer {
             }
             ui.separator();
 
-            let timestamps = self.preprocess.timestamps.input_compact(ui);
+            let timestamps = self.preprocess.timestamps.input_row(ui);
             if timestamps != self.preprocess.timestamps {
                 self.preprocess.timestamps = timestamps;
                 self.reload();

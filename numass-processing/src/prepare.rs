@@ -27,9 +27,11 @@ use crate::{
 /// Учётная статистика нормализации таймстампов точки.
 ///
 /// Считается один раз в [`prepare_point`], чтобы вьюверы показывали
-/// «сколько поправлено» без повторного прогона ремонта.
+/// «что и сколько было изменено» без повторного прогона.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepairStats {
+    /// Сколько таймстампов изменено известной поправкой.
+    pub corrected: usize,
     /// Сколько таймстампов сдвинуто ремонтом.
     pub repaired: usize,
     /// Постоянный шаг каждого сегмента сбоя в наносекундах: сегмент
@@ -46,7 +48,7 @@ impl RepairStats {
     /// Ничего не ремонтировалось и не удалялось.
     #[must_use]
     pub fn is_clean(&self) -> bool {
-        self.repaired == 0 && self.dropped == 0 && self.duplicates == 0
+        self.corrected == 0 && self.repaired == 0 && self.dropped == 0 && self.duplicates == 0
     }
 
     /// Короткая сводка для подписи у графика; `None`, если ничего не ломалось.
@@ -58,6 +60,13 @@ impl RepairStats {
     #[must_use]
     pub fn label(&self, noun: &str) -> Option<String> {
         let mut parts = Vec::new();
+
+        if self.corrected > 0 {
+            parts.push(format!(
+                "{} corrected",
+                noun_phrase(self.corrected, "timestamp")
+            ));
+        }
 
         if self.repaired > 0 {
             let shifts = self
@@ -117,27 +126,28 @@ pub struct PreparedPoint {
 
 /// Нормализует таймстампы кадров точки до waveform extraction.
 ///
-/// 1. Применяет [`correct_frame_time`] ровно один раз, если
-///    [`TimestampParams::correct`].
-/// 2. Если [`TimestampParams::repair`] — сегментный [`repair_frame_times`]
-///    по acquisition time из метаданных; шкала отсчитывается от самого
-///    раннего кадра.
-/// 3. Удаляет кадры с невосстановимым временем.
-/// 4. Проверяет уникальность `(channel, timestamp)`: одинаковое время
-///    у разных каналов — нормальный общий триггер, а два кадра одного канала
-///    после нормализации — ошибка данных. С
+/// [`TimestampParams::repair`] — общий выключатель блока:
+///
+/// 1. Если выключен, точка остаётся сырой; `correct` и `drop_duplicates`
+///    не действуют. Дубликаты всё равно отклоняются: silent overwrite
+///    в extraction запрещён.
+/// 2. Если включён и [`TimestampParams::correct`] —
+///    [`correct_frame_time`] применяется ровно один раз.
+/// 3. Сегментный [`repair_frame_times`] по acquisition time; шкала
+///    отсчитывается от самого раннего кадра. Без metadata — ошибка.
+/// 4. Удаляет кадры с невосстановимым временем.
+/// 5. Проверяет уникальность `(channel, timestamp)`: одинаковое время
+///    у разных каналов — нормальный общий триггер, а два кадра одного
+///    канала после нормализации — ошибка данных. С
 ///    [`TimestampParams::drop_duplicates`] первый кадр остаётся, остальные
 ///    удаляются и считаются в [`RepairStats::duplicates`].
-///
-/// `repair = false` не требует метаданных: точка остаётся на своей шкале
-/// (с известной константой, если включён `correct`). Это режим просмотра
-/// файлов без метаданных.
 pub fn prepare_point(
     meta: Option<&NumassMeta>,
     mut point: rsb_event::Point,
     timestamps: TimestampParams,
 ) -> Result<PreparedPoint, NumassError> {
-    let bound = if timestamps.repair {
+    let enabled = timestamps.repair;
+    let bound = if enabled {
         Some(timestamps_bound(acquisition_time(meta)?))
     } else {
         None
@@ -145,20 +155,23 @@ pub fn prepare_point(
 
     // Порядок обхода задаёт порядок кадров в `times`; тот же порядок
     // используется при записи результата обратно.
+    let mut stats = RepairStats::default();
     let mut times = Vec::new();
     for channel in &point.channels {
         for block in &channel.blocks {
             for frame in &block.frames {
-                times.push(if timestamps.correct {
-                    correct_frame_time(frame.time)
+                times.push(if enabled && timestamps.correct {
+                    let corrected = correct_frame_time(frame.time);
+                    if corrected != frame.time {
+                        stats.corrected += 1;
+                    }
+                    corrected
                 } else {
                     frame.time
                 });
             }
         }
     }
-
-    let mut stats = RepairStats::default();
     let times: Vec<Option<u64>> = match bound {
         Some(bound) => {
             let repaired = repair_frame_times(&times, bound);
@@ -169,11 +182,12 @@ pub fn prepare_point(
         None => times.into_iter().map(Some).collect(),
     };
 
-    let stage = if timestamps.repair {
+    let stage = if enabled {
         "repair timestamps"
     } else {
         "point timestamps"
     };
+    let drop_duplicates = enabled && timestamps.drop_duplicates;
 
     let mut idx = 0;
     let mut seen = BTreeSet::new();
@@ -193,7 +207,7 @@ pub fn prepare_point(
 
                 if seen.insert((channel.id, time)) {
                     kept.push(frame);
-                } else if timestamps.drop_duplicates {
+                } else if drop_duplicates {
                     stats.duplicates += 1;
                 } else {
                     return Err(NumassError::data(format!(
@@ -333,6 +347,7 @@ mod tests {
         assert_eq!(
             prepared.stats,
             RepairStats {
+                corrected: 0,
                 repaired: 2,
                 shifts_ns: vec![4_999_999_800],
                 dropped: 0,
@@ -346,15 +361,14 @@ mod tests {
         let prepared = prepare_point(
             Some(&meta(10.0)),
             point(&[0, SHIFT + 500, SHIFT + 1_000]),
-            TimestampParams {
-                repair: false,
-                ..TimestampParams::default()
-            },
+            TimestampParams::default(),
         )
         .unwrap();
 
         assert_eq!(times_of(&prepared.point)[0], [0, 500, 1_000]);
-        assert!(prepared.stats.is_clean());
+        assert_eq!(prepared.stats.corrected, 2);
+        assert_eq!(prepared.stats.repaired, 0);
+        assert!(prepared.stats.dropped == 0 && prepared.stats.duplicates == 0);
     }
 
     #[test]
@@ -431,9 +445,9 @@ mod tests {
         assert!(err.to_string().contains("two frames"), "{err}");
     }
 
-    /// `correct = false` оставляет известную константу в точке.
+    /// Выключенный мастер оставляет точку сырой, даже если включён `correct`.
     #[test]
-    fn correction_can_be_disabled() {
+    fn master_switch_off_keeps_raw_timestamps() {
         let prepared = prepare_point(
             None,
             point(&[0, SHIFT + 500]),
@@ -453,10 +467,9 @@ mod tests {
     #[test]
     fn duplicate_frames_can_be_dropped_instead_of_rejected() {
         let prepared = prepare_point(
-            None,
+            Some(&meta(1.0)),
             point(&[0, 0]),
             TimestampParams {
-                repair: false,
                 drop_duplicates: true,
                 ..TimestampParams::default()
             },
@@ -466,6 +479,18 @@ mod tests {
         assert_eq!(times_of(&prepared.point)[0], [0]);
         assert_eq!(prepared.stats.duplicates, 1);
         assert_eq!(prepared.stats.dropped, 0);
+    }
+
+    #[test]
+    fn label_reports_corrected_timestamps() {
+        let stats = RepairStats {
+            corrected: 2,
+            ..RepairStats::default()
+        };
+        assert_eq!(
+            stats.label("frame").as_deref(),
+            Some("2 timestamps corrected")
+        );
     }
 
     #[test]
@@ -498,6 +523,7 @@ mod tests {
     #[test]
     fn label_reports_repaired_and_dropped() {
         let stats = RepairStats {
+            corrected: 0,
             repaired: 3,
             shifts_ns: vec![2_500_000_000],
             dropped: 1,
@@ -513,6 +539,7 @@ mod tests {
     #[test]
     fn label_uses_singular_forms() {
         let stats = RepairStats {
+            corrected: 0,
             repaired: 1,
             shifts_ns: vec![1_000],
             dropped: 0,
@@ -528,6 +555,7 @@ mod tests {
     #[test]
     fn label_lists_every_shift() {
         let stats = RepairStats {
+            corrected: 0,
             repaired: 6,
             shifts_ns: vec![1_000_000, 8_000_000],
             dropped: 0,

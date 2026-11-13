@@ -245,8 +245,8 @@ fn bool_default_true() -> bool {
 
 /// Что делать с таймстампами кадров до waveform extraction.
 ///
-/// Это не waveform-шаг: место фиксировано до bad-block detection
-/// и [`extract_waveforms`]. Полный контракт — [`crate::prepare::prepare_point`].
+/// `repair` — главный выключатель блока. Выключен — точка остаётся сырой,
+/// а `correct` и `drop_duplicates` не действуют.
 #[cfg_attr(feature = "stubgen", pyo3_stub_gen::derive::gen_stub_pyclass)]
 #[cfg_attr(
     feature = "python",
@@ -254,20 +254,21 @@ fn bool_default_true() -> bool {
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimestampParams {
-    /// Вычесть известную константу из таймстампов `correct_frame_time`.
+    /// Главный выключатель нормализации таймстампов.
     ///
-    /// Работает без метаданных и применяется ровно один раз.
-    #[serde(default = "bool_default_true")]
-    pub correct: bool,
-    /// Разложить сегменты с неизвестным сдвигом по общей шкале точки.
-    ///
-    /// Требует acquisition-метаданные; невосстановимые кадры удаляются.
+    /// Включён — сегментный ремонт по acquisition metadata плюс подпараметры.
     #[serde(default = "bool_default_true")]
     pub repair: bool,
+    /// Вычесть известную константу из таймстампов `correct_frame_time`.
+    ///
+    /// Применяется ровно один раз и только при включённом `repair`.
+    #[serde(default = "bool_default_true")]
+    pub correct: bool,
     /// Дубли `(channel, timestamp)` удалять, а не отклонять точку.
     ///
-    /// По умолчанию дубликат — ошибка данных: одинаковое время у разных
-    /// каналов нормально, а два кадра одного канала после нормализации нет.
+    /// Действует при включённом `repair`. По умолчанию дубликат — ошибка
+    /// данных: одинаковое время у разных каналов нормально, а два кадра
+    /// одного канала после нормализации нет.
     #[serde(default)]
     pub drop_duplicates: bool,
 }

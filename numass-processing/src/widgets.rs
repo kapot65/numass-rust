@@ -565,63 +565,69 @@ fn step_list<T>(
 }
 
 impl TimestampParams {
-    /// Компактный ряд опций для отдельного вьювера: три чекбокса в строку,
-    /// пояснения — в hover. Params-панель использует полный [`UserInput`].
-    pub fn input_compact(&self, ui: &mut egui::Ui) -> Self {
+    /// Один ряд настроек таймстампов: мастер-галочка и раскрывающиеся
+    /// подпараметры.
+    ///
+    /// Скрыт по умолчанию, чтобы не занимать панель: при раскрытии видны
+    /// details и две опции. Выключенный мастер оставляет точку сырой,
+    /// поэтому подчекбосы становятся недоступны.
+    pub fn input_row(&self, ui: &mut egui::Ui) -> Self {
         let mut params = *self;
-        ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut params.correct, "correct")
-                .on_hover_text(
-                    "Subtract the known constant from timestamps of the affected detector sessions.",
-                );
-            ui.checkbox(&mut params.repair, "repair").on_hover_text(
-                "Put segments with unknown shifts back on the point timeline using acquisition metadata.",
-            );
-            ui.checkbox(&mut params.drop_duplicates, "drop duplicates")
-                .on_hover_text(
-                    "Keep the first frame when two frames of one channel share a timestamp instead of rejecting the point.",
-                );
+        let id = ui.make_persistent_id("timestamp-params");
+        let state =
+            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
+        let open = state.is_open();
+        let mut toggle = false;
+
+        let mut header = state.show_header(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut params.repair, "repair timestamps");
+                if ui
+                    .small_button(if open { "⏷" } else { "⏵" })
+                    .on_hover_text("timestamp options")
+                    .clicked()
+                {
+                    toggle = true;
+                }
+            });
         });
-        params
-    }
-}
-
-impl UserInput for TimestampParams {
-    fn input(&self, ui: &mut egui::Ui, _: &egui::Context) -> Self {
-        let mut params = *self;
-
-        ui.checkbox(&mut params.correct, "correct known offset");
-        step_details(
-            ui,
-            "Subtract the known constant from timestamps of the affected detector sessions. \
-             Applied once, before extraction; needs no metadata.",
-        );
-
-        ui.checkbox(&mut params.repair, "repair broken segments");
-        step_details(
-            ui,
-            "Put segments with unknown shifts back on the point timeline using acquisition \
-             metadata. Unrecoverable frames are dropped.",
-        );
-
-        ui.checkbox(&mut params.drop_duplicates, "drop duplicate frames");
-        step_details(
-            ui,
-            "When two frames of one channel share a timestamp, keep the first and drop the \
-             rest instead of rejecting the point. Dropped duplicates are counted in the label.",
-        );
+        if toggle {
+            header.toggle();
+        }
+        header.body(|ui| {
+            step_details(
+                ui,
+                "Normalize frame timestamps before waveform steps: known offset correction, \
+                 segment repair against acquisition metadata, and duplicate handling.",
+            );
+            ui.add_enabled_ui(params.repair, |ui| {
+                ui.checkbox(&mut params.correct, "correct known offset");
+                step_details(
+                    ui,
+                    "Subtract the known constant from timestamps of the affected detector \
+                     sessions.",
+                );
+                ui.checkbox(&mut params.drop_duplicates, "drop duplicate frames");
+                step_details(
+                    ui,
+                    "When two frames of one channel share a timestamp, keep the first and drop \
+                     the rest instead of rejecting the point. Dropped duplicates are counted in \
+                     the label.",
+                );
+            });
+        });
 
         params
     }
 }
 
 impl UserInput for PreprocessParams {
-    fn input(&self, ui: &mut egui::Ui, ctx: &egui::Context) -> Self {
+    fn input(&self, ui: &mut egui::Ui, _: &egui::Context) -> Self {
         let mut steps = self.steps.clone();
         let mut timestamps = self.timestamps;
 
         block(ui, "Preprocess", |ui| {
-            timestamps = timestamps.input(ui, ctx);
+            timestamps = timestamps.input_row(ui);
             ui.separator();
 
             step_list(
