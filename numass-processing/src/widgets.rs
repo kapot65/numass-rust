@@ -85,6 +85,15 @@ fn block(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
     collapsing(ui, title, title, true, |_| {}, body);
 }
 
+/// Описание шага перед его контролами.
+///
+/// Один вид для preprocess и postprocess: описание видно сразу, без hover,
+/// и не перекрывает слайдеры. Длинные подсказки (script) остаются в hover.
+fn step_details(ui: &mut egui::Ui, text: impl Into<String>) {
+    ui.label(egui::RichText::new(text).small());
+    ui.add_space(4.0);
+}
+
 fn step_title(step: &PreprocessStep) -> &'static str {
     match step {
         PreprocessStep::Fir { .. } => "FIR",
@@ -182,11 +191,12 @@ impl UserInput for PreprocessParams {
         let mut repair_timestamps = self.repair_timestamps;
 
         block(ui, "Preprocess", |ui| {
-            ui.checkbox(&mut repair_timestamps, "repair timestamps")
-                .on_hover_text(
-                    "Put broken frame timestamps on the point timeline before waveform steps. \
-                     Needs acquisition metadata; turn it off for files without metadata.",
-                );
+            ui.checkbox(&mut repair_timestamps, "repair timestamps");
+            step_details(
+                ui,
+                "Put broken frame timestamps on the point timeline before waveform steps. \
+                 Needs acquisition metadata; turn it off for files without metadata.",
+            );
             ui.separator();
 
             let mut remove = None;
@@ -205,11 +215,23 @@ impl UserInput for PreprocessParams {
                             center,
                             right,
                         } => {
+                            step_details(
+                                ui,
+                                "Convolve every channel with a trapezoidal window: the right-wing sum minus \
+                                 the left-wing sum, divided by the wing width. The center does not contribute. \
+                                 The output is shorter by left + center + right - 1 samples, and the channel \
+                                 delay grows by the full window.",
+                            );
                             ui.add(egui::Slider::new(left, 0..=32).text("left"));
                             ui.add(egui::Slider::new(center, 0..=32).text("center"));
                             ui.add(egui::Slider::new(right, 0..=32).text("right"));
                         }
                         PreprocessStep::Baseline(Baseline::Constant(values)) => {
+                            step_details(
+                                ui,
+                                "Subtract a fixed baseline from every sample of each channel. Sliders \
+                                 are labeled with the one-based channel number used by the detector.",
+                            );
                             for (channel, value) in values.iter_mut().enumerate() {
                                 ui.add(
                                     egui::Slider::new(value, -500.0..=2000.0)
@@ -218,20 +240,47 @@ impl UserInput for PreprocessParams {
                             }
                         }
                         PreprocessStep::Baseline(Baseline::Head { bins }) => {
+                            step_details(
+                                ui,
+                                "Subtract the mean of the first bins samples of each frame. A frame \
+                                 shorter than bins is used entirely.",
+                            );
                             ui.add(egui::Slider::new(bins, 1..=200).text("bins"));
                         }
                         PreprocessStep::Baseline(Baseline::Point { min, max, step }) => {
+                            step_details(
+                                ui,
+                                "Subtract the per-channel histogram peak over all processed frames of \
+                                 the point. The peak is searched in [min, max) with the given step.",
+                            );
                             ui.add(egui::Slider::new(min, -200.0..=800.0).text("min"));
                             ui.add(egui::Slider::new(max, -200.0..=800.0).text("max"));
                             ui.add(egui::Slider::new(step, 0.05..=20.0).text("step"));
                         }
-                        PreprocessStep::Invert {} => {}
-                        PreprocessStep::Merge {} => {}
+                        PreprocessStep::Invert {} => {
+                            step_details(
+                                ui,
+                                "Multiply every sample by -1. Useful for negative pulses.",
+                            );
+                        }
+                        PreprocessStep::Merge {} => {
+                            step_details(
+                                ui,
+                                "Sum the waveforms of all channels of a frame sample by sample. The \
+                                 result stays under the lowest channel ID of the frame.",
+                            );
+                        }
                         PreprocessStep::Script { source } => {
                             ui.label(
-                                "Luau: `function(frame: Frame)`; `frame[ch].samples` — отсчёты с индексацией от 1.",
+                                egui::RichText::new(
+                                    "Run a Luau script once per frame: `function(frame, trace)` mutates \
+                                     the frame in place. Hover for the frame layout, globals and host \
+                                     functions.",
+                                )
+                                .small(),
                             )
                             .on_hover_text(script_step_hint());
+                            ui.add_space(4.0);
                             let theme = if ui.visuals().dark_mode {
                                 egui_code_editor::ColorTheme::GRUVBOX
                             } else {
@@ -501,7 +550,8 @@ impl UserInput for PostProcessParams {
                     |ui| ui.button("x").clicked(),
                     |ui| match step {
                         PostProcessStep::GroupByTime { max_gap_ns } => {
-                            ui.label(
+                            step_details(
+                                ui,
                                 "Group consecutive records whose effective times differ by less than max gap. \
                                  Chaining can make a group longer than max gap. This step changes grouping only; \
                                  it does not sum amplitudes.",
@@ -510,17 +560,21 @@ impl UserInput for PostProcessParams {
                             ui.add(egui::Slider::new(max_gap_ns, 1..=100_000).text("max gap, ns"));
                         }
                         PostProcessStep::DropBadBlocks {} => {
-                            ui.label(format!(
-                                "Drop every frame or group assigned to a block marked as bad during preprocessing. \
-                                 Bad blocks are detected in {} s blocks using {} s subblocks for points \
-                                 with HV below {} keV. This step does not recompute the bad-block list.",
-                                CUTOFF_BIN_SIZE as f32 * 1e-9,
-                                CHECK_BIN_SIZE as f32 * 1e-9,
-                                CHECK_HV_THRESHOLD * 1e-3
-                            ));
+                            step_details(
+                                ui,
+                                format!(
+                                    "Drop every frame or group assigned to a block marked as bad during preprocessing. \
+                                     Bad blocks are detected in {} s blocks using {} s subblocks for points \
+                                     with HV below {} keV. This step does not recompute the bad-block list.",
+                                    CUTOFF_BIN_SIZE as f32 * 1e-9,
+                                    CHECK_BIN_SIZE as f32 * 1e-9,
+                                    CHECK_HV_THRESHOLD * 1e-3
+                                ),
+                            );
                         }
                         PostProcessStep::DropChannels { channels } => {
-                            ui.label(
+                            step_details(
+                                ui,
                                 "Drop Event records from the selected channels. Preserve Overflow, Reset, \
                                  Frame records and empty groups.",
                             );
@@ -543,7 +597,8 @@ impl UserInput for PostProcessParams {
                             }
                         }
                         PostProcessStep::SuppressBelowAmplitude { threshold } => {
-                            ui.label(
+                            step_details(
+                                ui,
                                 "Drop Event records with amplitude below min amplitude. Records exactly \
                                  at the threshold are kept. The threshold uses the current amplitude units, \
                                  which are keV after convert-to-keV conversion.",
@@ -554,14 +609,16 @@ impl UserInput for PostProcessParams {
                             );
                         }
                         PostProcessStep::LegacySplitMerge {} => {
-                            ui.label(
+                            step_details(
+                                ui,
                                 "Legacy detector compatibility: merge neighboring Event records around \
                                  channel 6 (internal channel 5) within a continuous window strictly below \
                                  200 ns, without a topology check. The historical size = 0 behaviour is preserved.",
                             );
                         }
                         PostProcessStep::MergeEvents { channel_rule } => {
-                            ui.label(
+                            step_details(
+                                ui,
                                 "Merge eligible Event records within each current group. The first event in \
                                  stable time order supplies the output time, channel and size; later amplitudes \
                                  are added to it.",
