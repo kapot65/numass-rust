@@ -12,7 +12,7 @@ use plotly::{Layout, Plot, common::Title, layout::Axis};
 
 use numass_processing::{
     histogram::PointHistogram,
-    preprocess::{PreprocessParams, apply_waveforms, extract_waveforms},
+    preprocess::{PreprocessParams, apply_waveforms, extract_waveforms_corrected},
     process::{TRAPEZOID_DEFAULT, extract_frame},
     storage::load_point,
     types::FrameEvent,
@@ -37,7 +37,7 @@ async fn main() {
                 tokio::spawn(async move {
                     let point = load_point(&filepath).await.expect("load point");
 
-                    let frames = extract_waveforms(&point);
+                    let frames = extract_waveforms_corrected(&point);
                     let processed = apply_waveforms(&frames, &PreprocessParams::default().steps)
                         .expect("preprocess");
 

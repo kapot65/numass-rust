@@ -205,7 +205,7 @@ impl FilteredViewer {
                 );
             }
         };
-        let point = match prepare_point(meta.as_ref(), point, preprocess_params.repair_timestamps) {
+        let point = match prepare_point(meta.as_ref(), point, preprocess_params.timestamps) {
             Ok(prepared) => Arc::new(prepared.point),
             Err(err) => {
                 return Self::with_error(
@@ -743,6 +743,7 @@ impl eframe::App for FilteredViewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use numass_processing::preprocess::TimestampParams;
 
     /// След открытого кадра пересобирается на каждый кадр отрисовки: строки
     /// stdout печатаются один раз на кадр и шаги, а не на каждый repaint.
@@ -772,7 +773,7 @@ mod tests {
     fn viewer_for_navigation(all_frames: Vec<u64>, triggers: Vec<u64>) -> FilteredViewer {
         FilteredViewer {
             preprocess_params: PreprocessParams {
-                repair_timestamps: false,
+                timestamps: TimestampParams::empty(),
                 steps: vec![],
             },
             process: ProcessParams::default(),

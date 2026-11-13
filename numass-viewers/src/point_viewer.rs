@@ -10,7 +10,7 @@ use numass_processing::{
     error::NumassError,
     numass::{NumassMeta, protos::rsb_event},
     prepare::{chunk_index, prepare_point},
-    preprocess::PreprocessParams,
+    preprocess::{PreprocessParams, TimestampParams},
     storage::{load_meta, load_point},
     types::{ProcessedWaveform, RawWaveform, Time, millisecond, nanoseconds, time_ns},
     utils::{EguiLine, color_for_index, format_time, waveform_hover_label},
@@ -33,7 +33,7 @@ type Chunk = Vec<(u8, Time, ProcessedWaveform)>;
 
 pub struct PointViewer {
     filepath: PathBuf,
-    /// Для waveform-вьювера важна только настройка `repair_timestamps`:
+    /// Для waveform-вьювера важна только настройка `timestamps`:
     /// waveform-шаги здесь не применяются.
     preprocess: PreprocessParams,
     data: Arc<Mutex<Option<ChunkedData<Chunk>>>>,
@@ -50,15 +50,16 @@ pub struct PointViewer {
 /// Время кадров уже нормализовано [`prepare_point`]: известная поправка
 /// и сегментный ремонт применяются один раз на точку, а не в каждом вьювере.
 /// С `repair = false` метаданные не нужны: точка остаётся на своей шкале
-/// (режим просмотра сырых файлов), а мусор отсекает [`chunk_index`].
+/// (с известной константой, если включён `correct`), а мусор отсекает
+/// [`chunk_index`].
 fn point_to_chunks(
     meta: Option<&NumassMeta>,
     point: rsb_event::Point,
     limit: Time,
-    repair: bool,
+    timestamps: TimestampParams,
 ) -> Result<ChunkedData<Chunk>, NumassError> {
     let limit_ns = time_ns(limit);
-    let prepared = prepare_point(meta, point, repair)?;
+    let prepared = prepare_point(meta, point, timestamps)?;
 
     let mut chunks = vec![vec![]];
 
@@ -118,7 +119,7 @@ impl PointViewer {
         viewer
     }
 
-    /// Перечитывает точку с текущей настройкой `repair_timestamps`.
+    /// Перечитывает точку с текущими настройками `timestamps`.
     fn reload(&mut self) {
         *self.data.lock() = None;
         *self.error.lock() = None;
@@ -132,14 +133,14 @@ impl PointViewer {
         };
 
         let filepath = self.filepath.clone();
-        let repair = self.preprocess.repair_timestamps;
+        let timestamps = self.preprocess.timestamps;
         let data = Arc::clone(&self.data);
         let state = Arc::clone(&self.state);
         let error = Arc::clone(&self.error);
         let counter = Arc::clone(&self.generation);
 
         spawn(async move {
-            let chunked = load_point_and_chunks(&filepath, repair).await;
+            let chunked = load_point_and_chunks(&filepath, timestamps).await;
             // Более новая перезагрузка уже стартовала: этот ответ устарел.
             if *counter.lock() != generation {
                 return;
@@ -155,11 +156,16 @@ impl PointViewer {
 
 async fn load_point_and_chunks(
     filepath: &Path,
-    repair: bool,
+    timestamps: TimestampParams,
 ) -> Result<ChunkedData<Chunk>, NumassError> {
     let point = load_point(filepath).await?;
     let meta = load_meta(filepath).await?;
-    point_to_chunks(meta.as_ref(), point, Time::new::<millisecond>(1.0), repair)
+    point_to_chunks(
+        meta.as_ref(),
+        point,
+        Time::new::<millisecond>(1.0),
+        timestamps,
+    )
 }
 
 impl eframe::App for PointViewer {
@@ -171,14 +177,11 @@ impl eframe::App for PointViewer {
         // Настройка видна и при ошибке подготовки: ею же выключается ремонт
         // для файлов без метаданных.
         egui::Panel::top("controls").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if ui
-                    .checkbox(&mut self.preprocess.repair_timestamps, "repair timestamps")
-                    .changed()
-                {
-                    self.reload();
-                }
-            });
+            let timestamps = self.preprocess.timestamps.input_compact(ui);
+            if timestamps != self.preprocess.timestamps {
+                self.preprocess.timestamps = timestamps;
+                self.reload();
+            }
         });
 
         let state = self.state.lock().clone();
@@ -365,8 +368,13 @@ mod tests {
             // неизвестная — «ремонтируется», кадр рисуем
             &[GARBAGE_TIME],
         ]);
-        let data =
-            point_to_chunks(meta().as_ref(), point, Time::new::<millisecond>(1.0), true).unwrap();
+        let data = point_to_chunks(
+            meta().as_ref(),
+            point,
+            Time::new::<millisecond>(1.0),
+            TimestampParams::default(),
+        )
+        .unwrap();
 
         // все 4 кадра нарисованы; сломанный встал сразу за валидной шкалой
         assert_eq!(data.chunks.len(), 3);
@@ -386,8 +394,13 @@ mod tests {
             &[GARBAGE_TIME, GARBAGE_TIME + 500_000],
             &[GARBAGE_TIME_2, GARBAGE_TIME_2 + 500_000],
         ]);
-        let data =
-            point_to_chunks(meta().as_ref(), point, Time::new::<millisecond>(1.0), true).unwrap();
+        let data = point_to_chunks(
+            meta().as_ref(),
+            point,
+            Time::new::<millisecond>(1.0),
+            TimestampParams::default(),
+        )
+        .unwrap();
 
         // оба сегмента сбоя нарисованы, каждый — за концом предыдущей шкалы
         assert_eq!(data.chunks.len(), 3);
@@ -413,8 +426,13 @@ mod tests {
                 GARBAGE_TIME + 40_000_000_000,
             ],
         ]);
-        let data =
-            point_to_chunks(meta().as_ref(), point, Time::new::<millisecond>(1.0), true).unwrap();
+        let data = point_to_chunks(
+            meta().as_ref(),
+            point,
+            Time::new::<millisecond>(1.0),
+            TimestampParams::default(),
+        )
+        .unwrap();
 
         assert_eq!(data.stats.dropped, 1);
         assert_eq!(data.stats.repaired, 2);
@@ -434,7 +452,7 @@ mod tests {
                 GARBAGE_TIME + 1_500_000,
             ]),
             Time::new::<millisecond>(1.0),
-            true,
+            TimestampParams::default(),
         )
         .unwrap();
 
@@ -452,7 +470,7 @@ mod tests {
             meta().as_ref(),
             rsb_event::Point::default(),
             Time::new::<millisecond>(1.0),
-            true,
+            TimestampParams::default(),
         )
         .unwrap();
 
@@ -468,7 +486,7 @@ mod tests {
             None,
             point_with_times(&[0, 8]),
             Time::new::<millisecond>(1.0),
-            false,
+            TimestampParams::empty(),
         )
         .unwrap();
 
@@ -484,15 +502,12 @@ mod tests {
             None,
             point_with_times(&[0]),
             Time::new::<millisecond>(1.0),
-            true,
+            TimestampParams::default(),
         )
         .err()
         .expect("metadata are required");
 
-        assert!(
-            err.to_string().contains("turn repair timestamps off"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("turn repair off"), "{err}");
     }
 
     /// Чанк с одним кадром, если `non_empty`, иначе пустой.

@@ -61,13 +61,33 @@ pub struct StaticPointParams {
 }
 
 impl StaticPointParams {
-    /// Извлекает параметры точки из метаданных и кадра.
+    /// Параметры сырой точки: известная поправка применяется к кадрам
+    /// внутри bad-block detection.
     ///
     /// Ошибка данных — отсутствие acquisition-метаданных или кадра, из которого
     /// можно прочитать длину: после ремонта таймстампов точка может остаться пустой.
     pub fn from_point(
         meta: Option<NumassMeta>,
         point: &rsb_event::Point,
+    ) -> Result<Self, NumassError> {
+        Self::build(meta, point, correct_frame_time)
+    }
+
+    /// Параметры точки после [`prepare_point`](crate::prepare::prepare_point).
+    ///
+    /// Времена уже нормализованы (или явно оставлены сырыми),
+    /// поэтому известная поправка повторно не применяется.
+    pub fn from_prepared_point(
+        meta: Option<NumassMeta>,
+        point: &rsb_event::Point,
+    ) -> Result<Self, NumassError> {
+        Self::build(meta, point, |time| time)
+    }
+
+    fn build(
+        meta: Option<NumassMeta>,
+        point: &rsb_event::Point,
+        normalize: impl Fn(u64) -> u64,
     ) -> Result<Self, NumassError> {
         // метаданные хранят время набора в секундах
         use crate::types::second;
@@ -110,7 +130,7 @@ impl StaticPointParams {
             for channel in &point.channels {
                 for block in &channel.blocks {
                     for frame in &block.frames {
-                        trigger_density_local.add(0, correct_frame_time(frame.time) as f32);
+                        trigger_density_local.add(0, normalize(frame.time) as f32);
                     }
                 }
             }
@@ -218,9 +238,59 @@ pub enum PreprocessStep {
 /// (widgets.rs) и в `script/luau/defs.d.luau`.
 pub const AVERAGE_SCRIPT: &str = include_str!("script/luau/average.luau");
 
-/// Serde-дефолт `repair_timestamps`: включён, в отличие от `bool::default()`.
-fn repair_timestamps_default() -> bool {
+/// Serde-дефолт булевых опций: включён, в отличие от `bool::default()`.
+fn bool_default_true() -> bool {
     true
+}
+
+/// Что делать с таймстампами кадров до waveform extraction.
+///
+/// Это не waveform-шаг: место фиксировано до bad-block detection
+/// и [`extract_waveforms`]. Полный контракт — [`crate::prepare::prepare_point`].
+#[cfg_attr(feature = "stubgen", pyo3_stub_gen::derive::gen_stub_pyclass)]
+#[cfg_attr(
+    feature = "python",
+    pyo3::pyclass(eq, module = "numass_processing", get_all, set_all, from_py_object)
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimestampParams {
+    /// Вычесть известную константу из таймстампов `correct_frame_time`.
+    ///
+    /// Работает без метаданных и применяется ровно один раз.
+    #[serde(default = "bool_default_true")]
+    pub correct: bool,
+    /// Разложить сегменты с неизвестным сдвигом по общей шкале точки.
+    ///
+    /// Требует acquisition-метаданные; невосстановимые кадры удаляются.
+    #[serde(default = "bool_default_true")]
+    pub repair: bool,
+    /// Дубли `(channel, timestamp)` удалять, а не отклонять точку.
+    ///
+    /// По умолчанию дубликат — ошибка данных: одинаковое время у разных
+    /// каналов нормально, а два кадра одного канала после нормализации нет.
+    #[serde(default)]
+    pub drop_duplicates: bool,
+}
+
+impl Default for TimestampParams {
+    fn default() -> Self {
+        Self {
+            correct: true,
+            repair: true,
+            drop_duplicates: false,
+        }
+    }
+}
+
+impl TimestampParams {
+    /// Ничего не трогать: настоящий no-op.
+    pub fn empty() -> Self {
+        Self {
+            correct: false,
+            repair: false,
+            drop_duplicates: false,
+        }
+    }
 }
 
 /// Упорядоченный список шагов waveform → waveform плюс общая настройка точки.
@@ -231,12 +301,9 @@ fn repair_timestamps_default() -> bool {
 )]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PreprocessParams {
-    /// Ремонт таймстампов точки до waveform extraction.
-    ///
-    /// Это не waveform-шаг: место фиксировано до bad-block detection
-    /// и [`extract_waveforms`]. Полный контракт — [`crate::prepare::prepare_point`].
-    #[serde(default = "repair_timestamps_default")]
-    pub repair_timestamps: bool,
+    /// Нормализация таймстампов точки до waveform extraction.
+    #[serde(default)]
+    pub timestamps: TimestampParams,
     pub steps: Vec<PreprocessStep>,
 }
 
@@ -248,10 +315,10 @@ impl Default for PreprocessParams {
 }
 
 impl PreprocessParams {
-    /// Настоящий no-op: ни шагов, ни ремонта таймстампов.
+    /// Настоящий no-op: ни шагов, ни нормализации таймстампов.
     pub fn empty() -> Self {
         Self {
-            repair_timestamps: false,
+            timestamps: TimestampParams::empty(),
             steps: Vec::new(),
         }
     }
@@ -259,7 +326,7 @@ impl PreprocessParams {
     /// FIR + пик по точке. Сохраняет числа прежнего Trapezoid.
     pub fn trapezoid() -> Self {
         Self {
-            repair_timestamps: true,
+            timestamps: TimestampParams::default(),
             steps: vec![Self::fir_step(), Self::point_step()],
         }
     }
@@ -267,7 +334,7 @@ impl PreprocessParams {
     /// Только FIR, без пика по точке. Для одного живого кадра.
     pub fn trapezoid_fir() -> Self {
         Self {
-            repair_timestamps: true,
+            timestamps: TimestampParams::default(),
             steps: vec![Self::fir_step()],
         }
     }
@@ -275,7 +342,7 @@ impl PreprocessParams {
     /// Голова кадра + инверсия. Сохраняет числа прежнего Average.
     pub fn average() -> Self {
         Self {
-            repair_timestamps: true,
+            timestamps: TimestampParams::default(),
             steps: vec![
                 PreprocessStep::Baseline(Baseline::Head { bins: HEAD_BINS }),
                 PreprocessStep::Invert {},
@@ -636,16 +703,36 @@ pub fn frame_to_waveform(frame: &Frame) -> &[i16] {
     unsafe { std::slice::from_raw_parts(frame.data.as_ptr() as *const i16, frame.data.len() / 2) }
 }
 
-/// remap waveforms from protobuf message to more convenient format (no copy).
+/// Раскладывает кадры точки по ключам без копирования отсчётов.
+///
+/// Ключ — `frame.time` как есть: точка должна быть подготовлена
+/// [`prepare_point`](crate::prepare::prepare_point), который применяет
+/// известную поправку и ремонт по настройкам [`TimestampParams`].
+/// Для сырой точки с известной константой используйте
+/// [`extract_waveforms_corrected`].
 pub fn extract_waveforms(point: &rsb_event::Point) -> NumassWaveformsFast<'_> {
-    let mut waveforms = BTreeMap::new();
+    extract_waveforms_with(point, |time| time)
+}
+
+/// То же, но с известной поправкой [`correct_frame_time`] на сырой точке.
+///
+/// Это переходный путь для вызывающих, которые ещё не прошли
+/// [`prepare_point`](crate::prepare::prepare_point); для подготовленной точки
+/// повторная поправка не нужна.
+pub fn extract_waveforms_corrected(point: &rsb_event::Point) -> NumassWaveformsFast<'_> {
+    extract_waveforms_with(point, correct_frame_time)
+}
+
+fn extract_waveforms_with(
+    point: &rsb_event::Point,
+    normalize: impl Fn(u64) -> u64,
+) -> NumassWaveformsFast<'_> {
+    let mut waveforms: NumassWaveformsFast<'_> = BTreeMap::new();
 
     for channel in &point.channels {
         for block in &channel.blocks {
             for frame in &block.frames {
-                let entry = waveforms
-                    .entry(correct_frame_time(frame.time))
-                    .or_insert(BTreeMap::new());
+                let entry = waveforms.entry(normalize(frame.time)).or_default();
                 entry.insert(channel.id as u8, frame_to_waveform(frame));
             }
         }
@@ -701,20 +788,36 @@ mod tests {
     }
 
     /// Ремонт таймстампов включён во всех обычных пресетах, кроме настоящего no-op `empty()`.
+    /// Обычные пресеты включают correct + repair, `empty()` — настоящий no-op.
     #[test]
-    fn repair_timestamps_defaults_per_preset() {
-        assert!(PreprocessParams::default().repair_timestamps);
-        assert!(PreprocessParams::average().repair_timestamps);
-        assert!(PreprocessParams::trapezoid().repair_timestamps);
-        assert!(PreprocessParams::trapezoid_fir().repair_timestamps);
-        assert!(!PreprocessParams::empty().repair_timestamps);
+    fn timestamp_defaults_per_preset() {
+        assert_eq!(
+            PreprocessParams::default().timestamps,
+            TimestampParams::default()
+        );
+        assert_eq!(
+            PreprocessParams::average().timestamps,
+            TimestampParams::default()
+        );
+        assert_eq!(
+            PreprocessParams::trapezoid().timestamps,
+            TimestampParams::default()
+        );
+        assert_eq!(
+            PreprocessParams::trapezoid_fir().timestamps,
+            TimestampParams::default()
+        );
+        assert_eq!(
+            PreprocessParams::empty().timestamps,
+            TimestampParams::empty()
+        );
     }
 
-    /// Старый JSON без поля трактуется как «ремонт включён», а не `false`.
+    /// Старый JSON без поля трактуется как дефолт (correct + repair), а не no-op.
     #[test]
-    fn missing_repair_timestamps_deserializes_as_enabled() {
+    fn missing_timestamps_deserialize_as_default() {
         let params: PreprocessParams = serde_json::from_str(r#"{"steps":[]}"#).unwrap();
-        assert!(params.repair_timestamps);
+        assert_eq!(params.timestamps, TimestampParams::default());
     }
 
     fn point_with_frames() -> rsb_event::Point {

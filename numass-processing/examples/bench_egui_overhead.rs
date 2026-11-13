@@ -26,7 +26,8 @@ use numass_processing::postprocess::{
     MergeChannelRule, PostProcessParams, PostProcessStep, post_process,
 };
 use numass_processing::preprocess::{
-    PreprocessParams, ProcessedPoint, StaticPointParams, apply_waveforms_with, extract_waveforms,
+    PreprocessParams, ProcessedPoint, StaticPointParams, apply_waveforms_with,
+    extract_waveforms_corrected,
 };
 use numass_processing::process::{
     Algorithm, LONGDIFF_DEFAULT, ProcessParams, TRAPEZOID_DEFAULT, extract_processed,
@@ -82,7 +83,7 @@ fn main() {
 
     let meta = load_meta_sync(&point_path).expect("load_meta_sync failed");
     let static_params = StaticPointParams::from_point(meta, &point).expect("static params");
-    let raw = extract_waveforms(&point);
+    let raw = extract_waveforms_corrected(&point);
     let frames = raw.len();
     println!(
         "frames: {frames}, frame_len = {} ns",

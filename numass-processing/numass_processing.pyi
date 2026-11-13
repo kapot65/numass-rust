@@ -29,6 +29,7 @@ __all__ = [
     "ProcessedFrame",
     "ProcessedPoint",
     "SkipOption",
+    "TimestampParams",
     "Waveforms",
     "apply_frame",
     "apply_waveforms",
@@ -329,30 +330,24 @@ class PreprocessParams:
     Упорядоченный список шагов waveform → waveform плюс общая настройка точки.
     """
     @property
-    def repair_timestamps(self) -> builtins.bool:
+    def timestamps(self) -> TimestampParams:
         r"""
-        Ремонт таймстампов точки до waveform extraction.
-        
-        Это не waveform-шаг: место фиксировано до bad-block detection
-        и [`extract_waveforms`]. Полный контракт — [`crate::prepare::prepare_point`].
+        Нормализация таймстампов точки до waveform extraction.
         """
-    @repair_timestamps.setter
-    def repair_timestamps(self, value: builtins.bool) -> None:
+    @timestamps.setter
+    def timestamps(self, value: TimestampParams) -> None:
         r"""
-        Ремонт таймстампов точки до waveform extraction.
-        
-        Это не waveform-шаг: место фиксировано до bad-block detection
-        и [`extract_waveforms`]. Полный контракт — [`crate::prepare::prepare_point`].
+        Нормализация таймстампов точки до waveform extraction.
         """
     @property
     def steps(self) -> builtins.list[PreprocessStep]: ...
     @steps.setter
     def steps(self, value: typing.Sequence[PreprocessStep]) -> None: ...
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
-    def __new__(cls, steps: typing.Sequence[PreprocessStep] = ..., repair_timestamps: builtins.bool = True) -> PreprocessParams:
+    def __new__(cls, steps: typing.Sequence[PreprocessStep] = ..., timestamps: TimestampParams = ...) -> PreprocessParams:
         r"""
-        Цепочка шагов и ремонт таймстампов точки. Без аргументов —
-        [`PreprocessParams::default`] (`average`, ремонт включён).
+        Цепочка шагов и таймстамп-настройки точки. Без аргументов —
+        [`PreprocessParams::default`] (`average`, correct + repair включены).
         """
     @classmethod
     def empty(cls) -> PreprocessParams:
@@ -490,9 +485,64 @@ class ProcessedPoint:
         """
 
 @typing.final
+class TimestampParams:
+    r"""
+    Что делать с таймстампами кадров до waveform extraction.
+    
+    Это не waveform-шаг: место фиксировано до bad-block detection
+    и [`extract_waveforms`]. Полный контракт — [`crate::prepare::prepare_point`].
+    """
+    @property
+    def correct(self) -> builtins.bool:
+        r"""
+        Вычесть известную константу из таймстампов `correct_frame_time`.
+        
+        Работает без метаданных и применяется ровно один раз.
+        """
+    @correct.setter
+    def correct(self, value: builtins.bool) -> None:
+        r"""
+        Вычесть известную константу из таймстампов `correct_frame_time`.
+        
+        Работает без метаданных и применяется ровно один раз.
+        """
+    @property
+    def repair(self) -> builtins.bool:
+        r"""
+        Разложить сегменты с неизвестным сдвигом по общей шкале точки.
+        
+        Требует acquisition-метаданные; невосстановимые кадры удаляются.
+        """
+    @repair.setter
+    def repair(self, value: builtins.bool) -> None:
+        r"""
+        Разложить сегменты с неизвестным сдвигом по общей шкале точки.
+        
+        Требует acquisition-метаданные; невосстановимые кадры удаляются.
+        """
+    @property
+    def drop_duplicates(self) -> builtins.bool:
+        r"""
+        Дубли `(channel, timestamp)` удалять, а не отклонять точку.
+        
+        По умолчанию дубликат — ошибка данных: одинаковое время у разных
+        каналов нормально, а два кадра одного канала после нормализации нет.
+        """
+    @drop_duplicates.setter
+    def drop_duplicates(self, value: builtins.bool) -> None:
+        r"""
+        Дубли `(channel, timestamp)` удалять, а не отклонять точку.
+        
+        По умолчанию дубликат — ошибка данных: одинаковое время у разных
+        каналов нормально, а два кадра одного канала после нормализации нет.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __new__(cls, correct: builtins.bool = True, repair: builtins.bool = True, drop_duplicates: builtins.bool = False) -> TimestampParams: ...
+
+@typing.final
 class Waveforms:
     r"""
-    Кадры точки без копии отсчётов. Время кадра — ключ, как в `extract_waveforms`.
+    Кадры точки без копии отсчётов. Ключ — время кадра с известной поправкой.
     """
     def __getitem__(self, time: builtins.int) -> Frame:
         r"""

@@ -17,7 +17,7 @@ use pyo3_polars::PyDataFrame;
 
 use crate::error::{LoadPointError, NumassError};
 use crate::postprocess::{MergeChannelRule, PostProcessParams, PostProcessStep};
-use crate::preprocess::PreprocessParams;
+use crate::preprocess::{PreprocessParams, TimestampParams};
 use crate::process::{Algorithm, HWResetParams, HistParams, ProcessParams};
 
 /// Ошибка пайплайна/загрузки → исключение Python (не паника, не BaseException).
@@ -71,6 +71,7 @@ fn numass_processing(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_class::<Baseline>()?;
     m.add_class::<PreprocessStep>()?;
+    m.add_class::<TimestampParams>()?;
     m.add_class::<PreprocessParams>()?;
     m.add_class::<SkipOption>()?;
     m.add_class::<HWResetParams>()?;
@@ -107,19 +108,34 @@ fn numass_processing(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 #[cfg_attr(feature = "stubgen", pyo3_stub_gen::derive::gen_stub_pymethods)]
 #[pymethods]
+impl TimestampParams {
+    #[new]
+    #[pyo3(signature = (
+        correct = TimestampParams::default().correct,
+        repair = TimestampParams::default().repair,
+        drop_duplicates = TimestampParams::default().drop_duplicates,
+    ))]
+    fn new(correct: bool, repair: bool, drop_duplicates: bool) -> Self {
+        Self {
+            correct,
+            repair,
+            drop_duplicates,
+        }
+    }
+}
+
+#[cfg_attr(feature = "stubgen", pyo3_stub_gen::derive::gen_stub_pymethods)]
+#[pymethods]
 impl PreprocessParams {
-    /// Цепочка шагов и ремонт таймстампов точки. Без аргументов —
-    /// [`PreprocessParams::default`] (`average`, ремонт включён).
+    /// Цепочка шагов и таймстамп-настройки точки. Без аргументов —
+    /// [`PreprocessParams::default`] (`average`, correct + repair включены).
     #[new]
     #[pyo3(signature = (
         steps = PreprocessParams::default().steps,
-        repair_timestamps = PreprocessParams::default().repair_timestamps,
+        timestamps = PreprocessParams::default().timestamps,
     ))]
-    fn new(steps: Vec<crate::preprocess::PreprocessStep>, repair_timestamps: bool) -> Self {
-        Self {
-            repair_timestamps,
-            steps,
-        }
+    fn new(steps: Vec<crate::preprocess::PreprocessStep>, timestamps: TimestampParams) -> Self {
+        Self { timestamps, steps }
     }
 
     /// Пустая цепочка: кадр проходит без предобработки.
@@ -288,7 +304,7 @@ struct Point {
     inner: rsb_event::Point,
 }
 
-/// Кадры точки без копии отсчётов. Время кадра — ключ, как в `extract_waveforms`.
+/// Кадры точки без копии отсчётов. Ключ — время кадра с известной поправкой.
 #[cfg_attr(feature = "stubgen", pyo3_stub_gen::derive::gen_stub_pyclass)]
 #[pyclass(module = "numass_processing")]
 struct Waveforms {
@@ -332,7 +348,7 @@ struct FrameEvents {
 }
 
 fn frame_at(point: &rsb_event::Point, time: u64) -> Option<crate::types::NumassFrameFast<'_>> {
-    crate::preprocess::extract_waveforms(point)
+    crate::preprocess::extract_waveforms_corrected(point)
         .get(&time)
         .cloned()
 }
@@ -358,7 +374,7 @@ impl Waveforms {
     #[gen_stub(override_return_type(type_repr = "polars.DataFrame", imports = ("polars")))]
     fn to_polars(&self, py: Python<'_>) -> PyDataFrame {
         let point = self.point.borrow(py);
-        let waveforms = crate::preprocess::extract_waveforms(&point.inner);
+        let waveforms = crate::preprocess::extract_waveforms_corrected(&point.inner);
         polars_table(crate::to_polars::ToPolars::to_polars(&waveforms))
     }
 }
@@ -472,7 +488,7 @@ fn apply_waveforms(
     steps: Vec<crate::preprocess::PreprocessStep>,
 ) -> PyResult<ProcessedPoint> {
     let point = waveforms.point.borrow(py);
-    let fast = crate::preprocess::extract_waveforms(&point.inner);
+    let fast = crate::preprocess::extract_waveforms_corrected(&point.inner);
     Ok(ProcessedPoint {
         inner: crate::preprocess::apply_waveforms(&fast, &steps).map_err(pipeline_error)?,
     })
@@ -520,7 +536,7 @@ fn extract_processed(
         parse_json_dict::<numass::NumassMeta>(py, meta.bind(py))?;
     }
     let point = waveforms.point.borrow(py);
-    let raw = crate::preprocess::extract_waveforms(&point.inner);
+    let raw = crate::preprocess::extract_waveforms_corrected(&point.inner);
     Ok(NumassEvents {
         inner: crate::process::extract_processed(&processed.inner, &raw, &process)
             .map_err(pipeline_error)?,

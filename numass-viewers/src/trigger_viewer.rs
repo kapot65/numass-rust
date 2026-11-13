@@ -10,6 +10,7 @@ use numass_processing::{
     histogram::PointHistogram,
     numass::{NumassMeta, Reply, protos::rsb_event},
     prepare::{PreparedPoint, prepare_point},
+    preprocess::TimestampParams,
     preprocess::{CUTOFF_BIN_SIZE, PreprocessParams, StaticPointParams},
     storage::{load_meta, load_point},
     types::{Time, millisecond, nanosecond, nanoseconds, second, time_ns},
@@ -24,7 +25,7 @@ use wasm_bindgen_futures::spawn_local as spawn;
 
 pub struct TriggerViewer {
     filepath: PathBuf,
-    /// Для этого вьювера важна только настройка `repair_timestamps`:
+    /// Для этого вьювера важны только настройки `timestamps`:
     /// waveform-шаги здесь не применяются.
     preprocess: PreprocessParams,
     meta: Arc<Mutex<Option<NumassMeta>>>,
@@ -62,7 +63,7 @@ impl TriggerViewer {
         viewer
     }
 
-    /// Перечитывает точку с текущей настройкой `repair_timestamps`.
+    /// Перечитывает точку с текущими настройками `timestamps`.
     fn reload(&mut self) {
         *self.meta.lock() = None;
         *self.point.lock() = None;
@@ -72,7 +73,7 @@ impl TriggerViewer {
         *self.error.lock() = None;
 
         let filepath = self.filepath.clone();
-        let repair = self.preprocess.repair_timestamps;
+        let timestamps = self.preprocess.timestamps;
         let bin_size = Time::new::<millisecond>(self.bin_size as f64);
 
         let meta = Arc::clone(&self.meta);
@@ -92,7 +93,7 @@ impl TriggerViewer {
         spawn(async move {
             load_trigger_view(
                 &filepath,
-                repair,
+                timestamps,
                 bin_size,
                 generation,
                 meta,
@@ -111,7 +112,7 @@ impl TriggerViewer {
 #[allow(clippy::too_many_arguments)]
 async fn load_trigger_view(
     filepath: &Path,
-    repair: bool,
+    timestamps: TimestampParams,
     bin_size: Time,
     generation: u64,
     meta_slot: Arc<Mutex<Option<NumassMeta>>>,
@@ -122,7 +123,7 @@ async fn load_trigger_view(
     error_slot: Arc<Mutex<Option<String>>>,
     counter: Arc<Mutex<u64>>,
 ) {
-    let loaded = load_trigger_data(filepath, repair, bin_size).await;
+    let loaded = load_trigger_data(filepath, timestamps, bin_size).await;
 
     // Держим счётчик на время записи: новая перезагрузка не должна
     // подменить состояние между проверкой и записью.
@@ -152,7 +153,7 @@ type LoadedTriggerView = (
 
 async fn load_trigger_data(
     filepath: &Path,
-    repair: bool,
+    timestamps: TimestampParams,
     bin_size: Time,
 ) -> Result<LoadedTriggerView, String> {
     // Err меты (файл исчез, битый заголовок) — в банер ошибки, как и load_point.
@@ -161,13 +162,14 @@ async fn load_trigger_data(
 
     // Ремонт таймстампов — один раз на точку, до построения плотности
     // и bad-block detection.
-    let prepared = prepare_point(meta.as_ref(), point, repair).map_err(|err| err.to_string())?;
+    let prepared =
+        prepare_point(meta.as_ref(), point, timestamps).map_err(|err| err.to_string())?;
 
     // Без acquisition-меты статические параметры неизвестны; ремонт при
     // этом уже выключен пользователем явно.
     let static_params = if matches!(&meta, Some(NumassMeta::Reply(Reply::AcquirePoint { .. }))) {
         Some(
-            StaticPointParams::from_point(meta.clone(), &prepared.point)
+            StaticPointParams::from_prepared_point(meta.clone(), &prepared.point)
                 .map_err(|err| err.to_string())?,
         )
     } else {
@@ -245,10 +247,9 @@ impl eframe::App for TriggerViewer {
             }
             ui.separator();
 
-            if ui
-                .checkbox(&mut self.preprocess.repair_timestamps, "repair timestamps")
-                .changed()
-            {
+            let timestamps = self.preprocess.timestamps.input_compact(ui);
+            if timestamps != self.preprocess.timestamps {
+                self.preprocess.timestamps = timestamps;
                 self.reload();
             }
 

@@ -8,7 +8,8 @@ use dataforge::DFMessage;
 use numass_processing::{
     numass::{self, protos::rsb_event::Point},
     preprocess::{
-        PreprocessParams, apply_waveforms, extract_waveforms, histogram_peaks, samples_histogram,
+        PreprocessParams, apply_waveforms, extract_waveforms_corrected, histogram_peaks,
+        samples_histogram,
     },
 };
 use plotly::{
@@ -47,7 +48,7 @@ async fn main() {
 
                     let point = Point::parse_from_bytes(&data).unwrap();
 
-                    let waveforms = extract_waveforms(&point);
+                    let waveforms = extract_waveforms_corrected(&point);
                     let filtered =
                         apply_waveforms(&waveforms, &PreprocessParams::trapezoid_fir().steps)
                             .expect("preprocess");

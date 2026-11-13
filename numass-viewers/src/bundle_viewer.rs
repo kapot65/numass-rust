@@ -54,12 +54,12 @@ async fn point_to_chunks(
     limit: Time,
 ) -> Result<ChunkedData<Chunk>, NumassError> {
     let limit_ns = time_ns(limit);
-    let prepared = prepare_point(meta.as_ref(), point, preprocess.repair_timestamps)?;
+    let prepared = prepare_point(meta.as_ref(), point, preprocess.timestamps)?;
     let stats = prepared.stats.clone();
 
     // Тело `extract_events` с разносом: скриптовый шаг — через `worker`
     // (wasm: отдельный worker-модуль; native: прямой вызов), остальное — локально.
-    let meta_params = StaticPointParams::from_point(meta, &prepared.point)?;
+    let meta_params = StaticPointParams::from_prepared_point(meta, &prepared.point)?;
     let raw = extract_waveforms(&prepared.point);
     let processed =
         crate::worker::apply_waveforms_with(&raw, &preprocess.steps, Some(&meta_params)).await?;

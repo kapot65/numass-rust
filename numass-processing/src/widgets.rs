@@ -8,7 +8,7 @@ use crate::{
     preprocess::{
         AVERAGE_SCRIPT, Baseline, CHECK_BIN_SIZE, CHECK_HV_THRESHOLD, CUTOFF_BIN_SIZE, FIR_CENTER,
         FIR_LEFT, FIR_RIGHT, HEAD_BINS, POINT_BASELINE_MAX, POINT_BASELINE_MIN,
-        POINT_BASELINE_STEP, PreprocessParams, PreprocessStep,
+        POINT_BASELINE_STEP, PreprocessParams, PreprocessStep, TimestampParams,
     },
     process::{
         Algorithm, FIRSTPEAK_DEFAULT, HWResetParams, LIKHOVID_DEFAULT, LONGDIFF_DEFAULT,
@@ -564,18 +564,64 @@ fn step_list<T>(
     save_step_ids(ui.ctx(), ids_id, ids);
 }
 
-impl UserInput for PreprocessParams {
+impl TimestampParams {
+    /// Компактный ряд опций для отдельного вьювера: три чекбокса в строку,
+    /// пояснения — в hover. Params-панель использует полный [`UserInput`].
+    pub fn input_compact(&self, ui: &mut egui::Ui) -> Self {
+        let mut params = *self;
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut params.correct, "correct")
+                .on_hover_text(
+                    "Subtract the known constant from timestamps of the affected detector sessions.",
+                );
+            ui.checkbox(&mut params.repair, "repair").on_hover_text(
+                "Put segments with unknown shifts back on the point timeline using acquisition metadata.",
+            );
+            ui.checkbox(&mut params.drop_duplicates, "drop duplicates")
+                .on_hover_text(
+                    "Keep the first frame when two frames of one channel share a timestamp instead of rejecting the point.",
+                );
+        });
+        params
+    }
+}
+
+impl UserInput for TimestampParams {
     fn input(&self, ui: &mut egui::Ui, _: &egui::Context) -> Self {
+        let mut params = *self;
+
+        ui.checkbox(&mut params.correct, "correct known offset");
+        step_details(
+            ui,
+            "Subtract the known constant from timestamps of the affected detector sessions. \
+             Applied once, before extraction; needs no metadata.",
+        );
+
+        ui.checkbox(&mut params.repair, "repair broken segments");
+        step_details(
+            ui,
+            "Put segments with unknown shifts back on the point timeline using acquisition \
+             metadata. Unrecoverable frames are dropped.",
+        );
+
+        ui.checkbox(&mut params.drop_duplicates, "drop duplicate frames");
+        step_details(
+            ui,
+            "When two frames of one channel share a timestamp, keep the first and drop the \
+             rest instead of rejecting the point. Dropped duplicates are counted in the label.",
+        );
+
+        params
+    }
+}
+
+impl UserInput for PreprocessParams {
+    fn input(&self, ui: &mut egui::Ui, ctx: &egui::Context) -> Self {
         let mut steps = self.steps.clone();
-        let mut repair_timestamps = self.repair_timestamps;
+        let mut timestamps = self.timestamps;
 
         block(ui, "Preprocess", |ui| {
-            ui.checkbox(&mut repair_timestamps, "repair timestamps");
-            step_details(
-                ui,
-                "Put broken frame timestamps on the point timeline before waveform steps. \
-                 Needs acquisition metadata; turn it off for files without metadata.",
-            );
+            timestamps = timestamps.input(ui, ctx);
             ui.separator();
 
             step_list(
@@ -589,10 +635,7 @@ impl UserInput for PreprocessParams {
             );
         });
 
-        PreprocessParams {
-            repair_timestamps,
-            steps,
-        }
+        PreprocessParams { timestamps, steps }
     }
 }
 impl UserInput for ProcessParams {

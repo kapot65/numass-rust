@@ -10,7 +10,7 @@
 //! - [`correct_frame_time`] — известная константа, применяется всегда и ровно
 //!   один раз;
 //! - [`repair_frame_times`] — сегментный ремонт по acquisition time,
-//!   включается настройкой [`PreprocessParams::repair_timestamps`](crate::preprocess::PreprocessParams::repair_timestamps).
+//!   включается настройкой [`TimestampParams::repair`](crate::preprocess::TimestampParams::repair).
 
 use std::collections::BTreeSet;
 
@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     error::NumassError,
+    preprocess::TimestampParams,
     types::{Time, nanoseconds, second},
     utils::{correct_frame_time, format_time, repair_frame_times, timestamps_bound},
 };
@@ -36,13 +37,16 @@ pub struct RepairStats {
     pub shifts_ns: Vec<u64>,
     /// Сколько кадров удалено из-за невосстановимого времени.
     pub dropped: usize,
+    /// Сколько дубликатов `(channel, timestamp)` удалено
+    /// при `timestamp.drop_duplicates`.
+    pub duplicates: usize,
 }
 
 impl RepairStats {
     /// Ничего не ремонтировалось и не удалялось.
     #[must_use]
     pub fn is_clean(&self) -> bool {
-        self.repaired == 0 && self.dropped == 0
+        self.repaired == 0 && self.dropped == 0 && self.duplicates == 0
     }
 
     /// Короткая сводка для подписи у графика; `None`, если ничего не ломалось.
@@ -82,6 +86,13 @@ impl RepairStats {
             parts.push(format!("{} dropped", noun_phrase(self.dropped, noun)));
         }
 
+        if self.duplicates > 0 {
+            parts.push(format!(
+                "{} dropped",
+                noun_phrase(self.duplicates, "duplicate frame")
+            ));
+        }
+
         (!parts.is_empty()).then(|| parts.join(", "))
     }
 }
@@ -98,7 +109,7 @@ fn noun_phrase(count: usize, noun: &str) -> String {
 /// Точка с нормализованными таймстампами кадров.
 #[derive(Clone, Debug)]
 pub struct PreparedPoint {
-    /// Точка, готовая к `StaticPointParams::from_point` и extraction.
+    /// Точка, готовая к `StaticPointParams::from_prepared_point` и extraction.
     pub point: rsb_event::Point,
     /// Что пришлось поправить и сколько кадров потеряно.
     pub stats: RepairStats,
@@ -106,22 +117,27 @@ pub struct PreparedPoint {
 
 /// Нормализует таймстампы кадров точки до waveform extraction.
 ///
-/// 1. Применяет [`correct_frame_time`] ровно один раз к каждому кадру.
-/// 2. Если `repair` — сегментный [`repair_frame_times`] по acquisition time
-///    из метаданных; шкала отсчитывается от самого раннего кадра.
+/// 1. Применяет [`correct_frame_time`] ровно один раз, если
+///    [`TimestampParams::correct`].
+/// 2. Если [`TimestampParams::repair`] — сегментный [`repair_frame_times`]
+///    по acquisition time из метаданных; шкала отсчитывается от самого
+///    раннего кадра.
 /// 3. Удаляет кадры с невосстановимым временем.
 /// 4. Проверяет уникальность `(channel, timestamp)`: одинаковое время
 ///    у разных каналов — нормальный общий триггер, а два кадра одного канала
-///    после ремонта — ошибка данных.
+///    после нормализации — ошибка данных. С
+///    [`TimestampParams::drop_duplicates`] первый кадр остаётся, остальные
+///    удаляются и считаются в [`RepairStats::duplicates`].
 ///
 /// `repair = false` не требует метаданных: точка остаётся на своей шкале
-/// (кроме известной константы). Это режим просмотра файлов без метаданных.
+/// (с известной константой, если включён `correct`). Это режим просмотра
+/// файлов без метаданных.
 pub fn prepare_point(
     meta: Option<&NumassMeta>,
     mut point: rsb_event::Point,
-    repair: bool,
+    timestamps: TimestampParams,
 ) -> Result<PreparedPoint, NumassError> {
-    let bound = if repair {
+    let bound = if timestamps.repair {
         Some(timestamps_bound(acquisition_time(meta)?))
     } else {
         None
@@ -133,7 +149,11 @@ pub fn prepare_point(
     for channel in &point.channels {
         for block in &channel.blocks {
             for frame in &block.frames {
-                times.push(correct_frame_time(frame.time));
+                times.push(if timestamps.correct {
+                    correct_frame_time(frame.time)
+                } else {
+                    frame.time
+                });
             }
         }
     }
@@ -149,41 +169,40 @@ pub fn prepare_point(
         None => times.into_iter().map(Some).collect(),
     };
 
+    let stage = if timestamps.repair {
+        "repair timestamps"
+    } else {
+        "point timestamps"
+    };
+
     let mut idx = 0;
+    let mut seen = BTreeSet::new();
     for channel in &mut point.channels {
         for block in &mut channel.blocks {
             let frames = std::mem::take(&mut block.frames);
             let mut kept = Vec::with_capacity(frames.len());
             for mut frame in frames {
-                match times[idx] {
-                    Some(time) => {
-                        frame.time = time;
-                        kept.push(frame);
-                    }
-                    None => stats.dropped += 1,
-                }
+                let time = times[idx];
                 idx += 1;
-            }
-            block.frames = kept;
-        }
-    }
 
-    let stage = if repair {
-        "repair timestamps"
-    } else {
-        "point timestamps"
-    };
-    let mut seen = BTreeSet::new();
-    for channel in &point.channels {
-        for block in &channel.blocks {
-            for frame in &block.frames {
-                if !seen.insert((channel.id, frame.time)) {
+                let Some(time) = time else {
+                    stats.dropped += 1;
+                    continue;
+                };
+                frame.time = time;
+
+                if seen.insert((channel.id, time)) {
+                    kept.push(frame);
+                } else if timestamps.drop_duplicates {
+                    stats.duplicates += 1;
+                } else {
                     return Err(NumassError::data(format!(
-                        "{stage}: channel {} has two frames with timestamp {} ns",
-                        channel.id, frame.time
+                        "{stage}: channel {} has two frames with timestamp {time} ns",
+                        channel.id
                     )));
                 }
             }
+            block.frames = kept;
         }
     }
 
@@ -207,7 +226,7 @@ pub fn chunk_index(time: u64, limit_ns: u64) -> Result<usize, NumassError> {
         return Err(NumassError::data(format!(
             "point timestamp {time} ns does not fit the view timeline \
              ({MAX_VIEW_CHUNKS} chunks of {limit_ns} ns); \
-             turn repair timestamps on to put broken frames back on the timeline"
+             turn repair on to put broken frames back on the timeline"
         )));
     }
     Ok(chunk as usize)
@@ -224,7 +243,7 @@ fn acquisition_time(meta: Option<&NumassMeta>) -> Result<Time, NumassError> {
         )),
         None => Err(NumassError::data(
             "repair timestamps: point metadata is missing acquisition time; \
-             turn repair timestamps off to inspect the point without metadata",
+             turn repair off to inspect the point without metadata",
         )),
     }
 }
@@ -233,6 +252,7 @@ fn acquisition_time(meta: Option<&NumassMeta>) -> Result<Time, NumassError> {
 mod tests {
     use super::{RepairStats, chunk_index, prepare_point};
     use crate::error::NumassError;
+    use crate::preprocess::TimestampParams;
     use numass::{NumassMeta, Reply, ReplyStatus, protos::rsb_event};
 
     const SHIFT: u64 = 0xffff_fff9_03da_0000;
@@ -301,7 +321,7 @@ mod tests {
         let prepared = prepare_point(
             Some(&meta(1.0)),
             point_with_channels(&[&[0, 100, 200], &[5_000_000_000, 5_000_000_150]]),
-            true,
+            TimestampParams::default(),
         )
         .unwrap();
 
@@ -316,6 +336,7 @@ mod tests {
                 repaired: 2,
                 shifts_ns: vec![4_999_999_800],
                 dropped: 0,
+                duplicates: 0,
             }
         );
     }
@@ -325,7 +346,10 @@ mod tests {
         let prepared = prepare_point(
             Some(&meta(10.0)),
             point(&[0, SHIFT + 500, SHIFT + 1_000]),
-            false,
+            TimestampParams {
+                repair: false,
+                ..TimestampParams::default()
+            },
         )
         .unwrap();
 
@@ -338,7 +362,7 @@ mod tests {
         let prepared = prepare_point(
             Some(&meta(1.0)),
             point_with_channels(&[&[0], &[5_000_000_000, 7_000_000_000, 8_500_000_000]]),
-            true,
+            TimestampParams::default(),
         )
         .unwrap();
 
@@ -348,12 +372,9 @@ mod tests {
 
     #[test]
     fn repair_requires_metadata() {
-        let err = prepare_point(None, point(&[0]), true).unwrap_err();
+        let err = prepare_point(None, point(&[0]), TimestampParams::default()).unwrap_err();
         assert!(matches!(err, NumassError::Data(_)));
-        assert!(
-            err.to_string().contains("turn repair timestamps off"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("turn repair off"), "{err}");
     }
 
     #[test]
@@ -364,7 +385,7 @@ mod tests {
                 description: "boom".to_owned(),
             })),
             point(&[0]),
-            true,
+            TimestampParams::default(),
         )
         .unwrap_err();
         assert!(err.to_string().contains("not an acquired point"), "{err}");
@@ -372,7 +393,15 @@ mod tests {
 
     #[test]
     fn repair_can_be_disabled_without_metadata() {
-        let prepared = prepare_point(None, point(&[0, 1_000]), false).unwrap();
+        let prepared = prepare_point(
+            None,
+            point(&[0, 1_000]),
+            TimestampParams {
+                repair: false,
+                ..TimestampParams::default()
+            },
+        )
+        .unwrap();
         assert_eq!(times_of(&prepared.point)[0], [0, 1_000]);
     }
 
@@ -381,7 +410,7 @@ mod tests {
         let prepared = prepare_point(
             Some(&meta(1.0)),
             point_with_channels(&[&[0, 100], &[0, 100]]),
-            true,
+            TimestampParams::default(),
         )
         .unwrap();
         assert_eq!(times_of(&prepared.point).len(), 2);
@@ -389,9 +418,66 @@ mod tests {
 
     #[test]
     fn duplicate_channel_timestamp_is_a_data_error() {
-        let err = prepare_point(None, point(&[0, 0]), false).unwrap_err();
+        let err = prepare_point(
+            None,
+            point(&[0, 0]),
+            TimestampParams {
+                repair: false,
+                ..TimestampParams::default()
+            },
+        )
+        .unwrap_err();
         assert!(matches!(err, NumassError::Data(_)));
         assert!(err.to_string().contains("two frames"), "{err}");
+    }
+
+    /// `correct = false` оставляет известную константу в точке.
+    #[test]
+    fn correction_can_be_disabled() {
+        let prepared = prepare_point(
+            None,
+            point(&[0, SHIFT + 500]),
+            TimestampParams {
+                correct: false,
+                repair: false,
+                drop_duplicates: false,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(times_of(&prepared.point)[0], [0, SHIFT + 500]);
+        assert!(prepared.stats.is_clean());
+    }
+
+    /// Дубликаты можно не отклонять, а удалять: первый кадр остаётся.
+    #[test]
+    fn duplicate_frames_can_be_dropped_instead_of_rejected() {
+        let prepared = prepare_point(
+            None,
+            point(&[0, 0]),
+            TimestampParams {
+                repair: false,
+                drop_duplicates: true,
+                ..TimestampParams::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(times_of(&prepared.point)[0], [0]);
+        assert_eq!(prepared.stats.duplicates, 1);
+        assert_eq!(prepared.stats.dropped, 0);
+    }
+
+    #[test]
+    fn label_reports_duplicate_frames() {
+        let stats = RepairStats {
+            duplicates: 2,
+            ..RepairStats::default()
+        };
+        assert_eq!(
+            stats.label("frame").as_deref(),
+            Some("2 duplicate frames dropped")
+        );
     }
 
     #[test]
@@ -415,6 +501,7 @@ mod tests {
             repaired: 3,
             shifts_ns: vec![2_500_000_000],
             dropped: 1,
+            duplicates: 0,
         };
 
         assert_eq!(
@@ -429,6 +516,7 @@ mod tests {
             repaired: 1,
             shifts_ns: vec![1_000],
             dropped: 0,
+            duplicates: 0,
         };
 
         assert_eq!(
@@ -443,6 +531,7 @@ mod tests {
             repaired: 6,
             shifts_ns: vec![1_000_000, 8_000_000],
             dropped: 0,
+            duplicates: 0,
         };
 
         assert_eq!(

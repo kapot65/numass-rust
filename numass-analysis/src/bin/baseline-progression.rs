@@ -15,7 +15,7 @@ use unzip_n::unzip_n;
 unzip_n!(2);
 
 use numass_processing::{
-    histogram::PointHistogram, preprocess::extract_waveforms, storage::load_point,
+    histogram::PointHistogram, preprocess::extract_waveforms_corrected, storage::load_point,
 };
 
 #[tokio::main]
@@ -90,7 +90,7 @@ async fn main() {
 
                 let mut hist = PointHistogram::new_step(-5.0..120.0, 0.5);
 
-                let waveforms = extract_waveforms(&point);
+                let waveforms = extract_waveforms_corrected(&point);
 
                 let left = 6;
                 let center = 15;

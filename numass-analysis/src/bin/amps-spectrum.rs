@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use numass_processing::{
     preprocess::{
         POINT_BASELINE_MAX, POINT_BASELINE_MIN, POINT_BASELINE_STEP, PreprocessParams,
-        apply_waveforms, extract_waveforms, samples_histogram,
+        apply_waveforms, extract_waveforms_corrected, samples_histogram,
     },
     storage::load_point,
 };
@@ -18,7 +18,7 @@ async fn main() {
     let path = "/data-fast/numass-server/2024_11/Tritium_3/set_1/p196(20s)(HV1=10000)";
     // no-GUI: битая точка — паника.
     let point = load_point(&PathBuf::from(path)).await.expect("load point");
-    let waveforms = extract_waveforms(&point);
+    let waveforms = extract_waveforms_corrected(&point);
     let filtered =
         apply_waveforms(&waveforms, &PreprocessParams::trapezoid_fir().steps).expect("preprocess");
     let amps = samples_histogram(

@@ -299,9 +299,8 @@ pub fn extract_events(
 ) -> Result<(NumassEvents, StaticPointParams), NumassError> {
     // Время кадров нормализуется до того, как точка разложена по ключам:
     // после `extract_waveforms` карта `raw` и `processed` уже нельзя перекинуть.
-    let prepared =
-        crate::prepare::prepare_point(meta.as_ref(), point, preprocess.repair_timestamps)?;
-    let meta_params = StaticPointParams::from_point(meta, &prepared.point)?;
+    let prepared = crate::prepare::prepare_point(meta.as_ref(), point, preprocess.timestamps)?;
+    let meta_params = StaticPointParams::from_prepared_point(meta, &prepared.point)?;
     let raw = extract_waveforms(&prepared.point);
     let processed = apply_waveforms_with(&raw, &preprocess.steps, Some(&meta_params))?;
     let events = extract_processed(&processed, &raw, process)?;
