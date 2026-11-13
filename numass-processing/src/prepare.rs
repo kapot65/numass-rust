@@ -7,11 +7,12 @@
 //! между загрузкой точки и [`StaticPointParams::from_point`](crate::preprocess::StaticPointParams::from_point).
 //!
 //! Два алгоритма:
-//! - [`correct_frame_time`] — известная константа: применяется внутри
-//!   [`repair_frame_times`] после underflow-проверки, ровно один раз;
-//! - [`repair_frame_times`] — три фазы: сначала точное восстановление
-//!   underflow (вычитание acquisition time по модулю 2^64), затем известная
-//!   константа (если `correct`), затем сегментный ремонт.
+//! - [`correct_frame_time`] — известная константа 2024_03; это тот же
+//!   модулярный сдвиг, что underflow, поэтому в конвейере она участвует
+//!   как fallback-кандидат внутри [`repair_frame_times`];
+//! - [`repair_frame_times`] — точная модель «из времени вычли длительность
+//!   по модулю 2^64» (кандидаты: acquisition time, затем известная константа)
+//!   и сегментный ремонт оставшегося.
 //!   Включается настройкой [`TimestampParams::repair`](crate::preprocess::TimestampParams::repair).
 
 use std::collections::BTreeSet;
@@ -133,9 +134,9 @@ pub struct PreparedPoint {
 /// 1. Если выключен, точка остаётся сырой; `correct` и `drop_duplicates`
 ///    не действуют. Дубликаты всё равно отклоняются: silent overwrite
 ///    в extraction запрещён.
-/// 2. Если включён — [`repair_frame_times`] по acquisition time: сначала
-///    underflow-модель (вычитание acquisition time по модулю 2^64), затем
-///    [`correct_frame_time`] (если `correct`), затем сегментный ремонт.
+/// 2. Если включён — [`repair_frame_times`] по acquisition time: точная
+///    модель модулярного сдвига (кандидаты: acquisition time, затем известная
+///    константа 2024_03 при `correct`), затем сегментный ремонт оставшихся.
 ///    Шкала отсчитывается от самого раннего кадра. Без metadata — ошибка.
 /// 3. Удаляет кадры с невосстановимым временем.
 /// 4. Проверяет уникальность `(channel, timestamp)`: одинаковое время
