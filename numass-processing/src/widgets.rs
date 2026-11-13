@@ -413,10 +413,11 @@ struct StepAction {
     move_down: bool,
 }
 
-/// Одна компактная строка списка шагов: `↑ ↓ title · summary x`.
+/// Одна компактная строка списка шагов: `⏶ ⏷ title · summary x`.
 ///
 /// Details свёрнуты по умолчанию; тело выполняется только в открытом
-/// состоянии. `↑`/`↓` отключены на границах списка.
+/// состоянии. `⏶`/`⏷` отключены на границах списка. Это глифы из
+/// egui-шрифтов; обычные `↑`/`↓` в них отсутствуют и рисуются квадратами.
 fn step_row(
     ui: &mut egui::Ui,
     id: egui::Id,
@@ -434,13 +435,15 @@ fn step_row(
             .show_header(ui, |ui| {
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(can_move_up, egui::Button::new("↑").small())
+                        .add_enabled(can_move_up, egui::Button::new("⏶").small())
+                        .on_hover_text("move up")
                         .clicked()
                     {
                         action.move_up = true;
                     }
                     if ui
-                        .add_enabled(can_move_down, egui::Button::new("↓").small())
+                        .add_enabled(can_move_down, egui::Button::new("⏷").small())
+                        .on_hover_text("move down")
                         .clicked()
                     {
                         action.move_down = true;
