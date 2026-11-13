@@ -127,7 +127,10 @@ fn main() {
             })
         }
 
-        Some(ViewerMode::Waveforms { filepath }) => {
+        Some(ViewerMode::Waveforms {
+            filepath,
+            preprocess,
+        }) => {
             set_title(filepath.to_str().unwrap());
 
             spawn_local(async move {
@@ -138,7 +141,7 @@ fn main() {
                         Box::new(|ctx| {
                             install_image_loaders(&ctx.egui_ctx);
                             Ok(Box::new(point_viewer::PointViewer::init_with_point(
-                                filepath,
+                                filepath, preprocess,
                             )))
                         }),
                     )
@@ -177,7 +180,10 @@ fn main() {
             })
         }
 
-        Some(ViewerMode::Triggers { filepath }) => {
+        Some(ViewerMode::Triggers {
+            filepath,
+            preprocess,
+        }) => {
             set_title(filepath.to_str().unwrap());
 
             spawn_local(async move {
@@ -188,7 +194,7 @@ fn main() {
                         Box::new(|ctx| {
                             install_image_loaders(&ctx.egui_ctx);
                             Ok(Box::new(trigger_viewer::TriggerViewer::init_with_point(
-                                filepath,
+                                filepath, preprocess,
                             )))
                         }),
                     )

@@ -1177,6 +1177,8 @@ impl eframe::App for DataViewerApp {
                     {
                         tokio::process::Command::new("point-viewer")
                             .arg(filepath)
+                            .arg("--preprocess")
+                            .arg(serde_json::to_string(&self.processing_params.preprocess).unwrap())
                             .spawn()
                             .unwrap();
                     }
@@ -1184,6 +1186,7 @@ impl eframe::App for DataViewerApp {
                     {
                         let search = ViewerMode::Waveforms {
                             filepath: PathBuf::from(filepath),
+                            preprocess: self.processing_params.preprocess.clone(),
                         }
                         .to_query_string();
                         window()
@@ -1218,6 +1221,8 @@ impl eframe::App for DataViewerApp {
                     {
                         tokio::process::Command::new("trigger-viewer")
                             .arg(filepath)
+                            .arg("--preprocess")
+                            .arg(serde_json::to_string(&self.processing_params.preprocess).unwrap())
                             .spawn()
                             .unwrap();
                     }
@@ -1225,6 +1230,7 @@ impl eframe::App for DataViewerApp {
                     {
                         let search = ViewerMode::Triggers {
                             filepath: PathBuf::from(filepath),
+                            preprocess: self.processing_params.preprocess.clone(),
                         }
                         .to_query_string();
                         window()

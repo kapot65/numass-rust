@@ -20,7 +20,11 @@ async fn main() {
     #[derive(Parser, Debug)]
     #[clap(author, version, about, long_about = None)]
     struct Opt {
+        /// point file location
         filepath: Option<std::path::PathBuf>,
+        /// preprocess params serialized to json
+        #[clap(long)]
+        preprocess: Option<String>,
     }
 
     let args = Opt::parse();
@@ -33,7 +37,15 @@ async fn main() {
     eframe::run_native(
         std::fs::canonicalize(&filepath).unwrap().to_str().unwrap(),
         native_options,
-        Box::new(|_ctx| Ok(Box::new(PointViewer::init_with_point(filepath)))),
+        Box::new(|_ctx| {
+            let preprocess = if let Some(preprocess) = args.preprocess {
+                serde_json::from_str(&preprocess).expect("cant parse preprocess param")
+            } else {
+                numass_processing::preprocess::PreprocessParams::default()
+            };
+
+            Ok(Box::new(PointViewer::init_with_point(filepath, preprocess)))
+        }),
     )
     .unwrap();
 }

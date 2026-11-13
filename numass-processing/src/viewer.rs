@@ -78,6 +78,8 @@ pub enum ViewerMode {
     },
     Waveforms {
         filepath: PathBuf,
+        #[serde(default)]
+        preprocess: PreprocessParams,
     },
     Bundles {
         filepath: PathBuf,
@@ -88,6 +90,8 @@ pub enum ViewerMode {
     },
     Triggers {
         filepath: PathBuf,
+        #[serde(default)]
+        preprocess: PreprocessParams,
     },
 }
 
@@ -157,6 +161,7 @@ mod tests {
             },
             ViewerMode::Waveforms {
                 filepath: PathBuf::from("p4(30s)(HV1=18300)"),
+                preprocess: PreprocessParams::default(),
             },
             ViewerMode::Bundles {
                 filepath: PathBuf::from("p4(30s)(HV1=18300)"),
@@ -166,6 +171,7 @@ mod tests {
             },
             ViewerMode::Triggers {
                 filepath: PathBuf::from("p4(30s)(HV1=18300)"),
+                preprocess: PreprocessParams::default(),
             },
         ];
 

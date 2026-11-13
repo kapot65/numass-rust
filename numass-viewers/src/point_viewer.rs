@@ -1,4 +1,7 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use crate::ChunkedData;
 use egui::{Visuals, mutex::Mutex};
@@ -7,6 +10,7 @@ use numass_processing::{
     error::NumassError,
     numass::{NumassMeta, protos::rsb_event},
     prepare::{chunk_index, prepare_point},
+    preprocess::PreprocessParams,
     storage::{load_meta, load_point},
     types::{ProcessedWaveform, RawWaveform, Time, millisecond, nanoseconds, time_ns},
     utils::{EguiLine, color_for_index, format_time, waveform_hover_label},
@@ -28,26 +32,33 @@ enum AppState {
 type Chunk = Vec<(u8, Time, ProcessedWaveform)>;
 
 pub struct PointViewer {
+    filepath: PathBuf,
+    /// Для waveform-вьювера важна только настройка `repair_timestamps`:
+    /// waveform-шаги здесь не применяются.
+    preprocess: PreprocessParams,
     data: Arc<Mutex<Option<ChunkedData<Chunk>>>>,
     current_chunk: usize,
     state: Arc<Mutex<AppState>>,
-    /// Ошибка загрузки/парсинга точки: показывается вместо spinner (не паника).
+    /// Ошибка загрузки/парсинга/подготовки точки: показывается вместо spinner.
     error: Arc<Mutex<Option<String>>>,
+    /// Номер загрузки: ответ устаревшей перезагрузки не перезаписывает новую.
+    generation: Arc<Mutex<u64>>,
 }
 
 /// Раскладывает подготовленные кадры по чанкам длиной `limit`.
 ///
 /// Время кадров уже нормализовано [`prepare_point`]: известная поправка
 /// и сегментный ремонт применяются один раз на точку, а не в каждом вьювере.
-/// Без acquisition-метаданных ремонт невозможен — точка показывается на своей
-/// шкале (это режим просмотра сырых файлов).
+/// С `repair = false` метаданные не нужны: точка остаётся на своей шкале
+/// (режим просмотра сырых файлов), а мусор отсекает [`chunk_index`].
 fn point_to_chunks(
     meta: Option<&NumassMeta>,
     point: rsb_event::Point,
     limit: Time,
+    repair: bool,
 ) -> Result<ChunkedData<Chunk>, NumassError> {
     let limit_ns = time_ns(limit);
-    let prepared = prepare_point(meta, point, meta.is_some())?;
+    let prepared = prepare_point(meta, point, repair)?;
 
     let mut chunks = vec![vec![]];
 
@@ -93,48 +104,62 @@ fn next_non_empty_chunk(chunks: &[Chunk], current: usize) -> usize {
 }
 
 impl PointViewer {
-    pub fn init_with_point(filepath: PathBuf) -> Self {
-        let viewer = PointViewer {
+    pub fn init_with_point(filepath: PathBuf, preprocess: PreprocessParams) -> Self {
+        let mut viewer = PointViewer {
+            filepath,
+            preprocess,
             data: Arc::new(Mutex::new(None)),
             current_chunk: 0,
             state: Arc::new(Mutex::new(AppState::Initializing)),
             error: Arc::new(Mutex::new(None)),
+            generation: Arc::new(Mutex::new(0)),
         };
-
-        let data = Arc::clone(&viewer.data);
-        let state = Arc::clone(&viewer.state);
-        let error = Arc::clone(&viewer.error);
-
-        spawn(async move {
-            match load_point(&filepath).await {
-                Ok(point) => {
-                    // Err меты (файл исчез, битый заголовок) — не паника: та же ошибка в банер.
-                    let meta = match load_meta(&filepath).await {
-                        Ok(meta) => meta,
-                        Err(err) => {
-                            *error.lock() = Some(err.to_string());
-                            *state.lock() = AppState::FirstLoad;
-                            return;
-                        }
-                    };
-                    // Без метаданных ремонт невозможен — шкала точки как есть;
-                    // мусорный таймстамп отсекает `chunk_index`.
-                    match point_to_chunks(meta.as_ref(), point, Time::new::<millisecond>(1.0)) {
-                        Ok(chunked) => *data.lock() = Some(chunked),
-                        Err(err) => *error.lock() = Some(err.to_string()),
-                    }
-                    *state.lock() = AppState::FirstLoad;
-                }
-                // Битый файл — не паника: вьюер показывает ошибку вместо данных.
-                Err(err) => {
-                    *error.lock() = Some(err.to_string());
-                    *state.lock() = AppState::FirstLoad;
-                }
-            }
-        });
-
+        viewer.reload();
         viewer
     }
+
+    /// Перечитывает точку с текущей настройкой `repair_timestamps`.
+    fn reload(&mut self) {
+        *self.data.lock() = None;
+        *self.error.lock() = None;
+        self.current_chunk = 0;
+        *self.state.lock() = AppState::Initializing;
+
+        let generation = {
+            let mut counter = self.generation.lock();
+            *counter += 1;
+            *counter
+        };
+
+        let filepath = self.filepath.clone();
+        let repair = self.preprocess.repair_timestamps;
+        let data = Arc::clone(&self.data);
+        let state = Arc::clone(&self.state);
+        let error = Arc::clone(&self.error);
+        let counter = Arc::clone(&self.generation);
+
+        spawn(async move {
+            let chunked = load_point_and_chunks(&filepath, repair).await;
+            // Более новая перезагрузка уже стартовала: этот ответ устарел.
+            if *counter.lock() != generation {
+                return;
+            }
+            match chunked {
+                Ok(chunked) => *data.lock() = Some(chunked),
+                Err(err) => *error.lock() = Some(err.to_string()),
+            }
+            *state.lock() = AppState::FirstLoad;
+        });
+    }
+}
+
+async fn load_point_and_chunks(
+    filepath: &Path,
+    repair: bool,
+) -> Result<ChunkedData<Chunk>, NumassError> {
+    let point = load_point(filepath).await?;
+    let meta = load_meta(filepath).await?;
+    point_to_chunks(meta.as_ref(), point, Time::new::<millisecond>(1.0), repair)
 }
 
 impl eframe::App for PointViewer {
@@ -142,6 +167,19 @@ impl eframe::App for PointViewer {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         ctx.set_visuals(Visuals::dark());
+
+        // Настройка видна и при ошибке подготовки: ею же выключается ремонт
+        // для файлов без метаданных.
+        egui::Panel::top("controls").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(&mut self.preprocess.repair_timestamps, "repair timestamps")
+                    .changed()
+                {
+                    self.reload();
+                }
+            });
+        });
 
         let state = self.state.lock().clone();
 
@@ -327,7 +365,8 @@ mod tests {
             // неизвестная — «ремонтируется», кадр рисуем
             &[GARBAGE_TIME],
         ]);
-        let data = point_to_chunks(meta().as_ref(), point, Time::new::<millisecond>(1.0)).unwrap();
+        let data =
+            point_to_chunks(meta().as_ref(), point, Time::new::<millisecond>(1.0), true).unwrap();
 
         // все 4 кадра нарисованы; сломанный встал сразу за валидной шкалой
         assert_eq!(data.chunks.len(), 3);
@@ -347,7 +386,8 @@ mod tests {
             &[GARBAGE_TIME, GARBAGE_TIME + 500_000],
             &[GARBAGE_TIME_2, GARBAGE_TIME_2 + 500_000],
         ]);
-        let data = point_to_chunks(meta().as_ref(), point, Time::new::<millisecond>(1.0)).unwrap();
+        let data =
+            point_to_chunks(meta().as_ref(), point, Time::new::<millisecond>(1.0), true).unwrap();
 
         // оба сегмента сбоя нарисованы, каждый — за концом предыдущей шкалы
         assert_eq!(data.chunks.len(), 3);
@@ -373,7 +413,8 @@ mod tests {
                 GARBAGE_TIME + 40_000_000_000,
             ],
         ]);
-        let data = point_to_chunks(meta().as_ref(), point, Time::new::<millisecond>(1.0)).unwrap();
+        let data =
+            point_to_chunks(meta().as_ref(), point, Time::new::<millisecond>(1.0), true).unwrap();
 
         assert_eq!(data.stats.dropped, 1);
         assert_eq!(data.stats.repaired, 2);
@@ -393,6 +434,7 @@ mod tests {
                 GARBAGE_TIME + 1_500_000,
             ]),
             Time::new::<millisecond>(1.0),
+            true,
         )
         .unwrap();
 
@@ -410,12 +452,47 @@ mod tests {
             meta().as_ref(),
             rsb_event::Point::default(),
             Time::new::<millisecond>(1.0),
+            true,
         )
         .unwrap();
 
         assert_eq!(data.chunks.len(), 1);
         assert!(data.chunks[0].is_empty());
         assert_eq!(data.stats.dropped, 0);
+    }
+
+    /// Явный opt-out: без метаданных ремонт не нужен, шкала как есть.
+    #[test]
+    fn repair_off_does_not_need_metadata() {
+        let data = point_to_chunks(
+            None,
+            point_with_times(&[0, 8]),
+            Time::new::<millisecond>(1.0),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(data.chunks.len(), 1);
+        assert_eq!(data.stats.dropped, 0);
+        assert_eq!(data.stats.label("frame"), None);
+    }
+
+    /// Включённый ремонт без метаданных — ошибка данных, а не silent skip.
+    #[test]
+    fn repair_on_without_metadata_is_a_data_error() {
+        let err = point_to_chunks(
+            None,
+            point_with_times(&[0]),
+            Time::new::<millisecond>(1.0),
+            true,
+        )
+        .err()
+        .expect("metadata are required");
+
+        assert!(
+            err.to_string().contains("turn repair timestamps off"),
+            "{err}"
+        );
     }
 
     /// Чанк с одним кадром, если `non_empty`, иначе пустой.

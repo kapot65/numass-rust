@@ -1,4 +1,7 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use crate::RepairStats;
 use egui::{Color32, Visuals, mutex::Mutex};
@@ -6,8 +9,8 @@ use egui_plot::{GridMark, Legend, VLine};
 use numass_processing::{
     histogram::PointHistogram,
     numass::{NumassMeta, Reply, protos::rsb_event},
-    prepare::prepare_point,
-    preprocess::{CUTOFF_BIN_SIZE, StaticPointParams},
+    prepare::{PreparedPoint, prepare_point},
+    preprocess::{CUTOFF_BIN_SIZE, PreprocessParams, StaticPointParams},
     storage::{load_meta, load_point},
     types::{Time, millisecond, nanosecond, nanoseconds, second, time_ns},
     utils::{format_time, plot_hover_label},
@@ -20,23 +23,31 @@ use tokio::spawn;
 use wasm_bindgen_futures::spawn_local as spawn;
 
 pub struct TriggerViewer {
+    filepath: PathBuf,
+    /// Для этого вьювера важна только настройка `repair_timestamps`:
+    /// waveform-шаги здесь не применяются.
+    preprocess: PreprocessParams,
     meta: Arc<Mutex<Option<NumassMeta>>>,
     point: Arc<Mutex<Option<rsb_event::Point>>>,
     trigger_density: Arc<Mutex<Option<PointHistogram>>>,
     stats: Arc<Mutex<RepairStats>>,
     static_params: Arc<Mutex<Option<StaticPointParams>>>,
-    /// Ошибка загрузки/парсинга точки или неподходящей меты: показывается
+    /// Ошибка загрузки/парсинга точки или подготовки: показывается
     /// вместо spinner, вьюер не падает.
     error: Arc<Mutex<Option<String>>>,
 
     /// bin size in ms
     bin_size: u64,
     per_channel: bool,
+    /// Номер загрузки: ответ устаревшей перезагрузки не перезаписывает новую.
+    generation: Arc<Mutex<u64>>,
 }
 
 impl TriggerViewer {
-    pub fn init_with_point(filepath: PathBuf) -> Self {
-        let viewer = TriggerViewer {
+    pub fn init_with_point(filepath: PathBuf, preprocess: PreprocessParams) -> Self {
+        let mut viewer = TriggerViewer {
+            filepath,
+            preprocess,
             meta: Arc::new(Mutex::new(None)),
             point: Arc::new(Mutex::new(None)),
             stats: Arc::new(Mutex::new(RepairStats::default())),
@@ -45,120 +56,167 @@ impl TriggerViewer {
             error: Arc::new(Mutex::new(None)),
             bin_size: 10,
             per_channel: false,
+            generation: Arc::new(Mutex::new(0)),
         };
-
-        let meta = Arc::clone(&viewer.meta);
-        let point = Arc::clone(&viewer.point);
-        let trigger_density = Arc::clone(&viewer.trigger_density);
-        let stats = Arc::clone(&viewer.stats);
-        let static_params = Arc::clone(&viewer.static_params);
-        let error = Arc::clone(&viewer.error);
-        let limit_ms = viewer.bin_size;
-
-        spawn(async move {
-            // Err меты (файл исчез, битый заголовок) — в банер ошибки, как и load_point.
-            let meta_local = match load_meta(&filepath).await {
-                Ok(meta_local) => meta_local,
-                Err(err) => {
-                    *error.lock() = Some(err.to_string());
-                    return;
-                }
-            };
-            meta.lock().clone_from(&meta_local);
-
-            match load_point(&filepath).await {
-                Err(err) => {
-                    // Битый файл — не паника: вьюер показывает ошибку вместо данных.
-                    *error.lock() = Some(err.to_string());
-                    return;
-                }
-                Ok(point_local) => {
-                    // Ремонт таймстампов — один раз на точку, до построения
-                    // плотности и bad-block detection.
-                    let prepared = match prepare_point(meta_local.as_ref(), point_local, true) {
-                        Ok(prepared) => prepared,
-                        Err(err) => {
-                            *error.lock() = Some(err.to_string());
-                            return;
-                        }
-                    };
-
-                    // TODO: optimize to prevent double processing of point data
-                    let static_params_local =
-                        match StaticPointParams::from_point(meta_local.clone(), &prepared.point) {
-                            Ok(params) => params,
-                            Err(err) => {
-                                *error.lock() = Some(err.to_string());
-                                return;
-                            }
-                        };
-                    *static_params.lock() = Some(static_params_local);
-                    *stats.lock() = prepared.stats;
-
-                    *point.lock() = Some(prepared.point);
-                }
-            }
-
-            if let Some(NumassMeta::Reply(Reply::AcquirePoint {
-                acquisition_time, ..
-            })) = meta_local
-            {
-                TriggerViewer::calc_density(
-                    point,
-                    trigger_density,
-                    Time::new::<millisecond>(limit_ms as f64),
-                    Time::new::<second>(f64::from(acquisition_time)),
-                )
-                .await;
-            } else {
-                *error.lock() = Some("point metadata is not an acquired point".to_owned());
-            }
-        });
-
+        viewer.reload();
         viewer
     }
 
-    /// Calculates the density of triggers over time.
-    ///
-    /// Точка уже подготовлена [`prepare_point`]: её времена нормализованы
-    /// и сегменты сбоя стоят на своей шкале. Ось растягивается до конца
-    /// подготовленной шкалы, чтобы поправленные триггеры были видны.
-    ///
-    /// # Arguments
-    /// * `bin_size` - A size of each time bin.
-    /// * `acquisition_time` - Total acquisition time.
-    ///
-    async fn calc_density(
-        point: Arc<Mutex<Option<rsb_event::Point>>>,
-        trigger_density: Arc<Mutex<Option<PointHistogram>>>,
-        bin_size: Time,
-        acquisition_time: Time,
-    ) {
-        if let Some(point) = point.lock().as_ref() {
-            let max_time = point
-                .channels
-                .iter()
-                .flat_map(|channel| channel.blocks.iter())
-                .flat_map(|block| block.frames.iter())
-                .map(|frame| frame.time)
-                .max()
-                .unwrap_or(0);
-            let range_end = max_time.max(time_ns(acquisition_time)) + 1; // add() не считает значение точно на границе
-            let mut trigger_density_local = PointHistogram::new_step(
-                0.0..range_end as f32,
-                bin_size.get::<nanosecond>() as f32,
-            );
+    /// Перечитывает точку с текущей настройкой `repair_timestamps`.
+    fn reload(&mut self) {
+        *self.meta.lock() = None;
+        *self.point.lock() = None;
+        *self.static_params.lock() = None;
+        *self.trigger_density.lock() = None;
+        *self.stats.lock() = RepairStats::default();
+        *self.error.lock() = None;
 
-            for channel in &point.channels {
-                for block in &channel.blocks {
-                    for frame in &block.frames {
-                        trigger_density_local.add(channel.id as u8, frame.time as f32);
-                    }
-                }
-            }
+        let filepath = self.filepath.clone();
+        let repair = self.preprocess.repair_timestamps;
+        let bin_size = Time::new::<millisecond>(self.bin_size as f64);
 
-            *trigger_density.lock() = Some(trigger_density_local);
+        let meta = Arc::clone(&self.meta);
+        let point = Arc::clone(&self.point);
+        let trigger_density = Arc::clone(&self.trigger_density);
+        let stats = Arc::clone(&self.stats);
+        let static_params = Arc::clone(&self.static_params);
+        let error = Arc::clone(&self.error);
+        let counter = Arc::clone(&self.generation);
+
+        let generation = {
+            let mut generation = self.generation.lock();
+            *generation += 1;
+            *generation
+        };
+
+        spawn(async move {
+            load_trigger_view(
+                &filepath,
+                repair,
+                bin_size,
+                generation,
+                meta,
+                point,
+                trigger_density,
+                stats,
+                static_params,
+                error,
+                counter,
+            )
+            .await;
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn load_trigger_view(
+    filepath: &Path,
+    repair: bool,
+    bin_size: Time,
+    generation: u64,
+    meta_slot: Arc<Mutex<Option<NumassMeta>>>,
+    point_slot: Arc<Mutex<Option<rsb_event::Point>>>,
+    density_slot: Arc<Mutex<Option<PointHistogram>>>,
+    stats_slot: Arc<Mutex<RepairStats>>,
+    params_slot: Arc<Mutex<Option<StaticPointParams>>>,
+    error_slot: Arc<Mutex<Option<String>>>,
+    counter: Arc<Mutex<u64>>,
+) {
+    let loaded = load_trigger_data(filepath, repair, bin_size).await;
+
+    // Держим счётчик на время записи: новая перезагрузка не должна
+    // подменить состояние между проверкой и записью.
+    let counter = counter.lock();
+    if *counter != generation {
+        return;
+    }
+
+    match loaded {
+        Ok((meta, prepared, static_params, density)) => {
+            *meta_slot.lock() = meta;
+            *params_slot.lock() = static_params;
+            *stats_slot.lock() = prepared.stats;
+            *density_slot.lock() = Some(density);
+            *point_slot.lock() = Some(prepared.point);
         }
+        Err(message) => *error_slot.lock() = Some(message),
+    }
+}
+
+type LoadedTriggerView = (
+    Option<NumassMeta>,
+    PreparedPoint,
+    Option<StaticPointParams>,
+    PointHistogram,
+);
+
+async fn load_trigger_data(
+    filepath: &Path,
+    repair: bool,
+    bin_size: Time,
+) -> Result<LoadedTriggerView, String> {
+    // Err меты (файл исчез, битый заголовок) — в банер ошибки, как и load_point.
+    let meta = load_meta(filepath).await.map_err(|err| err.to_string())?;
+    let point = load_point(filepath).await.map_err(|err| err.to_string())?;
+
+    // Ремонт таймстампов — один раз на точку, до построения плотности
+    // и bad-block detection.
+    let prepared = prepare_point(meta.as_ref(), point, repair).map_err(|err| err.to_string())?;
+
+    // Без acquisition-меты статические параметры неизвестны; ремонт при
+    // этом уже выключен пользователем явно.
+    let static_params = if matches!(&meta, Some(NumassMeta::Reply(Reply::AcquirePoint { .. }))) {
+        Some(
+            StaticPointParams::from_point(meta.clone(), &prepared.point)
+                .map_err(|err| err.to_string())?,
+        )
+    } else {
+        None
+    };
+
+    let density = density_for(&prepared.point, bin_size, acquisition_ns(&meta));
+
+    Ok((meta, prepared, static_params, density))
+}
+
+/// Плотность триггеров по времени уже подготовленной точки.
+///
+/// Ось растягивается до конца подготовленной шкалы (и acquisition time,
+/// если она известна), чтобы поправленные триггеры были видны.
+fn density_for(
+    point: &rsb_event::Point,
+    bin_size: Time,
+    acquisition_ns: Option<u64>,
+) -> PointHistogram {
+    let mut range_end = acquisition_ns.unwrap_or(0);
+    for channel in &point.channels {
+        for block in &channel.blocks {
+            for frame in &block.frames {
+                range_end = range_end.max(frame.time);
+            }
+        }
+    }
+    let range_end = range_end + 1; // add() не считает значение точно на границе
+    let mut density =
+        PointHistogram::new_step(0.0..range_end as f32, bin_size.get::<nanosecond>() as f32);
+
+    for channel in &point.channels {
+        for block in &channel.blocks {
+            for frame in &block.frames {
+                density.add(channel.id as u8, frame.time as f32);
+            }
+        }
+    }
+
+    density
+}
+
+fn acquisition_ns(meta: &Option<NumassMeta>) -> Option<u64> {
+    match meta {
+        Some(NumassMeta::Reply(Reply::AcquirePoint {
+            acquisition_time, ..
+        })) => Some(time_ns(Time::new::<second>(f64::from(*acquisition_time)))),
+        _ => None,
     }
 }
 
@@ -176,33 +234,23 @@ impl eframe::App for TriggerViewer {
             ui.add(egui::Slider::new(&mut self.bin_size, 1..=1_000).text("bin size (ms)"));
             ui.checkbox(&mut self.per_channel, "show each channel");
             if ui.button("apply").clicked() {
-                *self.trigger_density.lock() = None;
-
-                let point = Arc::clone(&self.point);
-                let trigger_density = Arc::clone(&self.trigger_density);
-                let error = Arc::clone(&self.error);
-                let limit_ms = self.bin_size;
-
-                let meta = self.meta.lock().clone();
-                spawn(async move {
-                    if let Some(NumassMeta::Reply(Reply::AcquirePoint {
-                        acquisition_time, ..
-                    })) = meta
-                    {
-                        *error.lock() = None;
-                        TriggerViewer::calc_density(
-                            point,
-                            trigger_density,
-                            Time::new::<millisecond>(limit_ms as f64),
-                            Time::new::<second>(f64::from(acquisition_time)),
-                        )
-                        .await;
-                    } else {
-                        *error.lock() = Some("point metadata is not an acquired point".to_owned());
-                    }
-                });
+                let acquisition = acquisition_ns(&self.meta.lock());
+                let bin_size = Time::new::<millisecond>(self.bin_size as f64);
+                let density = self
+                    .point
+                    .lock()
+                    .as_ref()
+                    .map(|point| density_for(point, bin_size, acquisition));
+                *self.trigger_density.lock() = density;
             }
             ui.separator();
+
+            if ui
+                .checkbox(&mut self.preprocess.repair_timestamps, "repair timestamps")
+                .changed()
+            {
+                self.reload();
+            }
 
             if let Some(NumassMeta::Reply(Reply::AcquirePoint {
                 acquisition_time, ..
