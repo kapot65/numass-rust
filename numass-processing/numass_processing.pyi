@@ -14,14 +14,15 @@ import polars
 __all__ = [
     "Algorithm",
     "Baseline",
-    "ChannelIgnore",
     "Frame",
     "FrameEvents",
     "HWResetParams",
     "HistParams",
+    "MergeChannelRule",
     "NumassEvents",
     "Point",
     "PostProcessParams",
+    "PostProcessStep",
     "PreprocessParams",
     "PreprocessStep",
     "ProcessParams",
@@ -162,42 +163,6 @@ class Baseline:
     
 
 @typing.final
-class ChannelIgnore:
-    r"""
-    Игнорируемые каналы (1–7, нумерация как на детекторе).
-    """
-    @property
-    def ch1(self) -> builtins.bool: ...
-    @ch1.setter
-    def ch1(self, value: builtins.bool) -> None: ...
-    @property
-    def ch2(self) -> builtins.bool: ...
-    @ch2.setter
-    def ch2(self, value: builtins.bool) -> None: ...
-    @property
-    def ch3(self) -> builtins.bool: ...
-    @ch3.setter
-    def ch3(self, value: builtins.bool) -> None: ...
-    @property
-    def ch4(self) -> builtins.bool: ...
-    @ch4.setter
-    def ch4(self, value: builtins.bool) -> None: ...
-    @property
-    def ch5(self) -> builtins.bool: ...
-    @ch5.setter
-    def ch5(self, value: builtins.bool) -> None: ...
-    @property
-    def ch6(self) -> builtins.bool: ...
-    @ch6.setter
-    def ch6(self, value: builtins.bool) -> None: ...
-    @property
-    def ch7(self) -> builtins.bool: ...
-    @ch7.setter
-    def ch7(self, value: builtins.bool) -> None: ...
-    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
-    def __new__(cls, ch1: builtins.bool = False, ch2: builtins.bool = False, ch3: builtins.bool = False, ch4: builtins.bool = False, ch5: builtins.bool = False, ch6: builtins.bool = False, ch7: builtins.bool = False) -> ChannelIgnore: ...
-
-@typing.final
 class Frame:
     r"""
     Один кадр точки. Отсчёты остаются в [`Point`].
@@ -273,65 +238,90 @@ class Point:
 @typing.final
 class PostProcessParams:
     r"""
-    Postprocessing params.
+    Ordered postprocessing steps. An empty list is a no-op.
     """
     @property
-    def cut_bad_blocks(self) -> builtins.bool:
-        r"""
-        remove events inside [bad_blocks](crate::preprocess::StaticPointParams::bad_blocks) timestamps
-        """
-    @cut_bad_blocks.setter
-    def cut_bad_blocks(self, value: builtins.bool) -> None:
-        r"""
-        remove events inside [bad_blocks](crate::preprocess::StaticPointParams::bad_blocks) timestamps
-        """
-    @property
-    def merge_frames(self) -> builtins.int | None:
-        r"""
-        Порог слияния соседних кадров: если расстояние между кадрами меньше
-        (в наносекундах), их события объединяются в один кадр.
-        
-        Тип — целое число, а не [`Time`](crate::types::Time): поле уходит в
-        pyo3-биндинги и query-string REST без изменений wire-формата.
-        """
-    @merge_frames.setter
-    def merge_frames(self, value: builtins.int | None) -> None:
-        r"""
-        Порог слияния соседних кадров: если расстояние между кадрами меньше
-        (в наносекундах), их события объединяются в один кадр.
-        
-        Тип — целое число, а не [`Time`](crate::types::Time): поле уходит в
-        pyo3-биндинги и query-string REST без изменений wire-формата.
-        """
-    @property
-    def merge_splits_first(self) -> builtins.bool: ...
-    @merge_splits_first.setter
-    def merge_splits_first(self, value: builtins.bool) -> None: ...
-    @property
-    def merge_close_events(self) -> builtins.bool: ...
-    @merge_close_events.setter
-    def merge_close_events(self, value: builtins.bool) -> None: ...
-    @property
-    def ignore_borders(self) -> builtins.bool: ...
-    @ignore_borders.setter
-    def ignore_borders(self, value: builtins.bool) -> None: ...
-    @property
-    def ignore_channels(self) -> ChannelIgnore:
-        r"""
-        ignore channels with index in this array set to true. Default is false for all channels.
-        """
-    @ignore_channels.setter
-    def ignore_channels(self, value: ChannelIgnore) -> None:
-        r"""
-        ignore channels with index in this array set to true. Default is false for all channels.
-        """
+    def steps(self) -> builtins.list[PostProcessStep]: ...
+    @steps.setter
+    def steps(self, value: typing.Sequence[PostProcessStep]) -> None: ...
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
-    def __new__(cls, cut_bad_blocks: builtins.bool = False, merge_frames: builtins.int | None = None, merge_splits_first: builtins.bool = False, merge_close_events: builtins.bool = False, ignore_borders: builtins.bool = False, ignore_channels: ChannelIgnore = ...) -> PostProcessParams: ...
+    def __new__(cls, steps: typing.Sequence[PostProcessStep] = []) -> PostProcessParams:
+        r"""
+        Упорядоченная цепь шагов. Без аргументов — пустая цепь (no-op).
+        """
     @classmethod
     def from_json(cls, text: builtins.str) -> PostProcessParams:
         r"""
         JSON этой структуры. Ошибка serde приходит в Python как есть.
         """
+
+class PostProcessStep:
+    r"""
+    One ordered postprocessing step.
+    
+    Data-less variants are empty structs: PyO3 does not accept a unit variant
+    in a complex enum. In JSON they are objects, e.g. `{"DropBadBlocks":{}}`.
+    """
+    @typing.final
+    class GroupByTime(PostProcessStep):
+        r"""
+        Regroup records by effective event time.
+        
+        A record joins the current group when its distance from the previous
+        record is strictly below `max_gap_ns`. Chaining may make a group longer
+        than the gap. Amplitude are not summed.
+        """
+        __match_args__ = ("max_gap_ns",)
+        @property
+        def max_gap_ns(self) -> builtins.int: ...
+        def __new__(cls, max_gap_ns: builtins.int) -> PostProcessStep.GroupByTime: ...
+    
+    @typing.final
+    class DropBadBlocks(PostProcessStep):
+        r"""
+        Drop groups assigned to blocks marked bad during preprocessing.
+        """
+        __match_args__ = ()
+        def __new__(cls) -> PostProcessStep.DropBadBlocks: ...
+    
+    @typing.final
+    class DropChannels(PostProcessStep):
+        r"""
+        Drop `Event` records of the listed zero-based channels.
+        """
+        __match_args__ = ("channels",)
+        @property
+        def channels(self) -> builtins.list[builtins.int]: ...
+        def __new__(cls, channels: typing.Sequence[builtins.int]) -> PostProcessStep.DropChannels: ...
+    
+    @typing.final
+    class SuppressBelowAmplitude(PostProcessStep):
+        r"""
+        Drop `Event` records with amplitude below `threshold`.
+        """
+        __match_args__ = ("threshold",)
+        @property
+        def threshold(self) -> builtins.float: ...
+        def __new__(cls, threshold: builtins.float) -> PostProcessStep.SuppressBelowAmplitude: ...
+    
+    @typing.final
+    class LegacySplitMerge(PostProcessStep):
+        r"""
+        Old-detector split merge around channel 6 (internal channel 5).
+        """
+        __match_args__ = ()
+        def __new__(cls) -> PostProcessStep.LegacySplitMerge: ...
+    
+    @typing.final
+    class MergeEvents(PostProcessStep):
+        r"""
+        Sum eligible events within each group.
+        """
+        __match_args__ = ("channel_rule",)
+        @property
+        def channel_rule(self) -> MergeChannelRule: ...
+        def __new__(cls, channel_rule: MergeChannelRule) -> PostProcessStep.MergeEvents: ...
+    
 
 @typing.final
 class PreprocessParams:
@@ -513,6 +503,21 @@ class Waveforms:
         Односторонняя таблица сырых кадров: одна строка на осциллограмму канала.
         `time`, `channel`, `value` (вектор кодов АЦП).
         """
+
+@typing.final
+class MergeChannelRule(enum.Enum):
+    r"""
+    Which channel pairs [`PostProcessStep::MergeEvents`] may sum together.
+    """
+    LegacyTopology = ...
+    r"""
+    Same channel, the legacy special channel 5, or a pair from
+    [`DETECTOR_BORDERS`].
+    """
+    AllChannels = ...
+    r"""
+    Any pair of channels; replaces the old `ignore borders` flag.
+    """
 
 @typing.final
 class SkipOption(enum.Enum):

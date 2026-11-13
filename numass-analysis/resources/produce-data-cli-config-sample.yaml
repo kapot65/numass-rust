@@ -19,7 +19,9 @@ processing:
       size: 110
   convert_to_kev: true
 post_processing:
-  merge_close_events: true
+  steps:
+    - MergeEvents:
+        channel_rule: LegacyTopology
 groups:
   Tritium_3:
     1:

@@ -26,18 +26,10 @@ processing:
             size: 110
     convert_to_kev: true
 post_processing:
-    cut_bad_blocks: true
-    merge_splits_first: false
-    merge_close_events: true
-    ignore_borders: false
-    ignore_channels:
-    - false
-    - false
-    - false
-    - false
-    - false
-    - false
-    - false
+    steps:
+        - DropBadBlocks: {}
+        - MergeEvents:
+            channel_rule: LegacyTopology
 groups:
     $FILL:
         $set_n:
