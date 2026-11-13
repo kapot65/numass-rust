@@ -7,12 +7,12 @@ use numass_processing::{
     error::NumassError,
     numass::{NumassMeta, protos::rsb_event},
     postprocess::{PostProcessParams, post_process},
-    prepare::{chunk_index, prepare_point},
+    prepare::{PreparedPoint, chunk_index, prepare_point},
     preprocess::{PreprocessParams, StaticPointParams, extract_waveforms},
     process::{ProcessParams, extract_processed},
     storage::{load_meta, load_point},
     types::{FrameEvent, Time, millisecond, nanosecond, nanoseconds, time_ns},
-    utils::{color_for_index, format_time, waveform_hover_label},
+    utils::{color_for_index, format_time, timeline_bound, waveform_hover_label},
     widgets::UserInput,
 };
 
@@ -42,9 +42,11 @@ pub struct BundleViewer {
 
 /// Раскладывает события по чанкам длиной `limit`.
 ///
-/// Время кадров нормализуется [`prepare_point`] до extraction: известная
-/// поправка и сегментный ремонт применяются один раз на точку. Кадры
-/// с невосстановимым временем удаляются ремонтом и в `stats.dropped`.
+/// Время кадров нормализуется [`prepare_point`] до extraction:
+/// acquisition-сдвиг и сегментный ремонт применяются один раз на точку.
+/// Кадры с невосстановимым временем удаляются ремонтом и попадают в
+/// `stats.dropped`. Без ремонта сырые кадры за `acquisition + 1 s` тоже
+/// отбрасываются, чтобы мусорный таймстамп не раздувал чанки.
 async fn point_to_chunks(
     meta: Option<NumassMeta>,
     point: rsb_event::Point,
@@ -54,13 +56,16 @@ async fn point_to_chunks(
     limit: Time,
 ) -> Result<ChunkedData<Chunk>, NumassError> {
     let limit_ns = time_ns(limit);
-    let prepared = prepare_point(meta.as_ref(), point, preprocess.timestamps)?;
-    let stats = prepared.stats.clone();
+    let bound = (!preprocess.timestamps.repair)
+        .then(|| timeline_bound(meta.as_ref()))
+        .flatten();
+    let PreparedPoint { point, mut stats } =
+        prepare_point(meta.as_ref(), point, preprocess.timestamps)?;
 
     // Тело `extract_events` с разносом: скриптовый шаг — через `worker`
     // (wasm: отдельный worker-модуль; native: прямой вызов), остальное — локально.
-    let meta_params = StaticPointParams::from_prepared_point(meta, &prepared.point)?;
-    let raw = extract_waveforms(&prepared.point);
+    let meta_params = StaticPointParams::from_prepared_point(meta, &point)?;
+    let raw = extract_waveforms(&point);
     let processed =
         crate::worker::apply_waveforms_with(&raw, &preprocess.steps, Some(&meta_params)).await?;
     let (events, _) = post_process(
@@ -71,6 +76,11 @@ async fn point_to_chunks(
     let mut chunks = vec![vec![]];
 
     for (frame_time, timed_event) in events {
+        if bound.is_some_and(|bound| frame_time > bound) {
+            stats.dropped += 1;
+            continue;
+        }
+
         for (offset, event) in timed_event {
             if let FrameEvent::Event {
                 channel, amplitude, ..

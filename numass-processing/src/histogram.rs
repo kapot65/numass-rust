@@ -2,6 +2,12 @@ use std::{collections::BTreeMap, ops::Range};
 
 use serde::{Deserialize, Serialize};
 
+/// Верхний предел числа бинов для [`PointHistogram::new_step`].
+///
+/// Шаг задаётся физической шкалой (нс/мс), и мусорный таймстамп иначе
+/// раздувает `bins` до миллиардов. 1e6 бинов — часы при шаге 1 мс.
+pub const MAX_BINS: usize = 1_000_000;
+
 #[cfg(feature = "egui")]
 use {
     crate::utils::color_for_index,
@@ -54,7 +60,7 @@ impl PointHistogram {
 
     /// Constructor based on range + step size
     pub fn new_step(range: Range<f32>, step: f32) -> Self {
-        let bins = ((range.end - range.start).abs() / step + 1.0) as usize;
+        let bins = (((range.end - range.start).abs() / step + 1.0) as usize).min(MAX_BINS);
         PointHistogram {
             x: (0..bins)
                 .map(|idx| range.start + step * (idx as f32) + step / 2.0)
@@ -117,7 +123,11 @@ impl PointHistogram {
                 .entry(ch_num)
                 .or_insert_with(|| vec![0.0; self.bins]);
             let bin = ((amplitude - min) / self.step) as usize;
-            y[bin] += 1.0;
+            // `new_step` может урезать bins для мусорного диапазона:
+            // значения за урезанным хвостом не индексируются.
+            if bin < self.bins {
+                y[bin] += 1.0;
+            }
         }
     }
 
@@ -301,7 +311,17 @@ impl PointHistogram {
 
 #[cfg(test)]
 mod tests {
-    use super::PointHistogram;
+    use super::{MAX_BINS, PointHistogram};
+
+    /// Мусорный диапазон не должен раздувать число бинов до миллиардов,
+    /// а значения за урезанным хвостом — паниковать по индексу.
+    #[test]
+    fn new_step_caps_absurd_bin_count() {
+        let mut histogram = PointHistogram::new_step(0.0..2_000_000.0, 1.0);
+        assert_eq!(histogram.bins, MAX_BINS);
+
+        histogram.add(0, 1_500_000.0);
+    }
 
     #[test]
     fn add_includes_lower_boundary() {

@@ -9,11 +9,11 @@ use egui_plot::{GridMark, Legend};
 use numass_processing::{
     error::NumassError,
     numass::{NumassMeta, protos::rsb_event},
-    prepare::{chunk_index, prepare_point},
+    prepare::{PreparedPoint, chunk_index, prepare_point},
     preprocess::{PreprocessParams, TimestampParams},
     storage::{load_meta, load_point},
     types::{ProcessedWaveform, RawWaveform, Time, millisecond, nanoseconds, time_ns},
-    utils::{EguiLine, color_for_index, format_time, waveform_hover_label},
+    utils::{EguiLine, color_for_index, format_time, timeline_bound, waveform_hover_label},
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -47,11 +47,10 @@ pub struct PointViewer {
 
 /// Раскладывает подготовленные кадры по чанкам длиной `limit`.
 ///
-/// Время кадров уже нормализовано [`prepare_point`]: известная поправка
-/// и сегментный ремонт применяются один раз на точку, а не в каждом вьювере.
-/// С `repair = false` метаданные не нужны: точка остаётся на своей шкале
-/// (с известной константой, если включён `correct`), а мусор отсекает
-/// [`chunk_index`].
+/// Время кадров нормализует [`prepare_point`]: acquisition-сдвиг и сегментный
+/// ремонт применяются один раз на точку. С `repair = false` точка остаётся
+/// сырой: кадры за физической границей (`acquisition + 1 s`) не рисуются и
+/// попадают в `stats.dropped`, чтобы мусорный таймстамп не раздувал чанки.
 fn point_to_chunks(
     meta: Option<&NumassMeta>,
     point: rsb_event::Point,
@@ -59,13 +58,19 @@ fn point_to_chunks(
     timestamps: TimestampParams,
 ) -> Result<ChunkedData<Chunk>, NumassError> {
     let limit_ns = time_ns(limit);
-    let prepared = prepare_point(meta, point, timestamps)?;
+    let bound = (!timestamps.repair).then(|| timeline_bound(meta)).flatten();
+    let PreparedPoint { point, mut stats } = prepare_point(meta, point, timestamps)?;
 
     let mut chunks = vec![vec![]];
 
-    for channel in &prepared.point.channels {
+    for channel in &point.channels {
         for block in &channel.blocks {
             for frame in &block.frames {
+                if bound.is_some_and(|bound| frame.time > bound) {
+                    stats.dropped += 1;
+                    continue;
+                }
+
                 let chunk_num = chunk_index(frame.time, limit_ns)?;
                 while chunks.len() <= chunk_num {
                     chunks.push(vec![])
@@ -80,10 +85,7 @@ fn point_to_chunks(
         }
     }
 
-    Ok(ChunkedData {
-        chunks,
-        stats: prepared.stats,
-    })
+    Ok(ChunkedData { chunks, stats })
 }
 
 /// Ближайший непустой чанк перед `current` (не включая его).
@@ -508,6 +510,23 @@ mod tests {
         .expect("metadata are required");
 
         assert!(err.to_string().contains("turn repair off"), "{err}");
+    }
+
+    /// Без ремонта сырой мусорный таймстамп отбрасывается по физической
+    /// границе (acquisition + 1 s), а не раздувает чанки.
+    #[test]
+    fn broken_times_without_repair_are_not_allocated() {
+        let data = point_to_chunks(
+            meta().as_ref(),
+            point_with_times(&[0, GARBAGE_TIME]),
+            Time::new::<millisecond>(1.0),
+            TimestampParams::empty(),
+        )
+        .unwrap();
+
+        assert_eq!(data.chunks.len(), 1);
+        assert_eq!(data.chunks[0].len(), 1);
+        assert_eq!(data.stats.dropped, 1);
     }
 
     /// Чанк с одним кадром, если `non_empty`, иначе пустой.

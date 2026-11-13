@@ -14,7 +14,7 @@ use numass_processing::{
     preprocess::{CUTOFF_BIN_SIZE, PreprocessParams, StaticPointParams},
     storage::{load_meta, load_point},
     types::{Time, millisecond, nanosecond, nanoseconds, second, time_ns},
-    utils::{format_time, plot_hover_label},
+    utils::{format_time, plot_hover_label, timeline_bound},
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -176,7 +176,12 @@ async fn load_trigger_data(
         None
     };
 
-    let density = density_for(&prepared.point, bin_size, acquisition_ns(&meta));
+    // Без ремонта сырые таймстампы могут быть далеко за acquisition:
+    // ограничиваем физическую шкалу, чтобы не создать миллиарды бинов.
+    let bound = (!timestamps.repair)
+        .then(|| timeline_bound(meta.as_ref()))
+        .flatten();
+    let density = density_for(&prepared.point, bin_size, acquisition_ns(&meta), bound);
 
     Ok((meta, prepared, static_params, density))
 }
@@ -189,16 +194,21 @@ fn density_for(
     point: &rsb_event::Point,
     bin_size: Time,
     acquisition_ns: Option<u64>,
+    bound: Option<u64>,
 ) -> PointHistogram {
-    let mut range_end = acquisition_ns.unwrap_or(0);
+    let mut max_time = acquisition_ns.unwrap_or(0);
     for channel in &point.channels {
         for block in &channel.blocks {
             for frame in &block.frames {
-                range_end = range_end.max(frame.time);
+                max_time = max_time.max(frame.time);
             }
         }
     }
-    let range_end = range_end + 1; // add() не считает значение точно на границе
+
+    // Физическая граница: acquisition + 1 s, если ремонт выключен.
+    // Иначе доверяем подготовленным временам, а гистограмма сама
+    // ограничивает число бинов.
+    let range_end = bound.unwrap_or(max_time).min(max_time) + 1; // add() не считает значение точно на границе
     let mut density =
         PointHistogram::new_step(0.0..range_end as f32, bin_size.get::<nanosecond>() as f32);
 
@@ -238,11 +248,14 @@ impl eframe::App for TriggerViewer {
             if ui.button("apply").clicked() {
                 let acquisition = acquisition_ns(&self.meta.lock());
                 let bin_size = Time::new::<millisecond>(self.bin_size as f64);
+                let bound = (!self.preprocess.timestamps.repair)
+                    .then(|| timeline_bound(self.meta.lock().as_ref()))
+                    .flatten();
                 let density = self
                     .point
                     .lock()
                     .as_ref()
-                    .map(|point| density_for(point, bin_size, acquisition));
+                    .map(|point| density_for(point, bin_size, acquisition, bound));
                 *self.trigger_density.lock() = density;
             }
             ui.separator();

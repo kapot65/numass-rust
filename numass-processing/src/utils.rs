@@ -229,6 +229,14 @@ pub fn timestamps_bound(acquisition_time: Time) -> u64 {
     time_ns(acquisition_time + Time::new::<second>(1.0))
 }
 
+/// Физическая верхняя граница шкалы точки: acquisition time + 1 s.
+///
+/// `None`, если acquisition-метаданных нет: тогда ограничить шкалу нечем,
+/// и вызывающий обязан использовать собственный предел аллокации.
+pub fn timeline_bound(meta: Option<&NumassMeta>) -> Option<u64> {
+    acquisition_time(meta.cloned()).map(timestamps_bound)
+}
+
 /// Результат [`repair_frame_times`].
 #[derive(Debug, Default)]
 pub struct RepairedTimes {
