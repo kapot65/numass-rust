@@ -6,7 +6,6 @@ use eframe::{
     egui::{self, Ui, mutex::Mutex},
     epaint::Color32,
 };
-use egui::Visuals;
 use egui_plot::{HLine, Legend, Plot, PlotPoint, Points, VLine};
 
 use numass_processing::{
@@ -791,7 +790,7 @@ impl Default for DataViewerApp {
 impl eframe::App for DataViewerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        ctx.set_visuals(Visuals::dark());
+        crate::set_theme(&ctx);
 
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
 
@@ -912,7 +911,10 @@ impl eframe::App for DataViewerApp {
                             })
                             .collect::<Vec<_>>();
 
-                        plot_ui.points(Points::new("PPT", points).radius(3.0_f32));
+                        plot_ui.points(
+                            Points::new("PPT", points)
+                                .radius(numass_processing::print_mode::radius(3.0)),
+                        );
                     });
                 }
                 PlotMode::PPV => {
@@ -955,7 +957,10 @@ impl eframe::App for DataViewerApp {
                             })
                             .collect::<Vec<_>>();
 
-                        plot_ui.points(Points::new("PPV", points).radius(3.0_f32));
+                        plot_ui.points(
+                            Points::new("PPV", points)
+                                .radius(numass_processing::print_mode::radius(3.0)),
+                        );
 
                         if plot_ui.response().clicked()
                             && let Some(pos) = plot_ui.pointer_coordinate()
@@ -1025,14 +1030,25 @@ impl eframe::App for DataViewerApp {
                                 ..
                             } = state[current]
                         {
+                            // В print mode фон светлый — белая линия невидима.
+                            let selection_color = if numass_processing::print_mode::enabled() {
+                                Color32::BLACK
+                            } else {
+                                Color32::WHITE
+                            };
                             plot_ui.hline(
                                 HLine::new(
                                     "selection",
                                     counts as f64 / (time_ns(acquisition_time) as f64 * 1e-9),
                                 )
-                                .color(Color32::WHITE),
+                                .color(selection_color)
+                                .width(numass_processing::print_mode::width(1.0)),
                             );
-                            plot_ui.vline(VLine::new("selection", hv).color(Color32::WHITE));
+                            plot_ui.vline(
+                                VLine::new("selection", hv)
+                                    .color(selection_color)
+                                    .width(numass_processing::print_mode::width(1.0)),
+                            );
                         }
                     });
                 }
@@ -1091,6 +1107,10 @@ impl eframe::App for DataViewerApp {
                                 .arg(format!("--max={}", right_border));
                         };
 
+                        if numass_processing::print_mode::enabled() {
+                            command.arg("--printmode");
+                        }
+
                         command.spawn().unwrap();
                     }
                     #[cfg(target_arch = "wasm32")]
@@ -1133,12 +1153,14 @@ impl eframe::App for DataViewerApp {
                     let filepath = marked_point.unwrap();
                     #[cfg(not(target_arch = "wasm32"))]
                     {
-                        tokio::process::Command::new("point-viewer")
-                            .arg(filepath)
-                            .arg("--preprocess")
-                            .arg(serde_json::to_string(&self.processing_params.preprocess).unwrap())
-                            .spawn()
-                            .unwrap();
+                        let mut command = tokio::process::Command::new("trigger-viewer");
+                        command.arg(filepath).arg("--preprocess").arg(
+                            serde_json::to_string(&self.processing_params.preprocess).unwrap(),
+                        );
+                        if numass_processing::print_mode::enabled() {
+                            command.arg("--printmode");
+                        }
+                        command.spawn().unwrap();
                     }
                     #[cfg(target_arch = "wasm32")]
                     {
@@ -1177,12 +1199,14 @@ impl eframe::App for DataViewerApp {
                     let filepath = marked_point.unwrap();
                     #[cfg(not(target_arch = "wasm32"))]
                     {
-                        tokio::process::Command::new("trigger-viewer")
-                            .arg(filepath)
-                            .arg("--preprocess")
-                            .arg(serde_json::to_string(&self.processing_params.preprocess).unwrap())
-                            .spawn()
-                            .unwrap();
+                        let mut command = tokio::process::Command::new("trigger-viewer");
+                        command.arg(filepath).arg("--preprocess").arg(
+                            serde_json::to_string(&self.processing_params.preprocess).unwrap(),
+                        );
+                        if numass_processing::print_mode::enabled() {
+                            command.arg("--printmode");
+                        }
+                        command.spawn().unwrap();
                     }
                     #[cfg(target_arch = "wasm32")]
                     {
@@ -1221,7 +1245,8 @@ impl eframe::App for DataViewerApp {
                     let filepath = marked_point.unwrap();
                     #[cfg(not(target_arch = "wasm32"))]
                     {
-                        tokio::process::Command::new("bundle-viewer")
+                        let mut command = tokio::process::Command::new("bundle-viewer");
+                        command
                             .arg(filepath)
                             .arg("--preprocess")
                             .arg(serde_json::to_string(&self.processing_params.preprocess).unwrap())
@@ -1231,9 +1256,11 @@ impl eframe::App for DataViewerApp {
                             .arg(
                                 serde_json::to_string(&self.processing_params.post_process)
                                     .unwrap(),
-                            )
-                            .spawn()
-                            .unwrap();
+                            );
+                        if numass_processing::print_mode::enabled() {
+                            command.arg("--printmode");
+                        }
+                        command.spawn().unwrap();
                     }
                     #[cfg(target_arch = "wasm32")]
                     {

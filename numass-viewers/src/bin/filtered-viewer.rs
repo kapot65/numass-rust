@@ -37,6 +37,9 @@ async fn main() {
         /// postprocess params serialized to json
         #[clap(long)]
         postprocess: Option<String>,
+        /// print mode: light theme, bold text, thicker curves
+        #[clap(long = "printmode")]
+        printmode: bool,
     }
 
     let args = Opt::parse();
@@ -71,6 +74,7 @@ async fn main() {
         native_options,
         Box::new(move |ctx| {
             install_image_loaders(&ctx.egui_ctx);
+            numass_viewers::apply_print_mode(&ctx.egui_ctx, args.printmode);
             Ok(Box::new(viewer))
         }),
     )

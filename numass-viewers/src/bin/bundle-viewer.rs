@@ -30,6 +30,9 @@ async fn main() {
         /// postprocess params serialized to json
         #[clap(long)]
         postprocess: Option<String>,
+        /// print mode: light theme, bold text, thicker curves
+        #[clap(long = "printmode")]
+        printmode: bool,
     }
 
     let args = Opt::parse();
@@ -44,6 +47,7 @@ async fn main() {
         std::fs::canonicalize(&filepath).unwrap().to_str().unwrap(),
         native_options,
         Box::new(|_ctx| {
+            numass_viewers::apply_print_mode(&_ctx.egui_ctx, args.printmode);
             let process = if let Some(process) = args.process {
                 serde_json::from_str(&process).expect("cant parse algorithm param")
             } else {

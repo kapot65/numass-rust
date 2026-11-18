@@ -25,6 +25,9 @@ async fn main() {
         /// preprocess params serialized to json
         #[clap(long)]
         preprocess: Option<String>,
+        /// print mode: light theme, bold text, thicker curves
+        #[clap(long = "printmode")]
+        printmode: bool,
     }
 
     let args = Opt::parse();
@@ -38,6 +41,7 @@ async fn main() {
         std::fs::canonicalize(&filepath).unwrap().to_str().unwrap(),
         native_options,
         Box::new(|_ctx| {
+            numass_viewers::apply_print_mode(&_ctx.egui_ctx, args.printmode);
             let preprocess = if let Some(preprocess) = args.preprocess {
                 serde_json::from_str(&preprocess).expect("cant parse preprocess param")
             } else {

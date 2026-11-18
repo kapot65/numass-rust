@@ -50,6 +50,9 @@ async fn main() {
         directory: Option<PathBuf>,
         #[clap(long)]
         cache_directory: Option<String>,
+        /// print mode: light theme, bold text, thicker curves
+        #[clap(long = "printmode")]
+        printmode: bool,
     }
 
     let opt = Opt::parse();
@@ -69,6 +72,7 @@ async fn main() {
         native_options,
         Box::new(move |ctx| {
             install_image_loaders(&ctx.egui_ctx);
+            numass_viewers::apply_print_mode(&ctx.egui_ctx, opt.printmode);
             Ok(Box::new(app))
         }),
     )
@@ -613,6 +617,7 @@ impl Default for FaradeyViewerApp {
 impl eframe::App for FaradeyViewerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        numass_viewers::set_theme(&ctx);
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
 
         egui::Panel::left("left").show(ui, |ui| {
@@ -668,13 +673,16 @@ impl eframe::App for FaradeyViewerApp {
                                     .map(|&t| (t - times_millis[0]) as f64 * 1e-3)
                                     .collect::<Vec<_>>();
 
-                                plot_ui.line(Line::new(
-                                    name.to_owned(),
-                                    x.iter()
-                                        .zip(values)
-                                        .map(|(&x, y)| [x, y])
-                                        .collect::<Vec<_>>(),
-                                ));
+                                plot_ui.line(
+                                    Line::new(
+                                        name.to_owned(),
+                                        x.iter()
+                                            .zip(values)
+                                            .map(|(&x, y)| [x, y])
+                                            .collect::<Vec<_>>(),
+                                    )
+                                    .width(numass_processing::print_mode::width(1.0)),
+                                );
                             }
                         })
                     });
@@ -711,7 +719,10 @@ impl eframe::App for FaradeyViewerApp {
                             })
                             .collect::<Vec<_>>();
 
-                        plot_ui.points(Points::new("PPT", points).radius(3.0_f32));
+                        plot_ui.points(
+                            Points::new("PPT", points)
+                                .radius(numass_processing::print_mode::radius(3.0)),
+                        );
                     });
                 }
                 PlotMode::Ppv => {
@@ -738,7 +749,10 @@ impl eframe::App for FaradeyViewerApp {
                             })
                             .collect::<Vec<_>>();
 
-                        plot_ui.points(Points::new("PPV", points).radius(3.0_f32));
+                        plot_ui.points(
+                            Points::new("PPV", points)
+                                .radius(numass_processing::print_mode::radius(3.0)),
+                        );
                     });
                 }
             }

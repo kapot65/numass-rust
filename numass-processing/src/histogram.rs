@@ -247,7 +247,7 @@ impl PointHistogram {
         if let Some(color) = color {
             line = line.color(color);
         }
-        if let Some(thickness) = thickness {
+        if let Some(thickness) = crate::print_mode::thickness(thickness) {
             line = line.width(thickness);
         }
         plot_ui.line(line)
@@ -268,7 +268,7 @@ impl PointHistogram {
                 self.build_egui_hist(channel),
             )
             .color(color_for_index(*ch_num as usize));
-            if let Some(thickness) = thickness {
+            if let Some(thickness) = crate::print_mode::thickness(thickness) {
                 line = line.width(thickness);
             }
 

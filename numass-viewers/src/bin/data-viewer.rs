@@ -23,6 +23,9 @@ async fn main() -> eframe::Result<()> {
         directory: Option<PathBuf>,
         #[clap(long)]
         cache_directory: Option<String>,
+        /// print mode: light theme, bold text, thicker curves (also passed to sub-viewers)
+        #[clap(long = "printmode")]
+        printmode: bool,
     }
 
     // abort programm if any of threads panic
@@ -43,6 +46,7 @@ async fn main() -> eframe::Result<()> {
         native_options,
         Box::new(|ctx| {
             install_image_loaders(&ctx.egui_ctx);
+            numass_viewers::apply_print_mode(&ctx.egui_ctx, opt.printmode);
             let app = app::DataViewerApp::default();
             if let Some(directory) = opt.directory {
                 *app.root.try_lock().unwrap() = Some(Ok(FSRepr::new(directory)))

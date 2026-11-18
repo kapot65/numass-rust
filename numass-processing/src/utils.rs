@@ -407,7 +407,7 @@ pub trait EguiLine: Into<Vec<[f64; 2]>> {
         if let Some(color) = color {
             line = line.color(color)
         }
-        if let Some(thickness) = thickness {
+        if let Some(thickness) = crate::print_mode::thickness(thickness) {
             line = line.width(thickness)
         }
 

@@ -4,7 +4,7 @@ use std::{
 };
 
 use crate::RepairStats;
-use egui::{Color32, Visuals, mutex::Mutex};
+use egui::{Color32, mutex::Mutex};
 use egui_plot::{GridMark, Legend, VLine};
 use numass_processing::{
     histogram::PointHistogram,
@@ -236,7 +236,7 @@ impl eframe::App for TriggerViewer {
     #[allow(unused_variables)]
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        ctx.set_visuals(Visuals::dark());
+        crate::set_theme(&ctx);
 
         egui::Panel::left("left").show(ui, |ui| {
             egui::Panel::bottom("version").show(ui, |ui| {
@@ -301,14 +301,22 @@ impl eframe::App for TriggerViewer {
                         if let Some(StaticPointParams { bad_blocks, .. }) =
                             &self.static_params.lock().as_ref()
                         {
+                            // В print mode фон светлый — белые линии невидимы.
+                            let bad_color = if numass_processing::print_mode::enabled() {
+                                Color32::BLACK
+                            } else {
+                                Color32::WHITE
+                            };
                             bad_blocks.iter().for_each(|idx| {
                                 plot_ui.vline(
                                     VLine::new("BAD", CUTOFF_BIN_SIZE as f64 * (*idx as f64))
-                                        .color(Color32::WHITE),
+                                        .color(bad_color)
+                                        .width(numass_processing::print_mode::width(1.0)),
                                 );
                                 plot_ui.vline(
                                     VLine::new("BAD", CUTOFF_BIN_SIZE as f64 * ((*idx + 1) as f64))
-                                        .color(Color32::WHITE),
+                                        .color(bad_color)
+                                        .width(numass_processing::print_mode::width(1.0)),
                                 );
                             });
                         }

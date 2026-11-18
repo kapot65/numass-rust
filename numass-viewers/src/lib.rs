@@ -49,6 +49,47 @@ pub(crate) fn print_trace_log(line: &str) {
     web_sys::console::log_1(&wasm_bindgen::JsValue::from_str(line));
 }
 
+/// egui-тема нативных вьюверов: тёмная по умолчанию, светлая в print mode
+/// ([`apply_print_mode`]). Вызывается из ui каждого вьювера раз за кадр.
+pub fn set_theme(ctx: &egui::Context) {
+    if numass_processing::print_mode::enabled() {
+        ctx.set_visuals(egui::Visuals::light());
+    } else {
+        ctx.set_visuals(egui::Visuals::dark());
+    }
+}
+
+/// Print mode (`--printmode`) нативных вьюверов: светлая тема, жирный текст
+/// и более жирные кривые на всех графиках.
+///
+/// Толщина кривых берётся на себя глобальным
+/// [`numass_processing::print_mode`], тема переключается раз за кадр через
+/// [`set_theme`]; здесь включается флаг и устанавливается жирный вариант
+/// шрифта Ubuntu (вариативный шрифт, координата `wght=700`) первым
+/// шрифтом пропорциональной гарнитуры.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn apply_print_mode(ctx: &egui::Context, enable: bool) {
+    if !enable {
+        return;
+    }
+    numass_processing::print_mode::set(true);
+
+    use egui::epaint::text::{FontData, FontDefinitions, FontTweak, VariationCoords};
+
+    let mut fonts = FontDefinitions::default();
+    let bold = FontData::from_static(include_bytes!("../fonts/Ubuntu-VF.ttf")).tweak(FontTweak {
+        coords: VariationCoords::new([(b"wght", 700.0_f32)]),
+        ..Default::default()
+    });
+    fonts
+        .font_data
+        .insert("Ubuntu-VF-Bold".to_owned(), std::sync::Arc::new(bold));
+    if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        list.insert(0, "Ubuntu-VF-Bold".to_owned());
+    }
+    ctx.set_fonts(fonts);
+}
+
 /// Ошибка в дереве файлов/точке в одну короткую строку (красным, моноширинным);
 /// если текст многострочный — полный текст в свернутом collapsible.
 pub fn error_label(ui: &mut egui::Ui, error: &impl std::fmt::Display) {

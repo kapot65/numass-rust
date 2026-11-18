@@ -67,6 +67,7 @@ pub fn draw_egui(trace: &DebugTrace, ui: &mut PlotUi) {
         if let Some(style) = line_style(*style) {
             line = line.style(style);
         }
+        line = line.width(crate::print_mode::width(1.0));
         ui.line(line);
     }
 
@@ -85,6 +86,7 @@ pub fn draw_egui(trace: &DebugTrace, ui: &mut PlotUi) {
         if let Some(style) = line_style(*style) {
             hline = hline.style(style);
         }
+        hline = hline.width(crate::print_mode::width(1.0));
         ui.hline(hline);
     }
 
@@ -103,6 +105,7 @@ pub fn draw_egui(trace: &DebugTrace, ui: &mut PlotUi) {
         if let Some(style) = line_style(*style) {
             vline = vline.style(style);
         }
+        vline = vline.width(crate::print_mode::width(1.0));
         ui.vline(vline);
     }
 
@@ -121,7 +124,12 @@ pub fn draw_egui(trace: &DebugTrace, ui: &mut PlotUi) {
         }
         if let Some(shape) = shape {
             let (shape, radius) = marker_shape(*shape);
-            points = points.shape(shape).radius(radius);
+            points = points
+                .shape(shape)
+                .radius(crate::print_mode::radius(radius));
+        } else {
+            // egui_plot по умолчанию рисует радиусом 1.0.
+            points = points.radius(crate::print_mode::radius(1.0));
         }
         if let Some(filled) = filled {
             points = points.filled(*filled);

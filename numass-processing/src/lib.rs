@@ -13,6 +13,7 @@ pub mod error;
 pub mod postprocess;
 pub mod prepare;
 pub mod preprocess;
+pub mod print_mode;
 pub mod process;
 pub mod script;
 pub mod storage;

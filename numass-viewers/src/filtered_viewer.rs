@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, mem, ops::Range, path::PathBuf, sync::Arc};
 
-use egui::{Visuals, mutex::Mutex};
+use egui::mutex::Mutex;
 use egui_plot::Legend;
 
 use numass_processing::{
@@ -586,7 +586,7 @@ impl eframe::App for FilteredViewer {
     #[allow(unused_variables)]
     fn ui(&mut self, ui: &mut eframe::egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        ctx.set_visuals(Visuals::dark());
+        crate::set_theme(&ctx);
 
         let reapply_running = *self.reapply_triggers_running.lock();
         let mut slider_resp: Option<egui::Response> = None;

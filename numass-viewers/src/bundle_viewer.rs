@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use crate::ChunkedData;
-use egui::{Visuals, mutex::Mutex};
+use egui::mutex::Mutex;
 use egui_plot::{Legend, Points};
 use numass_processing::{
     error::NumassError,
@@ -204,9 +204,9 @@ impl BundleViewer {
 // TODO: add visualization for resets, overflows
 impl eframe::App for BundleViewer {
     #[allow(unused_variables)]
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut eframe::egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        ctx.set_visuals(Visuals::dark());
+        crate::set_theme(&ctx);
 
         eframe::egui::Panel::left("parameters").show(ui, |ui| {
             eframe::egui::Panel::bottom("version").show(ui, |ui| {
@@ -325,7 +325,7 @@ impl eframe::App for BundleViewer {
                             plot_ui.points(
                                 Points::new(format!("ch #{}", ch_num + 1), points)
                                     .color(color_for_index((ch_num) as usize))
-                                    .radius(3.0_f32),
+                                    .radius(numass_processing::print_mode::radius(3.0)),
                             )
                         }
                     });
