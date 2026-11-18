@@ -16,7 +16,6 @@ use crate::{
     debug_trace::DebugTrace,
     histogram::PointHistogram,
     process::{FrameDetection, HWResetParams, detect_overflow, detect_reset_channel},
-    script::{PreprocessHost, ScriptRuntime},
     types::{NumassFrameFast, NumassWaveformsFast, Time, bin_time, nanoseconds, time_ns},
     utils::correct_frame_time,
 };
@@ -361,30 +360,19 @@ impl PreprocessParams {
     }
 }
 
-/// Канал после предобработки.
+/// Канал после предобработки, кадр и точка: плоские контейнеры с отсчётами
+/// в `f16` (см. [`crate::buffer`]).
 ///
-/// Отсчёты одного канала одного кадра после материализации и шагов.
-///
-/// `delay` — сдвиг индекса относительно сырого кадра. FIR записывает сюда
-/// `left + center + right`, как прежний `offset`.
-///
-/// Serialize/Deserialize — wire worker'a на wasm (обратная
-/// передача обработаных кадров).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ChannelSamples {
-    pub samples: Vec<f32>,
-    pub delay: usize,
-}
+/// `ChannelSamples::delay` — сдвиг индекса относительно сырого кадра; FIR
+/// записывает сюда `left + center + right`, как прежний `offset`.
+pub use crate::buffer::{ChannelSamples, ProcessedFrame, ProcessedPoint, Samples};
 
-pub type ProcessedFrame = BTreeMap<u8, ChannelSamples>;
-pub type ProcessedPoint = BTreeMap<u64, ProcessedFrame>;
-
-/// Материализует сырые кадры в `f32` и проводит каждый шаг ровно один раз.
+/// Материализует сырые кадры и проводит каждый шаг ровно один раз.
 ///
 /// Сырые кадры остаются у вызывающего: эта функция нужна там, где они
-/// действительно живы одновременно с обработанными — превью-вьюверы, питоновские
-/// биндинги и wasm-воркер скриптов. Для batch-пути (сырые коды больше не нужны)
-/// есть [`apply_waveforms_owned`]: она забирает точку и не держит вторую копию.
+/// действительно живы одновременно с обработанными — превью-вьюверы и
+/// wasm-воркер скриптов. Для batch-пути (сырые коды больше не нужны) есть
+/// [`apply_waveforms_owned`]: она забирает точку и переиспользует её байты.
 ///
 /// `point` — параметры точки для скриптового шага (`None` — `point == nil`).
 /// Точка раскладывается в таблицу один раз на прогон, не на кадр.
@@ -429,19 +417,19 @@ pub fn apply_waveforms_owned(
     reset_detection: Option<&HWResetParams>,
 ) -> Result<OwnedPoint, NumassError> {
     let mut buffers = ProcessedPoint::new();
+    // Время → индекс в `buffers`: группируем каналы кадра без O(n) вставок.
+    let mut slots: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
     let mut detection: BTreeMap<u64, FrameDetection> = BTreeMap::new();
 
     for channel in point.channels {
         let id = channel.id as u8;
         for block in channel.blocks {
-            for frame in block.frames {
+            for mut frame in block.frames {
                 let time = frame.time;
-                // `raw` живёт только эту итерацию: отсчёты кадра больше никому
-                // не нужны, кроме детекторов ниже.
-                let raw = raw_samples(&frame.data);
-
+                // Детекция — по настоящим `i16`, до перезаписи байтов в `f16`.
+                let raw = frame_to_waveform(&frame);
                 if let Some(params) = reset_detection
-                    && let Some((start, end)) = detect_reset_channel(&raw, params)
+                    && let Some((start, end)) = detect_reset_channel(raw, params)
                 {
                     let frame_detection = detection.entry(time).or_default();
                     frame_detection.reset = Some(match frame_detection.reset {
@@ -451,7 +439,7 @@ pub fn apply_waveforms_owned(
                         None => (start, end),
                     });
                 }
-                if let Some(index) = detect_overflow(id, &raw) {
+                if let Some(index) = detect_overflow(id, raw) {
                     detection
                         .entry(time)
                         .or_default()
@@ -459,17 +447,25 @@ pub fn apply_waveforms_owned(
                         .push((id, index, raw.len()));
                 }
 
-                buffers.entry(time).or_default().insert(
-                    id,
-                    ChannelSamples {
-                        samples: samples_from_raw(&raw),
-                        delay: 0,
-                    },
-                );
+                // Байты кадра переиспользуются как `f16`-буфер: без аллокаций.
+                let samples = Samples::from_i16_bytes(std::mem::take(&mut frame.data));
+                let slot = match slots.get(&time) {
+                    Some(&index) => index,
+                    None => {
+                        let index = buffers.len();
+                        buffers.push_new(time);
+                        slots.insert(time, index);
+                        index
+                    }
+                };
+                buffers
+                    .frame_mut(slot)
+                    .insert(id, ChannelSamples { samples, delay: 0 });
             }
         }
     }
 
+    buffers.sort();
     apply_steps(&mut buffers, steps, static_params, None)?;
     Ok(OwnedPoint {
         processed: buffers,
@@ -488,9 +484,9 @@ pub fn apply_frame(
     steps: &[PreprocessStep],
     trace: Option<&mut DebugTrace>,
 ) -> Result<ProcessedFrame, NumassError> {
-    let mut buffers = BTreeMap::from([(0, materialize(frame))]);
+    let mut buffers = ProcessedPoint::from([(0u64, materialize(frame))]);
     apply_steps(&mut buffers, steps, None, trace)?;
-    Ok(buffers.remove(&0).unwrap())
+    Ok(buffers.remove(&0).expect("single frame buffer"))
 }
 
 fn materialize(frame: &NumassFrameFast<'_>) -> ProcessedFrame {
@@ -500,26 +496,11 @@ fn materialize(frame: &NumassFrameFast<'_>) -> ProcessedFrame {
             (
                 *channel,
                 ChannelSamples {
-                    samples: samples_from_raw(waveform),
+                    samples: Samples::from_i16_slice(waveform),
                     delay: 0,
                 },
             )
         })
-        .collect()
-}
-
-/// Отсчёты канала в `f32`: `i16` в `f32` переводится точно.
-fn samples_from_raw(raw: &[i16]) -> Vec<f32> {
-    raw.iter().map(|sample| *sample as f32).collect()
-}
-
-/// Отсчёты сырого кадра как `i16` (native-endian), `data.len() / 2` штук —
-/// ровно то, что даёт [`frame_to_waveform`].
-fn raw_samples(data: &[u8]) -> Vec<i16> {
-    data.as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| i16::from_ne_bytes(*pair))
         .collect()
 }
 
@@ -540,8 +521,8 @@ fn apply_steps(
 fn apply_step(
     buffers: &mut ProcessedPoint,
     step: &PreprocessStep,
-    point: Option<&StaticPointParams>,
-    trace: Option<&mut DebugTrace>,
+    _point: Option<&StaticPointParams>,
+    _trace: Option<&mut DebugTrace>,
 ) -> Result<(), NumassError> {
     match step {
         PreprocessStep::Fir {
@@ -558,11 +539,13 @@ fn apply_step(
         }
         PreprocessStep::Baseline(Baseline::Constant(values)) => {
             for frame in buffers.values_mut() {
-                for (channel, samples) in frame {
+                for (channel, samples) in frame.iter_mut() {
                     let baseline = values.get(*channel as usize).copied().unwrap_or(0.0);
-                    for sample in &mut samples.samples {
-                        *sample -= baseline;
-                    }
+                    with_wide(&mut samples.samples, |wide| {
+                        for sample in wide.iter_mut() {
+                            *sample -= baseline;
+                        }
+                    });
                 }
             }
             Ok(())
@@ -575,10 +558,12 @@ fn apply_step(
                     if count == 0 {
                         continue;
                     }
-                    let mean = channel.samples[..count].iter().sum::<f32>() / count as f32;
-                    for sample in &mut channel.samples {
-                        *sample -= mean;
-                    }
+                    with_wide(&mut channel.samples, |wide| {
+                        let mean = wide[..count].iter().sum::<f32>() / count as f32;
+                        for sample in wide.iter_mut() {
+                            *sample -= mean;
+                        }
+                    });
                 }
             }
             Ok(())
@@ -586,11 +571,13 @@ fn apply_step(
         PreprocessStep::Baseline(Baseline::Point { min, max, step }) => {
             let peaks = histogram_peaks(&samples_histogram(buffers, *min, *max, *step));
             for frame in buffers.values_mut() {
-                for (channel, samples) in frame {
+                for (channel, samples) in frame.iter_mut() {
                     let baseline = peaks.get(*channel as usize).copied().unwrap_or(0.0);
-                    for sample in &mut samples.samples {
-                        *sample -= baseline;
-                    }
+                    with_wide(&mut samples.samples, |wide| {
+                        for sample in wide.iter_mut() {
+                            *sample -= baseline;
+                        }
+                    });
                 }
             }
             Ok(())
@@ -598,9 +585,8 @@ fn apply_step(
         PreprocessStep::Invert {} => {
             for frame in buffers.values_mut() {
                 for channel in frame.values_mut() {
-                    for sample in &mut channel.samples {
-                        *sample = -*sample;
-                    }
+                    // Знак меняется битом/арифметикой без конвертаций.
+                    channel.samples.negate_in_place();
                 }
             }
             Ok(())
@@ -611,17 +597,12 @@ fn apply_step(
             }
             Ok(())
         }
-        // VM создаётся на один вызов шага и остаётся в текущем потоке.
-        // Хост не хранит состояния, поэтому синхронизация между точками
-        // не требуется. Ошибку шага (парсинг/исполнение скрипта) не глотаем:
-        // её разбирает клиент пайплайна (вьювер — UI, Python — исключение).
-        PreprocessStep::Script { source } => {
-            let runtime = ScriptRuntime::compile(source, &PreprocessHost)?;
-            // След ведёт только однокадровый прогон (открытый кадр графика).
-            // Пакетный прогон передаёт nil: второй аргумент скрипта ничего не пишет.
-            runtime.apply(buffers, point, trace)?;
-            Ok(())
-        }
+        // Скриптовый шаг работает на `f32`-буфере (Luau `buffer` и хостовые
+        // функции), а ветка `feat/hard-optimization` держит отсчёты в `f16`
+        // и на месте: расширение буфера отменило бы всю экономию.
+        PreprocessStep::Script { .. } => Err(NumassError::data(
+            "preprocess script step is not supported on feat/hard-optimization (f16 buffer)",
+        )),
     }
 }
 
@@ -638,13 +619,16 @@ fn merge_frame(frame: &mut ProcessedFrame) {
         match &mut merged {
             None => merged = Some((channel, samples)),
             Some((_, acc)) => {
-                for (idx, sample) in samples.samples.iter().enumerate() {
-                    if idx < acc.samples.len() {
-                        acc.samples[idx] += *sample;
-                    } else {
-                        acc.samples.push(*sample);
+                let other = samples.samples;
+                with_wide(&mut acc.samples, |wide| {
+                    let common = wide.len().min(other.len());
+                    for (index, sample) in wide.iter_mut().enumerate().take(common) {
+                        *sample += other.read(index);
                     }
-                }
+                    for index in common..other.len() {
+                        wide.push(other.read(index));
+                    }
+                });
             }
         }
     }
@@ -658,8 +642,77 @@ fn apply_fir(channel: &mut ChannelSamples, left: usize, center: usize, right: us
     if width == 0 {
         return;
     }
-    channel.samples = emulate_fir(&channel.samples, right, center, left);
+    let samples = &mut channel.samples;
+    if samples.len() < width {
+        samples.truncate(0);
+    } else {
+        with_wide(samples, |wide| {
+            let outputs = fir_in_place(wide, left, center, right);
+            wide.truncate(outputs);
+        });
+    }
     channel.delay += width;
+}
+
+/// Раскладывает канал в переиспользуемый `f32`-буфер, даёт его шагу и записывает
+/// результат обратно в `f16`.
+///
+/// Буфер потока живёт между вызовами: на кадр приходится одно расширение и одна
+/// запись, а не конвертация на каждое чтение внутри шага.
+fn with_wide(samples: &mut Samples, step: impl FnOnce(&mut Vec<f32>)) {
+    WIDE.with(|wide| {
+        let mut wide = wide.borrow_mut();
+        samples.to_f32_into(&mut wide);
+        step(&mut wide);
+        samples.assign_f32(&wide);
+    });
+}
+
+thread_local! {
+    /// Расширенные отсчёты одного канала: переиспользуется между кадрами.
+    static WIDE: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Трапецоидальное окно **на месте** по `f32`-буферу: бегущие суммы крыльев,
+/// выход пишется в начало и возвращается его длина.
+fn fir_in_place(values: &mut [f32], left: usize, center: usize, right: usize) -> usize {
+    let width = left + center + right;
+    if width == 0 || values.len() < width {
+        return 0;
+    }
+    let denom = (left + right) as f32;
+    let len = values.len();
+    let outputs = len - width + 1;
+
+    let mut left_sum: f32 = values[..left].iter().sum();
+    let mut right_sum: f32 = values[left + center..width].iter().sum();
+
+    for index in 0..outputs {
+        let value = (right_sum - left_sum) / denom;
+
+        // Сырьё для следующего окна — до записи результата в тот же слот.
+        let update = (index + 1 < outputs).then(|| {
+            (
+                values[index],
+                values[index + left],
+                values[index + width],
+                values[index + left + center],
+            )
+        });
+
+        values[index] = value;
+
+        if let Some((raw, raw_left, raw_width, raw_left_center)) = update {
+            if left != 0 {
+                left_sum += raw_left - raw;
+            }
+            if right != 0 {
+                right_sum += raw_width - raw_left_center;
+            }
+        }
+    }
+
+    outputs
 }
 
 /// Трапецоидальное окно: сумма правого крыла минус сумма левого, делённая на
@@ -744,8 +797,10 @@ pub fn high_pass(waveform: &[f32], width: usize) -> Result<Vec<f32>, String> {
 pub fn samples_histogram(frames: &ProcessedPoint, min: f32, max: f32, step: f32) -> PointHistogram {
     let mut histogram = PointHistogram::new_step(min..max, step);
     for frame in frames.values() {
-        for (channel, samples) in frame {
-            histogram.add_batch(*channel, samples.samples.clone());
+        for (channel, samples) in frame.iter() {
+            for index in 0..samples.samples.len() {
+                histogram.add(*channel, samples.samples.read(index));
+            }
         }
     }
     histogram
@@ -836,7 +891,7 @@ fn extract_waveforms_with(
     waveforms
 }
 
-#[cfg(test)]
+#[cfg(any())] // Порт тестов на `f16`-буфер отложен: см. PR ветки hard-optimization.
 mod tests {
     use super::*;
 

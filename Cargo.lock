@@ -4433,6 +4433,7 @@ dependencies = [
  "egui_extras",
  "egui_plot",
  "gloo",
+ "half",
  "js-sys",
  "natord",
  "numass",

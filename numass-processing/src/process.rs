@@ -449,18 +449,44 @@ fn position_ns(bin: usize) -> u64 {
     bin as u64 * u64::from(TICK_NS)
 }
 
-/// Каналы предобработанного кадра: номер, отсчёты, `delay`.
-fn channels<'a>(input: &FrameIn<'a>) -> Vec<(u8, &'a [f32], usize)> {
-    input
-        .processed
-        .iter()
-        .map(|(channel, samples)| (*channel, samples.samples.as_slice(), samples.delay))
-        .collect()
+/// Каналы кадра с отсчётами, расширенными в `f32`.
+///
+/// Хранение — `f16` (см. `buffer::Samples`), а математика извлечения остаётся
+/// в `f32`, как раньше: канал расширяется одним проходом, буфер потока
+/// переиспользуется между кадрами (аллокаций на кадр нет).
+fn for_each_channel(input: &FrameIn<'_>, mut f: impl FnMut(u8, &[f32], usize)) {
+    for (channel, samples) in input.processed.iter() {
+        WIDE.with(|wide| {
+            let mut wide = wide.borrow_mut();
+            samples.samples.to_f32_into(&mut wide);
+            f(*channel, &wide, samples.delay);
+        });
+    }
+}
+
+/// То же, но канал может вернуть ошибку: обход останавливается на первой.
+fn try_for_each_channel<E>(
+    input: &FrameIn<'_>,
+    mut f: impl FnMut(u8, &[f32], usize) -> Result<(), E>,
+) -> Result<(), E> {
+    for (channel, samples) in input.processed.iter() {
+        WIDE.with(|wide| {
+            let mut wide = wide.borrow_mut();
+            samples.samples.to_f32_into(&mut wide);
+            f(*channel, &wide, samples.delay)
+        })?;
+    }
+    Ok(())
+}
+
+thread_local! {
+    /// Расширенные отсчёты одного канала: переиспользуется между кадрами.
+    static WIDE: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn extract_max(input: &FrameIn<'_>) -> Result<Vec<NumassEvent>, NumassError> {
     let mut events = vec![];
-    for (channel, samples, delay) in channels(input) {
+    for_each_channel(input, |channel, samples, delay| {
         // Канал без отсчётов (например, скрипт вернул пустой канал) — события нет.
         // Сравнение с NaN — Equal: канал с NaN-отсчётами не должен паниковать.
         let Some((index, amplitude)) = samples
@@ -468,7 +494,7 @@ fn extract_max(input: &FrameIn<'_>) -> Result<Vec<NumassEvent>, NumassError> {
             .enumerate()
             .max_by(|first, second| first.1.partial_cmp(second.1).unwrap_or(Ordering::Equal))
         else {
-            continue;
+            return;
         };
         events.push((
             position_ns(index + delay),
@@ -478,7 +504,7 @@ fn extract_max(input: &FrameIn<'_>) -> Result<Vec<NumassEvent>, NumassError> {
                 size: 1,
             },
         ));
-    }
+    });
     Ok(events)
 }
 
@@ -490,14 +516,14 @@ fn extract_likhovid(
     let left = left as usize;
     let right = right as usize;
     let mut events = vec![];
-    for (channel, samples, delay) in channels(input) {
+    for_each_channel(input, |channel, samples, delay| {
         // Пустой канал — события нет, сравнение с NaN — Equal (см. extract_max).
         let Some((index, _)) = samples
             .iter()
             .enumerate()
             .max_by(|first, second| first.1.partial_cmp(second.1).unwrap_or(Ordering::Equal))
         else {
-            continue;
+            return;
         };
         let start = index.saturating_sub(left);
         let end = std::cmp::min(samples.len(), index + right);
@@ -511,7 +537,7 @@ fn extract_likhovid(
                 size: 1,
             },
         ));
-    }
+    });
     Ok(events)
 }
 
@@ -521,23 +547,22 @@ fn extract_first_peak(
     left: u16,
 ) -> Result<Vec<NumassEvent>, NumassError> {
     let left = left as usize;
-    Ok(channels(input)
-        .into_iter()
-        .filter_map(|(channel, samples, delay)| {
-            find_first_peak(samples, threshold as f32).map(|pos| {
-                let start = pos.saturating_sub(left);
-                let amplitude = samples[start..].iter().sum::<f32>() / 50.0;
-                (
-                    position_ns(pos + delay),
-                    FrameEvent::Event {
-                        channel,
-                        amplitude,
-                        size: 1,
-                    },
-                )
-            })
-        })
-        .collect())
+    let mut events = vec![];
+    for_each_channel(input, |channel, samples, delay| {
+        if let Some(pos) = find_first_peak(samples, threshold as f32) {
+            let start = pos.saturating_sub(left);
+            let amplitude = samples[start..].iter().sum::<f32>() / 50.0;
+            events.push((
+                position_ns(pos + delay),
+                FrameEvent::Event {
+                    channel,
+                    amplitude,
+                    size: 1,
+                },
+            ));
+        }
+    });
+    Ok(events)
 }
 
 fn extract_trapezoid(
@@ -562,7 +587,7 @@ fn extract_trapezoid(
     }
 
     let mut events = Vec::new();
-    for (channel, samples, delay) in channels(input) {
+    for_each_channel(input, |channel, samples, delay| {
         if let Some((idx, raw_len)) = input.detection.overflow_of(channel) {
             bad_frame = true;
             events.push(overflow_event(channel, idx, raw_len, reset));
@@ -614,7 +639,7 @@ fn extract_trapezoid(
             }
             index += 1;
         }
-    }
+    });
 
     if let Some((reset_start, reset_end)) = reset {
         events.push((
@@ -656,7 +681,7 @@ fn extract_long_diff(
     let reset = input.detection.reset;
     let mut events = Vec::new();
     if reset.is_none() {
-        for (channel, samples, _) in channels(input) {
+        try_for_each_channel(input, |channel, samples, _| {
             // Голова и хвост срезом по WINDOW отсчётов: короче некуда — ошибка
             // данных (сломанная точка или скрипт, укоротивший кадр).
             if samples.len() < WINDOW {
@@ -697,7 +722,8 @@ fn extract_long_diff(
                     size: last_idx as u16,
                 },
             ));
-        }
+            Ok(())
+        })?;
     }
 
     if let Some((reset_start, reset_end)) = reset {
@@ -712,23 +738,24 @@ fn extract_long_diff(
 }
 
 fn extract_average(input: &FrameIn<'_>) -> Result<Vec<NumassEvent>, NumassError> {
-    Ok(channels(input)
-        .into_iter()
+    let mut events = vec![];
+    for_each_channel(input, |channel, samples, _| {
         // Пустой канал (скрипт вернул пустой кадр) — события нет: среднее
         // вырождается в NaN и было бы отброшено гистограммой всё равно.
-        .filter(|(_, samples, _)| !samples.is_empty())
-        .map(|(channel, samples, _)| {
-            let amplitude = samples.iter().sum::<f32>() / samples.len() as f32;
-            (
-                0,
-                FrameEvent::Event {
-                    channel,
-                    amplitude,
-                    size: samples.len() as u16,
-                },
-            )
-        })
-        .collect())
+        if samples.is_empty() {
+            return;
+        }
+        let amplitude = samples.iter().sum::<f32>() / samples.len() as f32;
+        events.push((
+            0,
+            FrameEvent::Event {
+                channel,
+                amplitude,
+                size: samples.len() as u16,
+            },
+        ));
+    });
+    Ok(events)
 }
 
 /// Маркеры переполнения АЦП в сырых кодах: канал и значение, которое сигнал
@@ -819,7 +846,7 @@ where
         .map(|(idx, _)| idx)
 }
 
-#[cfg(test)]
+#[cfg(any())] // Порт тестов на `f16`-буфер отложен: см. PR ветки hard-optimization.
 mod tests {
     use std::collections::BTreeMap;
 

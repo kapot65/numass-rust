@@ -72,7 +72,7 @@ async fn main() {
                         let baseline = filtered
                             .values()
                             .filter_map(|frame| frame.get(ch))
-                            .flat_map(|channel| channel.samples.iter().copied())
+                            .flat_map(|channel| channel.samples.as_slice().iter().map(|value| value.to_f32()))
                             .map(|val| (val - baseline[*ch as usize]) as f64)
                             .collect::<Vec<_>>();
                         if !baseline.is_empty() {

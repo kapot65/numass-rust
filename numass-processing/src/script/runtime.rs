@@ -10,7 +10,7 @@ use super::ScriptError;
 use super::buffer::{BUFFER_KEY, f32_from_bytes, write_buffer};
 use super::host::ScriptHost;
 use crate::debug_trace::DebugTrace;
-use crate::preprocess::{ProcessedFrame, ProcessedPoint, StaticPointParams};
+use crate::preprocess::{ProcessedFrame, ProcessedPoint, Samples, StaticPointParams};
 
 /// Прелюдия: синхронизация таблицы-снимка и скрытого буфера канала.
 ///
@@ -181,7 +181,7 @@ impl ScriptRuntime {
         if !same {
             channels.clear();
             table.clear()?;
-            for (id, channel) in frame {
+            for (id, channel) in frame.iter() {
                 let buffer = self
                     .lua
                     .create_buffer_with_capacity(channel.samples.len() * 4)?;
@@ -200,13 +200,14 @@ impl ScriptRuntime {
             }
         }
 
-        for (slot, (_, channel)) in channels.iter_mut().zip(frame) {
+        for (slot, (_, channel)) in channels.iter_mut().zip(frame.iter()) {
             // Предыдущий кадр мог убрать ключ. Слот тот же, ключ возвращается.
             table.raw_set(i64::from(slot.id), slot.body.clone())?;
             slot.body.raw_set("delay", channel.delay)?;
             // Буфер живёт в теле канала: host-функции могут заменить его
             // (например, `host.fir` укорачивает сигнал).
-            write_buffer(&self.lua, &slot.body, &channel.samples)?;
+            let widened = channel.samples.to_f32();
+            write_buffer(&self.lua, &slot.body, &widened)?;
 
             // Буфер -> таблица-снимок: скрипт видит обычную таблицу.
             self.snap.call::<()>((slot.body.clone(),))?;
@@ -237,10 +238,11 @@ impl ScriptRuntime {
             self.commit.call::<()>((body.clone(),))?;
             let len = slot.samples.raw_len();
             let buffer: Buffer = body.raw_get(BUFFER_KEY)?;
-            channel.samples = f32_from_bytes(&buffer.to_vec())
+            let widened = f32_from_bytes(&buffer.to_vec())
                 .into_iter()
                 .take(len)
-                .collect();
+                .collect::<Vec<f32>>();
+            channel.samples = Samples::from_f32_slice(&widened);
         }
         for id in removed {
             frame.remove(&id);

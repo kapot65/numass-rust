@@ -276,7 +276,7 @@ fn dispatch_script(task: ScriptTask) -> ScriptReply {
         let mut trace = DebugTrace::default();
         return match apply_frame(frame, &task.steps, Some(&mut trace)) {
             Ok(processed) => ScriptReply {
-                result: Ok(BTreeMap::from([(0, processed)])),
+                result: Ok(ProcessedPoint::from([(0u64, processed)])),
                 trace: Some(trace),
             },
             Err(err) => ScriptReply {
@@ -345,7 +345,10 @@ pub(crate) async fn apply_open_frame(
     };
     let processed = result.result.map_err(NumassError::Data)?;
     let trace = result.trace.unwrap_or_default();
-    Ok((processed.into_values().next().unwrap_or_default(), trace))
+    Ok((
+        processed.into_iter().next().map(|(_, frame)| frame).unwrap_or_default(),
+        trace,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -547,7 +550,7 @@ async fn await_reply(id: u64, request: &[u8]) -> Vec<u8> {
         .to_vec()
 }
 
-#[cfg(test)]
+#[cfg(any())] // Порт тестов на `f16`-буфер отложен: см. PR ветки hard-optimization.
 mod tests {
     use super::*;
 

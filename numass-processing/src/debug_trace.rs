@@ -415,15 +415,12 @@ pub fn trace_raw_frame(frame: &crate::types::NumassFrameFast<'_>, trace: &mut De
 
 /// Обработанный кадр: сплошная линия `pre ch #N`, x сдвинут на delay канала.
 pub fn trace_processed_frame(frame: &crate::preprocess::ProcessedFrame, trace: &mut DebugTrace) {
-    for (channel, samples) in frame {
-        let points = samples
-            .samples
-            .iter()
-            .enumerate()
-            .map(|(idx, amplitude)| {
+    for (channel, samples) in frame.iter() {
+        let points = (0..samples.samples.len())
+            .map(|idx| {
                 [
                     bin_time(idx + samples.delay).get::<nanosecond>(),
-                    *amplitude as f64,
+                    samples.samples.read(idx) as f64,
                 ]
             })
             .collect::<Vec<_>>();

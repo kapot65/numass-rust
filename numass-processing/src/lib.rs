@@ -9,6 +9,7 @@ pub mod debug_egui;
 #[cfg(feature = "plotly")]
 pub mod debug_plotly;
 pub mod debug_trace;
+pub mod buffer;
 pub mod error;
 pub mod limits;
 pub mod postprocess;
@@ -22,7 +23,7 @@ pub mod storage;
 pub mod to_polars;
 #[cfg(feature = "polars")]
 pub use to_polars::ToPolars;
-#[cfg(feature = "python")]
+#[cfg(any())] // Python-биндинги на ветке hard-optimization отключены (f16-буфер).
 mod python;
 pub mod types;
 pub mod utils;
