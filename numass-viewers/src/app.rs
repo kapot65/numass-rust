@@ -16,15 +16,14 @@ use numass_processing::{
     preprocess::StaticPointParams,
     storage::{FSRepr, LoadState},
     types::time_ns,
-    utils::construct_filename,
     viewer::{EMPTY_POINT, ViewerState},
     widgets::UserInput,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
 use {
-    crate::process_point, home::home_dir, numass_processing::viewer::PointState, tokio::spawn,
-    which::which,
+    crate::process_point, home::home_dir, numass_processing::utils::construct_filename,
+    numass_processing::viewer::PointState, tokio::spawn, which::which,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -35,15 +34,8 @@ use {
         storage::api_url,
         viewer::{PointState, ToROOTOptions, ViewerMode},
     },
-    wasm_bindgen::prelude::*,
     wasm_bindgen_futures::spawn_local as spawn,
 };
-
-#[cfg(target_arch = "wasm32")]
-#[wasm_bindgen]
-extern "C" {
-    fn download(filename: &str, text: &str);
-}
 
 #[derive(PartialEq, Clone, Copy)]
 pub enum PlotMode {
@@ -544,7 +536,7 @@ impl DataViewerApp {
 
     /// Isomorphic way to save currentry opened files in [PlotMode::PPV] mode
     ///
-    /// Result will be saved in `PPV.tsv` file in a place according [DataViewerApp::save_text_file]
+    /// Result will be saved in `PPV.tsv` file in a place according [crate::save_text_file]
     ///
     /// # Arguments
     /// * `save_folder` - Directory where the file should be saved (on wasm side can be any).
@@ -591,12 +583,12 @@ impl DataViewerApp {
             }
         }
 
-        DataViewerApp::save_text_file(save_folder, "PPV", Some("tsv"), &content);
+        crate::save_text_file(save_folder, "PPV", Some("tsv"), &content);
     }
 
     /// Isomorphic way to save currentry opened files in [PlotMode::PPT] mode
     ///
-    /// Result will be saved in `PPT.tsv` file in a place according [DataViewerApp::save_text_file]
+    /// Result will be saved in `PPT.tsv` file in a place according [crate::save_text_file]
     ///
     /// # Arguments
     /// * `save_folder` - Directory where the file should be saved (on wasm side can be any).
@@ -645,7 +637,7 @@ impl DataViewerApp {
             }
         }
 
-        DataViewerApp::save_text_file(save_folder, "PPT", Some("tsv"), &content);
+        crate::save_text_file(save_folder, "PPT", Some("tsv"), &content);
     }
 
     /// Isomorphic way to save currentry opened files in [PlotMode::Histogram] mode
@@ -653,7 +645,7 @@ impl DataViewerApp {
     /// This function will save each opened (and processed) file in a separate tsv file
     /// and a combined one in `merged.tsv`
     ///
-    /// - For generated names see [DataViewerApp::save_text_file]
+    /// - For generated names see [crate::save_text_file]
     /// - For data structure see [PointHistogram::to_csv]
     ///
     /// # Arguments
@@ -680,7 +672,7 @@ impl DataViewerApp {
         // Save each hist into separate file
         for (name, histogram) in &opened_hists {
             let data = histogram.to_csv('\t');
-            DataViewerApp::save_text_file(save_folder, name, Some("tsv"), &data);
+            crate::save_text_file(save_folder, name, Some("tsv"), &data);
         }
 
         // Save merged histogram
@@ -691,41 +683,7 @@ impl DataViewerApp {
                 .collect::<Vec<_>>(),
         );
         let merged_data = merged_hist.to_csv('\t');
-        DataViewerApp::save_text_file(save_folder, "merged", Some("tsv"), &merged_data);
-    }
-
-    /// Isomorphic text file save
-    ///
-    /// - Native: method will save file to `$save_folder/$name` via fs
-    /// - WASM: method will download file via browser
-    ///
-    /// Method will try to extract set name (parent folder) and run name (parent of parent folder).
-    /// On success filename will be like `{run_name}-{set_name}-{name}.{pref_ext}`. On failure it will use just `{name}`.
-    ///
-    /// # Arguments
-    ///
-    /// * `save_folder` - Directory where the file should be saved (on wasm side can be any).
-    /// * `name` - Desired filename (preferred without extension).
-    /// * `pref_ext` - Optional desired file extension (if None - nothing will be added).
-    /// * `content` - Text file content.
-    ///
-    fn save_text_file(save_folder: &Path, name: &str, pref_ext: Option<&str>, content: &str) {
-        #[cfg(target_arch = "wasm32")]
-        let _ = save_folder;
-        #[cfg(target_arch = "wasm32")]
-        let save_folder = PathBuf::new(); // ensure correctness
-
-        let filename = construct_filename(name, pref_ext);
-
-        let mut filepath = PathBuf::from(save_folder);
-        filepath.push(filename);
-
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            std::fs::write(filepath, content).unwrap();
-        }
-        #[cfg(target_arch = "wasm32")]
-        download(filepath.to_str().unwrap(), content);
+        crate::save_text_file(save_folder, "merged", Some("tsv"), &merged_data);
     }
 
     fn process(&mut self) {

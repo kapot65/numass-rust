@@ -6,6 +6,7 @@ use {
     chrono::NaiveDateTime,
     eframe::egui::{self, Ui, mutex::Mutex},
     egui_plot::{Legend, Line, Plot, Points},
+    home::home_dir,
     numass_processing::error::NumassError,
     numass_processing::numass::{self, ExternalMeta, NumassMeta, Reply},
     numass_processing::storage::FSRepr,
@@ -16,7 +17,7 @@ use {
     serde::{Deserialize, Serialize},
     std::collections::BTreeMap,
     std::io::BufRead,
-    std::path::PathBuf,
+    std::path::{Path, PathBuf},
     std::sync::Arc,
     std::time::SystemTime,
     tokio::spawn,
@@ -172,6 +173,12 @@ async fn process_faradey_point(filepath: PathBuf) -> Result<FaradeyPointState, S
     })
 }
 
+/// Средний ток по отсчётам точки, пересчитанный в фемтоамперы (как на графиках).
+#[cfg(not(target_arch = "wasm32"))]
+fn mean_value_fa(values: &[f64]) -> f64 {
+    values.iter().sum::<f64>() / values.len() as f64 * TO_FA
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub struct FaradeyViewerApp {
     /// Корень дерева файлов; `Err` — ошибка самого корня (показываем в treeview).
@@ -232,6 +239,41 @@ impl FaradeyViewerApp {
         }
     }
 
+    /// files save button with logic embedded: writes opened points data to TSV
+    /// according to [plot_mode](FaradeyViewerApp::plot_mode)
+    fn files_save_button(&mut self, ui: &mut Ui) {
+        if ui.button("save").clicked() {
+            let state = self.state.lock().clone();
+            let plot_mode = self.plot_mode;
+
+            spawn(async move {
+                let save_folder = rfd::FileDialog::new()
+                    .set_directory(home_dir().unwrap())
+                    .pick_folder();
+
+                if let Some(save_folder) = save_folder {
+                    let state_sorted = {
+                        let mut state = state.iter().collect::<Vec<_>>();
+                        state.sort_by(|(key_1, _), (key_2, _)| natord::compare(key_1, key_2));
+                        state
+                    };
+
+                    match plot_mode {
+                        PlotMode::Lines => {
+                            FaradeyViewerApp::files_save_lines(&save_folder, &state_sorted)
+                        }
+                        PlotMode::Ppt => {
+                            FaradeyViewerApp::files_save_ppt(&save_folder, &state_sorted)
+                        }
+                        PlotMode::Ppv => {
+                            FaradeyViewerApp::files_save_ppv(&save_folder, &state_sorted)
+                        }
+                    }
+                }
+            });
+        }
+    }
+
     /// Draws file editor and handles user inputs.
     fn files_editor(&mut self, ui: &mut Ui) {
         let mut root_copy = {
@@ -269,6 +311,8 @@ impl FaradeyViewerApp {
             if ui.button("clear").clicked() {
                 self.state.lock().clear()
             }
+
+            self.files_save_button(ui);
         });
 
         egui::containers::ScrollArea::new([false, true]).show(ui, |ui| {
@@ -450,6 +494,104 @@ impl FaradeyViewerApp {
             });
         }
     }
+
+    /// Isomorphic way to save currently opened files in [PlotMode::Lines] mode.
+    ///
+    /// Every opened point with data will be saved in a separate tsv file as a
+    /// raw time series (`time` — milliseconds since epoch, as read from the
+    /// point; `value` — current in fA). For generated names see
+    /// [save_text_file](numass_viewers::save_text_file).
+    ///
+    /// # Arguments
+    /// * `save_folder` - Directory where the files should be saved.
+    /// * `state_sorted` - A ref copy of [state](FaradeyViewerApp::state) converted to vec (must be sorted for pretty results).
+    ///
+    fn files_save_lines(save_folder: &Path, state_sorted: &Vec<(&String, &FaradeyPointState)>) {
+        for (name, cache) in state_sorted.iter() {
+            if let FaradeyPointState {
+                times_millis: Some(times_millis),
+                values: Some(values),
+                ..
+            } = cache
+            {
+                let mut content = String::new();
+                content.push_str("time\tvalue\n");
+
+                for (&time, &value) in times_millis.iter().zip(values) {
+                    content.push_str(&format!("{time}\t{}\n", value * TO_FA));
+                }
+
+                numass_viewers::save_text_file(save_folder, name, Some("tsv"), &content);
+            }
+        }
+    }
+
+    /// Isomorphic way to save currently opened files in [PlotMode::Ppt] mode.
+    ///
+    /// One row per point: file name, point start time and mean current (fA) —
+    /// same values as the `PPT` plot. Result will be saved in `PPT.tsv` file
+    /// according [save_text_file](numass_viewers::save_text_file).
+    ///
+    /// # Arguments
+    /// * `save_folder` - Directory where the file should be saved.
+    /// * `state_sorted` - A ref copy of [state](FaradeyViewerApp::state) converted to vec (must be sorted for pretty results).
+    ///
+    fn files_save_ppt(save_folder: &Path, state_sorted: &Vec<(&String, &FaradeyPointState)>) {
+        let mut content = String::new();
+        content.push_str("point\ttime\ttime_raw\tvalue\n");
+
+        for (name, cache) in state_sorted.iter() {
+            if let FaradeyPointState {
+                values: Some(values),
+                start_time: Some(start_time),
+                ..
+            } = cache
+            {
+                let point_name = PathBuf::from(name).file_name().unwrap().to_owned();
+
+                content.push_str(&format!(
+                    "{point_name:?}\t{start_time:?}\t{}\t{}\n",
+                    start_time.and_utc().timestamp(),
+                    mean_value_fa(values),
+                ));
+            }
+        }
+
+        numass_viewers::save_text_file(save_folder, "PPT", Some("tsv"), &content);
+    }
+
+    /// Isomorphic way to save currently opened files in [PlotMode::Ppv] mode.
+    ///
+    /// One row per point: file name, high voltage and mean current (fA) — same
+    /// values as the `PPV` plot. Result will be saved in `PPV.tsv` file
+    /// according [save_text_file](numass_viewers::save_text_file).
+    ///
+    /// # Arguments
+    /// * `save_folder` - Directory where the file should be saved.
+    /// * `state_sorted` - A ref copy of [state](FaradeyViewerApp::state) converted to vec (must be sorted for pretty results).
+    ///
+    fn files_save_ppv(save_folder: &Path, state_sorted: &Vec<(&String, &FaradeyPointState)>) {
+        let mut content = String::new();
+        content.push_str("point\tvoltage\tvalue\n");
+
+        for (name, cache) in state_sorted.iter() {
+            if let FaradeyPointState {
+                values: Some(values),
+                hv: Some(hv),
+                ..
+            } = cache
+            {
+                let point_name = PathBuf::from(name).file_name().unwrap().to_owned();
+
+                content.push_str(&format!(
+                    "{point_name:?}\t{hv}\t{}\n",
+                    mean_value_fa(values),
+                ));
+            }
+        }
+
+        numass_viewers::save_text_file(save_folder, "PPV", Some("tsv"), &content);
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -559,10 +701,9 @@ impl eframe::App for FaradeyViewerApp {
                                     ..
                                 } = cache
                                 {
-                                    let mean = values.iter().sum::<f64>() / values.len() as f64;
                                     Some([
                                         start_time.and_utc().timestamp_millis() as f64,
-                                        mean * TO_FA,
+                                        mean_value_fa(values),
                                     ])
                                 } else {
                                     None
@@ -590,8 +731,7 @@ impl eframe::App for FaradeyViewerApp {
                                     ..
                                 } = cache
                                 {
-                                    let mean = values.iter().sum::<f64>() / values.len() as f64;
-                                    Some([*hv, mean * TO_FA])
+                                    Some([*hv, mean_value_fa(values)])
                                 } else {
                                     None
                                 }

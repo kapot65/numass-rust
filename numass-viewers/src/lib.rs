@@ -13,6 +13,7 @@ use numass_processing::{
     prepare::RepairStats,
     preprocess::{PreprocessParams, StaticPointParams},
     process::ProcessParams,
+    utils::construct_filename,
     viewer::{EMPTY_POINT, PointState},
 };
 
@@ -79,6 +80,47 @@ pub fn error_label(ui: &mut egui::Ui, error: &impl std::fmt::Display) {
         )
         .on_hover_text(&full_text);
     }
+}
+
+/// `download` JS-функция, доступная в wasm-контексте: сохраняет текстовый
+/// файл на диск браузера.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+extern "C" {
+    fn download(filename: &str, text: &str);
+}
+
+/// Isomorphic text file save
+///
+/// - Native: method will save file to `$save_folder/$name` via fs
+/// - WASM: method will download file via browser
+///
+/// Method will try to extract set name (parent folder) and run name (parent of parent folder).
+/// On success filename will be like `{run_name}-{set_name}-{name}.{pref_ext}`. On failure it will use just `{name}`.
+///
+/// # Arguments
+///
+/// * `save_folder` - Directory where the file should be saved (on wasm side can be any).
+/// * `name` - Desired filename (preferred without extension).
+/// * `pref_ext` - Optional desired file extension (if None - nothing will be added).
+/// * `content` - Text file content.
+pub fn save_text_file(save_folder: &Path, name: &str, pref_ext: Option<&str>, content: &str) {
+    #[cfg(target_arch = "wasm32")]
+    let _ = save_folder;
+    #[cfg(target_arch = "wasm32")]
+    let save_folder = PathBuf::new(); // ensure correctness
+
+    let filename = construct_filename(name, pref_ext);
+
+    let mut filepath = PathBuf::from(save_folder);
+    filepath.push(filename);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::fs::write(filepath, content).unwrap();
+    }
+    #[cfg(target_arch = "wasm32")]
+    download(filepath.to_str().unwrap(), content);
 }
 
 /// Данные, разложенные по чанкам, плюс статистика таймстампов.
