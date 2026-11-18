@@ -285,7 +285,7 @@ impl FilteredViewer {
     /// Прогон пайплайна на переданных параметрах со записью в state вьюера.
     ///
     /// Одинаковый на обеих платформах: разница только в том, где исполняет
-    /// скриптовый шаг `worker::apply_waveforms_with` (native — локально,
+    /// скриптовый шаг `worker::apply_waveforms_borrowed` (native — локально,
     /// wasm — отдельный worker-модуль, Lua-throw не убивает интерфейс).
     #[allow(clippy::too_many_arguments)]
     async fn reapply_triggers_task(
@@ -310,7 +310,7 @@ impl FilteredViewer {
         let waveforms = extract_waveforms(&point);
 
         let (processed, indexes, error) =
-            match crate::worker::apply_waveforms_with(&waveforms, &steps, None).await {
+            match crate::worker::apply_waveforms_borrowed(&waveforms, &steps, None).await {
                 Ok(processed) => {
                     match Self::matching_frames(
                         &processed,

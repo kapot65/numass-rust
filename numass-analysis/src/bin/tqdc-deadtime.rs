@@ -12,10 +12,11 @@ use plotly::{Layout, Plot, common::Title, layout::Axis};
 
 use numass_processing::{
     histogram::PointHistogram,
-    preprocess::{PreprocessParams, apply_waveforms, extract_waveforms_corrected},
-    process::{TRAPEZOID_DEFAULT, detect_frame, extract_frame},
+    preprocess::{PreprocessParams, apply_waveforms_owned},
+    process::{TRAPEZOID_DEFAULT, extract_frame},
     storage::load_point,
     types::FrameEvent,
+    utils::correct_frame_time,
 };
 use tokio::sync::Mutex;
 
@@ -35,39 +36,52 @@ async fn main() {
                 let hist = Arc::clone(&hist);
                 let filepath = filepath.clone();
                 tokio::spawn(async move {
-                    let point = load_point(&filepath).await.expect("load point");
+                    let mut point = load_point(&filepath).await.expect("load point");
 
-                    let frames = extract_waveforms_corrected(&point);
-                    let processed = apply_waveforms(&frames, &PreprocessParams::default().steps)
-                        .expect("preprocess");
+                    // Дельты считаются по абсолютным временам кадров, поэтому
+                    // известный сдвиг (тот же, что в `extract_waveforms_corrected`)
+                    // снимаем до потребляющей материализации.
+                    for channel in &mut point.channels {
+                        for block in &mut channel.blocks {
+                            for frame in &mut block.frames {
+                                frame.time = correct_frame_time(frame.time);
+                            }
+                        }
+                    }
 
-                    let times = frames
-                        .into_iter()
+                    // Сырые коды дальше обработки не нужны: потребляющая
+                    // материализация сразу отдаёт и отсчёты, и детекцию.
+                    let owned = apply_waveforms_owned(
+                        point,
+                        &PreprocessParams::default().steps,
+                        None,
+                        TRAPEZOID_DEFAULT.reset_detection(),
+                    )
+                    .expect("preprocess");
+
+                    let times = owned
+                        .processed
+                        .iter()
                         .flat_map(|(time, frame)| {
-                            let detection =
-                                detect_frame(&frame, TRAPEZOID_DEFAULT.reset_detection());
-                            let mut frame_times = extract_frame(
-                                &processed[&time],
-                                &detection,
-                                &TRAPEZOID_DEFAULT,
-                                None,
-                            )
-                            .expect("process")
-                            .into_iter()
-                            .filter_map(|(_ev_time, event)| {
-                                if let FrameEvent::Event { .. } = event {
-                                    if precise {
-                                        Some(time + _ev_time as u64)
-                                    } else {
-                                        Some(time)
-                                    }
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect::<HashSet<_>>()
-                            .into_iter()
-                            .collect::<Vec<_>>();
+                            let detection = owned.detection.get(time).cloned().unwrap_or_default();
+                            let mut frame_times =
+                                extract_frame(frame, &detection, &TRAPEZOID_DEFAULT, None)
+                                    .expect("process")
+                                    .into_iter()
+                                    .filter_map(|(_ev_time, event)| {
+                                        if let FrameEvent::Event { .. } = event {
+                                            if precise {
+                                                Some(*time + _ev_time)
+                                            } else {
+                                                Some(*time)
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .collect::<HashSet<_>>()
+                                    .into_iter()
+                                    .collect::<Vec<_>>();
 
                             frame_times.sort();
                             frame_times

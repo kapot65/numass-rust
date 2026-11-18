@@ -365,7 +365,7 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    use crate::preprocess::{PreprocessParams, apply_waveforms};
+    use crate::preprocess::{PreprocessParams, apply_waveforms_borrowed};
 
     fn ints(df: &DataFrame, name: &str) -> Vec<Option<i64>> {
         let column = df.column(name).expect("column exists");
@@ -454,7 +454,8 @@ mod tests {
         waveform.extend([80i16; 10]);
         let frame = BTreeMap::from([(0u8, waveform.as_slice())]);
         let waveforms = BTreeMap::from([(5u64, frame)]);
-        let processed = apply_waveforms(&waveforms, &PreprocessParams::average().steps).unwrap();
+        let processed =
+            apply_waveforms_borrowed(&waveforms, &PreprocessParams::average().steps, None).unwrap();
         let df = processed.to_polars();
 
         assert_eq!(df.height(), 1);

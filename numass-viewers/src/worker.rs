@@ -23,8 +23,8 @@
 //!   получает `Err` для всех активных задач, воркер пересоздается лениво;
 //!   так же трактуется и неуспешная wasm-инициализация воркера (`INIT_ERROR`).
 //!
-//! На нативе воркер не входит в исполнение: [`apply_waveforms_with`] здесь —
-//! прямой вызов `numass_processing::preprocess::apply_waveforms_with`. Одна
+//! На нативе воркер не входит в исполнение: [`apply_waveforms_borrowed`] здесь —
+//! прямой вызов `numass_processing::preprocess::apply_waveforms_borrowed`. Одна
 //! сигнатура у обеих платформ, вся разница — где физически живут скрипты.
 
 use std::collections::BTreeMap;
@@ -111,14 +111,14 @@ pub(crate) struct ScriptReply {
 ///
 /// Одинаковая сигнатура у обеих платформ: вьюверы зовут этот вызов изоморфно,
 /// и `point` в скрипте — тот же глобал, что и у прямого прогона.
-pub(crate) async fn apply_waveforms_with(
+pub(crate) async fn apply_waveforms_borrowed(
     waveforms: &NumassWaveformsFast<'_>,
     steps: &[PreprocessStep],
     point: Option<&StaticPointParams>,
 ) -> Result<ProcessedPoint, NumassError> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        numass_processing::preprocess::apply_waveforms_with(waveforms, steps, point)
+        numass_processing::preprocess::apply_waveforms_borrowed(waveforms, steps, point)
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -129,7 +129,9 @@ pub(crate) async fn apply_waveforms_with(
             .iter()
             .any(|s| matches!(s, PreprocessStep::Script { .. }))
         {
-            return numass_processing::preprocess::apply_waveforms_with(waveforms, steps, point);
+            return numass_processing::preprocess::apply_waveforms_borrowed(
+                waveforms, steps, point,
+            );
         }
         let request = WorkerRequest {
             id: reserve_id(),
@@ -284,7 +286,7 @@ fn dispatch_script(task: ScriptTask) -> ScriptReply {
         };
     }
 
-    match numass_processing::preprocess::apply_waveforms_with(
+    match numass_processing::preprocess::apply_waveforms_borrowed(
         &waveforms,
         &task.steps,
         task.point.as_ref(),

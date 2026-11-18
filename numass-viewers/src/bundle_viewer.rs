@@ -67,7 +67,8 @@ async fn point_to_chunks(
     let meta_params = StaticPointParams::from_prepared_point(meta, &point)?;
     let raw = extract_waveforms(&point);
     let processed =
-        crate::worker::apply_waveforms_with(&raw, &preprocess.steps, Some(&meta_params)).await?;
+        crate::worker::apply_waveforms_borrowed(&raw, &preprocess.steps, Some(&meta_params))
+            .await?;
     // Детекторы по сырым кодам — пока карта кадров жива.
     let detection = raw
         .iter()

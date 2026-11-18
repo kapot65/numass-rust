@@ -7,10 +7,7 @@ use std::{
 use dataforge::DFMessage;
 use numass_processing::{
     numass::{self, protos::rsb_event::Point},
-    preprocess::{
-        PreprocessParams, apply_waveforms, extract_waveforms_corrected, histogram_peaks,
-        samples_histogram,
-    },
+    preprocess::{PreprocessParams, apply_waveforms_owned, histogram_peaks, samples_histogram},
 };
 use plotly::{
     Plot, Scatter,
@@ -48,10 +45,19 @@ async fn main() {
 
                     let point = Point::parse_from_bytes(&data).unwrap();
 
-                    let waveforms = extract_waveforms_corrected(&point);
-                    let filtered =
-                        apply_waveforms(&waveforms, &PreprocessParams::trapezoid_fir().steps)
-                            .expect("preprocess");
+                    let channels = point
+                        .channels
+                        .iter()
+                        .map(|channel| channel.id as u8)
+                        .collect::<Vec<_>>();
+                    let filtered = apply_waveforms_owned(
+                        point,
+                        &PreprocessParams::trapezoid_fir().steps,
+                        None,
+                        None,
+                    )
+                    .expect("preprocess")
+                    .processed;
                     let baseline = histogram_peaks(&samples_histogram(
                         &filtered,
                         numass_processing::preprocess::POINT_BASELINE_MIN,
@@ -60,12 +66,12 @@ async fn main() {
                     ));
                     println!("{baseline:?}");
 
-                    point.channels.iter().for_each(|ch| {
+                    channels.iter().for_each(|ch| {
                         let baseline = filtered
                             .values()
-                            .filter_map(|frame| frame.get(&(ch.id as u8)))
+                            .filter_map(|frame| frame.get(ch))
                             .flat_map(|channel| channel.samples.iter().copied())
-                            .map(|val| (val - baseline[ch.id as usize]) as f64)
+                            .map(|val| (val - baseline[*ch as usize]) as f64)
                             .collect::<Vec<_>>();
                         if !baseline.is_empty() {
                             let dev = baseline.as_slice().std_dev();
@@ -73,7 +79,7 @@ async fn main() {
 
                             let mut baseline_plot = baseline_plot.lock().unwrap();
                             baseline_plot
-                                .entry(ch.id as u8)
+                                .entry(*ch)
                                 .or_insert(vec![])
                                 .push((start_time, mean, dev))
                         }

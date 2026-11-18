@@ -11,8 +11,8 @@
 //! ```
 //!
 //! Вход — реальная тестовая точка из `resources/test`. Предобработка
-//! (materialize + FIR/baseline) и детекторы сброса/переполнения по сырым кодам
-//! выполняются до таймера: участков, зависящих от фичи, у них нет. Таймер
+//! (материализация + FIR/baseline) и детекторы сброса/переполнения по сырым
+//! кодам выполняются до таймера: участков, зависящих от фичи, у них нет. Таймер
 //! охватывает `extract_processed` (внутри — `extract_frame` c `&mut None`)
 //! и `post_process` (внутри — `post_process_frame`/`merge_splits` c `None`),
 //! т.е. ровно режим «фича egui, но ui = None» в сборке с фичей.
@@ -20,17 +20,17 @@
 //! Известное по чтению кода место, где «фича без рисования» всё равно
 //! работает: пакетный прогон не должен собирать геометрию следа.
 
-use std::{collections::BTreeMap, hint::black_box, path::Path, time::Instant};
+use std::{hint::black_box, path::Path, time::Instant};
 
 use numass_processing::postprocess::{
     MergeChannelRule, PostProcessParams, PostProcessStep, post_process,
 };
 use numass_processing::preprocess::{
-    PreprocessParams, ProcessedPoint, StaticPointParams, apply_waveforms_with,
-    extract_waveforms_corrected,
+    OwnedPoint, PreprocessParams, StaticPointParams, apply_waveforms_owned,
 };
 use numass_processing::process::{
-    Algorithm, LONGDIFF_DEFAULT, ProcessParams, TRAPEZOID_DEFAULT, detect_frame, extract_processed,
+    Algorithm, HW_RESET_DEFAULT, LONGDIFF_DEFAULT, ProcessParams, TRAPEZOID_DEFAULT,
+    extract_processed,
 };
 use numass_processing::storage::{load_meta_sync, load_point_sync};
 use numass_processing::types::time_ns;
@@ -83,33 +83,43 @@ fn main() {
 
     let meta = load_meta_sync(&point_path).expect("load_meta_sync failed");
     let static_params = StaticPointParams::from_point(meta, &point).expect("static params");
-    let raw = extract_waveforms_corrected(&point);
-    let frames = raw.len();
-    println!(
-        "frames: {frames}, frame_len = {} ns",
-        time_ns(static_params.frame_len)
-    );
+    drop(point);
 
     // Предобработка вне таймера: в apply-пути нет участков, зависящих от egui,
-    // поэтому входные данные для extract идентичны в обеих сборках.
+    // поэтому входные данные для extract идентичны в обеих сборках. Сырые коды
+    // нужны только здесь: дальше работают отсчёты и готовая детекция.
     let prep_avg = PreprocessParams::default();
     let prep_trap = PreprocessParams::trapezoid();
     let t1 = Instant::now();
-    let processed_avg: ProcessedPoint =
-        apply_waveforms_with(&raw, &prep_avg.steps, Some(&static_params))
-            .expect("preprocess average failed");
-    let processed_trap: ProcessedPoint =
-        apply_waveforms_with(&raw, &prep_trap.steps, Some(&static_params))
-            .expect("preprocess trapezoid failed");
+    let owned_avg = apply_waveforms_owned(
+        load_point_sync(&point_path).expect("load_point_sync failed"),
+        &prep_avg.steps,
+        Some(&static_params),
+        Some(&HW_RESET_DEFAULT),
+    )
+    .expect("preprocess average failed");
+    let owned_trap = apply_waveforms_owned(
+        load_point_sync(&point_path).expect("load_point_sync failed"),
+        &prep_trap.steps,
+        Some(&static_params),
+        Some(&HW_RESET_DEFAULT),
+    )
+    .expect("preprocess trapezoid failed");
     println!(
         "preprocess (avg-trap chain, вне таймера): {:.2} s",
         t1.elapsed().as_secs_f64()
     );
 
-    let cases: &[(&str, &ProcessedPoint, ProcessParams)] = &[
+    let frames = owned_avg.processed.len();
+    println!(
+        "frames: {frames}, frame_len = {} ns",
+        time_ns(static_params.frame_len)
+    );
+
+    let cases: &[(&str, &OwnedPoint, ProcessParams)] = &[
         (
             "Average",
-            &processed_avg,
+            &owned_avg,
             ProcessParams {
                 algorithm: Algorithm::Average {},
                 convert_to_kev: true,
@@ -117,7 +127,7 @@ fn main() {
         ),
         (
             "Max",
-            &processed_avg,
+            &owned_avg,
             ProcessParams {
                 algorithm: Algorithm::Max {},
                 convert_to_kev: true,
@@ -125,7 +135,7 @@ fn main() {
         ),
         (
             "LongDiff",
-            &processed_avg,
+            &owned_avg,
             ProcessParams {
                 algorithm: LONGDIFF_DEFAULT,
                 convert_to_kev: true,
@@ -133,7 +143,7 @@ fn main() {
         ),
         (
             "Trapezoid",
-            &processed_trap,
+            &owned_trap,
             ProcessParams {
                 algorithm: TRAPEZOID_DEFAULT,
                 convert_to_kev: true,
@@ -141,20 +151,9 @@ fn main() {
         ),
     ];
 
-    for (name, processed, params) in cases {
-        // Детекторы по сырым кодам — вне таймера: `extract` их только читает.
-        let detection = raw
-            .iter()
-            .map(|(time, frame)| {
-                (
-                    *time,
-                    detect_frame(frame, params.algorithm.reset_detection()),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-
+    for (name, owned, params) in cases {
         // Отдельный прогон вне таймера: контекст (число событий) и лишний прогрев.
-        let event_count: usize = extract_processed(processed, &detection, params)
+        let event_count: usize = extract_processed(&owned.processed, &owned.detection, params)
             .map(|events| events.values().map(Vec::len).sum())
             .expect("extract failed");
         println!("\n[{name}] events per point: {event_count}");
@@ -165,7 +164,7 @@ fn main() {
             || {
                 for _ in 0..POINTS_PER_REP {
                     black_box(
-                        extract_processed(processed, &detection, params)
+                        extract_processed(&owned.processed, &owned.detection, params)
                             .expect("extract stage failed"),
                     );
                 }
@@ -189,7 +188,7 @@ fn main() {
                 frames * POINTS_PER_REP,
                 || {
                     for _ in 0..POINTS_PER_REP {
-                        let events = extract_processed(processed, &detection, params)
+                        let events = extract_processed(&owned.processed, &owned.detection, params)
                             .expect("extract stage failed");
                         black_box(
                             post_process((events, sp.clone()), &post_params)

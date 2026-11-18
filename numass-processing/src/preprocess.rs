@@ -17,9 +17,7 @@ use crate::{
     histogram::PointHistogram,
     process::{FrameDetection, HWResetParams, detect_overflow, detect_reset_channel},
     script::{PreprocessHost, ScriptRuntime},
-    types::{
-        NumassFrameFast, NumassWaveforms, NumassWaveformsFast, Time, bin_time, nanoseconds, time_ns,
-    },
+    types::{NumassFrameFast, NumassWaveformsFast, Time, bin_time, nanoseconds, time_ns},
     utils::correct_frame_time,
 };
 
@@ -383,21 +381,14 @@ pub type ProcessedPoint = BTreeMap<u64, ProcessedFrame>;
 
 /// Материализует сырые кадры в `f32` и проводит каждый шаг ровно один раз.
 ///
-/// Скриптовый шаг видит `point == nil`. Для прогона с метаданными —
-/// [`apply_waveforms_with`].
+/// Сырые кадры остаются у вызывающего: эта функция нужна там, где они
+/// действительно живы одновременно с обработанными — превью-вьюверы, питоновские
+/// биндинги и wasm-воркер скриптов. Для batch-пути (сырые коды больше не нужны)
+/// есть [`apply_waveforms_owned`]: она забирает точку и не держит вторую копию.
 ///
-/// Ошибку (скриптовый шаг) возвращает, не тратя ресурсов на последующие шаги.
-pub fn apply_waveforms(
-    waveforms: &NumassWaveformsFast<'_>,
-    steps: &[PreprocessStep],
-) -> Result<ProcessedPoint, NumassError> {
-    apply_waveforms_with(waveforms, steps, None)
-}
-
-/// Как [`apply_waveforms`], но скрипт получает параметры точки.
-///
+/// `point` — параметры точки для скриптового шага (`None` — `point == nil`).
 /// Точка раскладывается в таблицу один раз на прогон, не на кадр.
-pub fn apply_waveforms_with(
+pub fn apply_waveforms_borrowed(
     waveforms: &NumassWaveformsFast<'_>,
     steps: &[PreprocessStep],
     point: Option<&StaticPointParams>,
@@ -418,18 +409,18 @@ pub struct OwnedPoint {
     pub detection: BTreeMap<u64, FrameDetection>,
 }
 
-/// Как [`apply_waveforms_with`], но забирает точку по значению.
+/// Материализует точку в `f32`, забирая её по значению.
 ///
 /// Байты кадров конвертируются в `f32` по одному и сразу освобождаются,
 /// поэтому вторая полная копия данных точки в памяти не живёт: для точек
 /// с миллионами кадров это заметная экономия. Пока байты кадра живы,
 /// по ним же считаются детекторы сброса и переполнения ([`FrameDetection`]).
 ///
-/// Точка должна быть уже подготовлена
-/// [`prepare_point`](crate::prepare::prepare_point) — время кадров берётся как
-/// есть, а повтор `(канал, время)` невозможен (он либо ошибка, либо отброшен).
+/// Время кадров берётся как есть: в batch-пути его нормализует
+/// [`prepare_point`](crate::prepare::prepare_point) (тогда же отсекаются
+/// дубликаты `(канал, время)` — иначе здесь они слились бы без проверки).
 ///
-/// Группировка та же, что у [`extract_waveforms`] + [`apply_waveforms_with`]:
+/// Группировка та же, что у [`extract_waveforms`] + [`apply_waveforms_borrowed`]:
 /// ключ — время кадра, канал — `channel.id`.
 pub fn apply_waveforms_owned(
     point: rsb_event::Point,
@@ -827,21 +818,6 @@ fn extract_waveforms_with(
     waveforms
 }
 
-pub fn waveforms_fast_copy(waveforms: NumassWaveformsFast) -> NumassWaveforms {
-    waveforms
-        .iter()
-        .map(|(&time, channels)| {
-            (
-                time,
-                channels
-                    .iter()
-                    .map(|(&channel, &waveform)| (channel, waveform.to_vec()))
-                    .collect::<BTreeMap<_, _>>(),
-            )
-        })
-        .collect::<BTreeMap<_, _>>()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -926,7 +902,7 @@ mod tests {
     }
 
     /// Потребляющая материализация даёт те же числа и ту же группировку,
-    /// что и путь через `extract_waveforms` + `apply_waveforms_with`.
+    /// что и путь через `extract_waveforms` + `apply_waveforms_borrowed`.
     #[test]
     fn owned_materialization_matches_borrowed() {
         use rsb_event::point::channel::block::Frame;
@@ -977,7 +953,7 @@ mod tests {
         };
 
         let steps = PreprocessParams::average().steps;
-        let borrowed = apply_waveforms(&extract_waveforms(&point), &steps).unwrap();
+        let borrowed = apply_waveforms_borrowed(&extract_waveforms(&point), &steps, None).unwrap();
         let owned = apply_waveforms_owned(point, &steps, None, None).unwrap();
 
         assert_eq!(borrowed.len(), 2);
@@ -1093,7 +1069,8 @@ mod tests {
     fn one_frame(waveform: &[i16]) -> (NumassWaveformsFast<'_>, ProcessedFrame) {
         let frame = BTreeMap::from([(0u8, waveform)]);
         let waveforms = BTreeMap::from([(0u64, frame.clone())]);
-        let processed = apply_waveforms(&waveforms, &PreprocessParams::average().steps).unwrap();
+        let processed =
+            apply_waveforms_borrowed(&waveforms, &PreprocessParams::average().steps, None).unwrap();
         (waveforms, processed.into_iter().next().unwrap().1)
     }
 
@@ -1131,7 +1108,7 @@ mod tests {
             max: POINT_BASELINE_MAX,
             step: POINT_BASELINE_STEP,
         })];
-        let processed = apply_waveforms(&waveforms, &steps).unwrap();
+        let processed = apply_waveforms_borrowed(&waveforms, &steps, None).unwrap();
         // бин (10 - 2) / 0.5 = 16, центр бина 10.25
         let expected = 10.0 - 10.25;
         assert!(
@@ -1160,7 +1137,7 @@ mod tests {
             }),
         ];
 
-        let processed = apply_waveforms(&waveforms, &steps).unwrap();
+        let processed = apply_waveforms_borrowed(&waveforms, &steps, None).unwrap();
         let channel = &processed[&1][&0];
         let once = emulate_fir(
             &waveform
@@ -1280,7 +1257,8 @@ mod tests {
         let second = [10i16, 20, 30];
         let frame = BTreeMap::from([(0u8, first.as_slice()), (1u8, second.as_slice())]);
         let waveforms = BTreeMap::from([(0u64, frame)]);
-        let processed = apply_waveforms(&waveforms, &[PreprocessStep::Merge {}]).unwrap();
+        let processed =
+            apply_waveforms_borrowed(&waveforms, &[PreprocessStep::Merge {}], None).unwrap();
 
         let frame = &processed[&0];
         assert_eq!(frame.len(), 1);
@@ -1301,7 +1279,7 @@ mod tests {
             PreprocessStep::Merge {},
         ];
 
-        let processed = apply_waveforms(&waveforms, &steps).unwrap();
+        let processed = apply_waveforms_borrowed(&waveforms, &steps, None).unwrap();
 
         let frame = &processed[&1];
         assert_eq!(frame.len(), 1);
@@ -1324,14 +1302,16 @@ mod tests {
         let frame = BTreeMap::from([(0u8, waveform.as_slice())]);
         let waveforms = BTreeMap::from([(0u64, frame)]);
 
-        let scripted = apply_waveforms(
+        let scripted = apply_waveforms_borrowed(
             &waveforms,
             &[PreprocessStep::Script {
                 source: AVERAGE_SCRIPT.to_owned(),
             }],
+            None,
         )
         .unwrap();
-        let builtin = apply_waveforms(&waveforms, &PreprocessParams::average().steps).unwrap();
+        let builtin =
+            apply_waveforms_borrowed(&waveforms, &PreprocessParams::average().steps, None).unwrap();
 
         assert_eq!(scripted[&0][&0].samples, builtin[&0][&0].samples);
         assert_eq!(scripted[&0][&0].delay, builtin[&0][&0].delay);
@@ -1389,7 +1369,7 @@ mod tests {
             end
         "#;
 
-        let processed = apply_waveforms_with(
+        let processed = apply_waveforms_borrowed(
             &waveforms,
             &[PreprocessStep::Script {
                 source: source.to_owned(),
@@ -1411,11 +1391,12 @@ mod tests {
         let waveforms = BTreeMap::from([(0u64, frame)]);
 
         // Ошибка парсинга.
-        let parsed = apply_waveforms(
+        let parsed = apply_waveforms_borrowed(
             &waveforms,
             &[PreprocessStep::Script {
                 source: "return function(frame".to_owned(),
             }],
+            None,
         );
         let NumassError::Script(err) = parsed.expect_err("syntax must fail") else {
             panic!("parse failure must be NumassError::Script")
@@ -1424,11 +1405,12 @@ mod tests {
         assert!(err.to_string().contains("Expected"), "{err}");
 
         // Ошибка исполнения на первом же кадре.
-        let run = apply_waveforms(
+        let run = apply_waveforms_borrowed(
             &waveforms,
             &[PreprocessStep::Script {
                 source: "return function(frame) error('boom in script') end".to_owned(),
             }],
+            None,
         );
         let NumassError::Script(err) = run.expect_err("runtime must fail") else {
             panic!("runtime failure must be NumassError::Script")

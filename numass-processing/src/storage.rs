@@ -318,7 +318,26 @@ pub async fn load_point(filepath: &Path) -> Result<rsb_event::Point, LoadPointEr
             .map_err(|err| LoadPointError::from(std::io::Error::other(err)))?
     }
 
-    // Wasm не умеет читать файл потоково: диапазон приходит по HTTP целиком.
+    // Wasm — единственное место, где точка ещё грузится с двойным буфером:
+    // `read_range` забирает секцию данных целиком (`GET /files/...` — это WebDAV
+    // с поддержкой `Range`), а `point_from_data` разбирает её в `Point`. Пик ≈ 2S.
+    //
+    // Потоковый разбор прямо с WebDAV решено отложить. Транспорт это позволяет
+    // (тело ответа в браузере — `ReadableStream`, можно тянуть открытый `Range`
+    // порциями), но `rust-protobuf` синхронный, а на async-тело в wasm не
+    // заблокируешься: потоково — только свой разбор фрейминга protobuf.
+    // - По каналам (`Point.channels` — repeated length-delimited): пик ~1.15S,
+    //   ~100-150 строк varint-разбора плюс сравнительный тест с `parse_from_bytes`.
+    // - По кадрам (три уровня вложенности): пик ~1.0S, но ~250+ строк и выше риск
+    //   тихо потерять часть точки.
+    //
+    // Выигрыш ограничен: сырую точку в wasm грузят только waveform-вьюверы
+    // (bundle/point/filtered), batch-путь веба уже идёт через сервер
+    // (`/api/process/histogram`), а `Point` целиком всё равно нужен браузеру для
+    // отрисовки. Поэтому выгоднее отдавать с сервера готовые для рисования
+    // данные (децимация/чанки), а не ускорять доставку точки. Если всё же
+    // делать потоково — начинать с варианта «по каналам», держать это за
+    // `read_range` и оставить fallback на `parse_from_bytes`.
     #[cfg(target_arch = "wasm32")]
     {
         let header_bytes = read_range(filepath, 0, DF_HEADER_LEN).await?;

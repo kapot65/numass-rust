@@ -317,7 +317,7 @@ struct Frame {
     time: u64,
 }
 
-/// Точка после [`apply_waveforms`].
+/// Точка после [`apply_waveforms_borrowed`].
 #[cfg_attr(feature = "stubgen", pyo3_stub_gen::derive::gen_stub_pyclass)]
 #[pyclass(module = "numass_processing")]
 struct ProcessedPoint {
@@ -474,7 +474,7 @@ fn extract_waveforms(point: Py<Point>) -> Waveforms {
     Waveforms { point }
 }
 
-/// Те же шаги, что `preprocess::apply_waveforms`.
+/// Те же шаги, что `preprocess::apply_waveforms_borrowed`.
 ///
 /// Ошибка шага скрипта (парсинг/исполнение) — исключение (`SyntaxError`/
 /// `RuntimeError`), процесс не умирает.
@@ -488,7 +488,8 @@ fn apply_waveforms(
     let point = waveforms.point.borrow(py);
     let fast = crate::preprocess::extract_waveforms_corrected(&point.inner);
     Ok(ProcessedPoint {
-        inner: crate::preprocess::apply_waveforms(&fast, &steps).map_err(pipeline_error)?,
+        inner: crate::preprocess::apply_waveforms_borrowed(&fast, &steps, None)
+            .map_err(pipeline_error)?,
     })
 }
 
