@@ -509,7 +509,8 @@ fn apply_frame(
     })
 }
 
-/// События точки. `processed` и `waveforms` — одна точка после предобработки.
+/// События точки. `processed` и `waveforms` — одна точка после предобработки;
+/// сырые коды `waveforms` нужны детекторам сброса и переполнения.
 ///
 /// Тот же проход, что `process::extract_processed`: `extract_frame` по каждому
 /// кадру и перевод амплитуды в кэВ, если `process.convert_to_kev`.
@@ -535,16 +536,26 @@ fn extract_processed(
     }
     let point = waveforms.point.borrow(py);
     let raw = crate::preprocess::extract_waveforms_corrected(&point.inner);
+    let detection = raw
+        .iter()
+        .map(|(time, frame)| {
+            (
+                *time,
+                crate::process::detect_frame(frame, process.algorithm.reset_detection()),
+            )
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
     Ok(NumassEvents {
-        inner: crate::process::extract_processed(&processed.inner, &raw, &process)
+        inner: crate::process::extract_processed(&processed.inner, &detection, &process)
             .map_err(pipeline_error)?,
     })
 }
 
 /// Те же аргументы, что `process::extract_frame`.
 ///
-/// `trace` — словарь [`DebugTrace`]. `{}` принимается и возвращается
-/// заполненным; `None` и пропущенный аргумент след не пишут.
+/// `frame` — сырые коды этого кадра: по ним работают детекторы сброса
+/// и переполнения. `trace` — словарь [`DebugTrace`]. `{}` принимается
+/// и возвращается заполненным; `None` и пропущенный аргумент след не пишут.
 #[cfg_attr(feature = "stubgen", pyo3_stub_gen::derive::gen_stub_pyfunction)]
 #[cfg_attr(not(feature = "stubgen"), pyo3_stub_gen_derive::remove_gen_stub)]
 #[pyfunction]
@@ -564,12 +575,14 @@ fn extract_frame(
     let Some(raw) = frame_at(&point.inner, frame.time) else {
         return Err(PyKeyError::new_err(frame.time));
     };
+    let detection = crate::process::detect_frame(&raw, algorithm.reset_detection());
     let mut owned = match trace.as_ref() {
         Some(trace) => Some(parse_json_dict(py, trace.bind(py))?),
         None => None,
     };
-    let events = crate::process::extract_frame(&processed.inner, &raw, &algorithm, owned.as_mut())
-        .map_err(pipeline_error)?;
+    let events =
+        crate::process::extract_frame(&processed.inner, &detection, &algorithm, owned.as_mut())
+            .map_err(pipeline_error)?;
     if let (Some(trace), Some(owned)) = (trace, owned) {
         fill_dict(py, &trace, &owned)?;
     }

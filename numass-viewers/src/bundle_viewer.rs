@@ -9,7 +9,7 @@ use numass_processing::{
     postprocess::{PostProcessParams, post_process},
     prepare::{PreparedPoint, chunk_index, prepare_point},
     preprocess::{PreprocessParams, StaticPointParams, extract_waveforms},
-    process::{ProcessParams, extract_processed},
+    process::{ProcessParams, detect_frame, extract_processed},
     storage::{load_meta, load_point},
     types::{FrameEvent, Time, millisecond, nanosecond, nanoseconds, time_ns},
     utils::{color_for_index, format_time, timeline_bound, waveform_hover_label},
@@ -68,10 +68,18 @@ async fn point_to_chunks(
     let raw = extract_waveforms(&point);
     let processed =
         crate::worker::apply_waveforms_with(&raw, &preprocess.steps, Some(&meta_params)).await?;
-    let (events, _) = post_process(
-        (extract_processed(&processed, &raw, &process)?, meta_params),
-        &postprocess,
-    )?;
+    // Детекторы по сырым кодам — пока карта кадров жива.
+    let detection = raw
+        .iter()
+        .map(|(time, frame)| {
+            (
+                *time,
+                detect_frame(frame, process.algorithm.reset_detection()),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let events = extract_processed(&processed, &detection, &process)?;
+    let (events, _) = post_process((events, meta_params), &postprocess)?;
 
     let mut chunks = vec![vec![]];
 

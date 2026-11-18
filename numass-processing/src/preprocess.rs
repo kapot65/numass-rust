@@ -15,6 +15,7 @@ use crate::error::NumassError;
 use crate::{
     debug_trace::DebugTrace,
     histogram::PointHistogram,
+    process::{FrameDetection, HWResetParams, detect_overflow, detect_reset_channel},
     script::{PreprocessHost, ScriptRuntime},
     types::{
         NumassFrameFast, NumassWaveforms, NumassWaveformsFast, Time, bin_time, nanoseconds, time_ns,
@@ -409,6 +410,82 @@ pub fn apply_waveforms_with(
     Ok(buffers)
 }
 
+/// Результат потребляющей материализации точки.
+pub struct OwnedPoint {
+    /// Предобработанные отсчёты.
+    pub processed: ProcessedPoint,
+    /// Результат детекторов по сырым кодам, по времени кадра.
+    pub detection: BTreeMap<u64, FrameDetection>,
+}
+
+/// Как [`apply_waveforms_with`], но забирает точку по значению.
+///
+/// Байты кадров конвертируются в `f32` по одному и сразу освобождаются,
+/// поэтому вторая полная копия данных точки в памяти не живёт: для точек
+/// с миллионами кадров это заметная экономия. Пока байты кадра живы,
+/// по ним же считаются детекторы сброса и переполнения ([`FrameDetection`]).
+///
+/// Точка должна быть уже подготовлена
+/// [`prepare_point`](crate::prepare::prepare_point) — время кадров берётся как
+/// есть, а повтор `(канал, время)` невозможен (он либо ошибка, либо отброшен).
+///
+/// Группировка та же, что у [`extract_waveforms`] + [`apply_waveforms_with`]:
+/// ключ — время кадра, канал — `channel.id`.
+pub fn apply_waveforms_owned(
+    point: rsb_event::Point,
+    steps: &[PreprocessStep],
+    static_params: Option<&StaticPointParams>,
+    reset_detection: Option<&HWResetParams>,
+) -> Result<OwnedPoint, NumassError> {
+    let mut buffers = ProcessedPoint::new();
+    let mut detection: BTreeMap<u64, FrameDetection> = BTreeMap::new();
+
+    for channel in point.channels {
+        let id = channel.id as u8;
+        for block in channel.blocks {
+            for frame in block.frames {
+                let time = frame.time;
+                // `raw` живёт только эту итерацию: отсчёты кадра больше никому
+                // не нужны, кроме детекторов ниже.
+                let raw = raw_samples(&frame.data);
+
+                if let Some(params) = reset_detection
+                    && let Some((start, end)) = detect_reset_channel(&raw, params)
+                {
+                    let frame_detection = detection.entry(time).or_default();
+                    frame_detection.reset = Some(match frame_detection.reset {
+                        Some((reset_start, reset_end)) => {
+                            (start.min(reset_start), end.max(reset_end))
+                        }
+                        None => (start, end),
+                    });
+                }
+                if let Some(index) = detect_overflow(id, &raw) {
+                    detection
+                        .entry(time)
+                        .or_default()
+                        .overflow
+                        .push((id, index, raw.len()));
+                }
+
+                buffers.entry(time).or_default().insert(
+                    id,
+                    ChannelSamples {
+                        samples: samples_from_raw(&raw),
+                        delay: 0,
+                    },
+                );
+            }
+        }
+    }
+
+    apply_steps(&mut buffers, steps, static_params, None)?;
+    Ok(OwnedPoint {
+        processed: buffers,
+        detection,
+    })
+}
+
 /// Та же цепочка на одном кадре. `Baseline::Point` видит только этот кадр.
 /// Скрипт видит `point == nil`.
 pub fn apply_frame(
@@ -440,11 +517,26 @@ fn materialize(frame: &NumassFrameFast<'_>) -> ProcessedFrame {
             (
                 *channel,
                 ChannelSamples {
-                    samples: waveform.iter().map(|sample| *sample as f32).collect(),
+                    samples: samples_from_raw(waveform),
                     delay: 0,
                 },
             )
         })
+        .collect()
+}
+
+/// Отсчёты канала в `f32`: `i16` в `f32` переводится точно.
+fn samples_from_raw(raw: &[i16]) -> Vec<f32> {
+    raw.iter().map(|sample| *sample as f32).collect()
+}
+
+/// Отсчёты сырого кадра как `i16` (native-endian), `data.len() / 2` штук —
+/// ровно то, что даёт [`frame_to_waveform`].
+fn raw_samples(data: &[u8]) -> Vec<i16> {
+    data.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| i16::from_ne_bytes(*pair))
         .collect()
 }
 
@@ -833,9 +925,145 @@ mod tests {
         }
     }
 
+    /// Потребляющая материализация даёт те же числа и ту же группировку,
+    /// что и путь через `extract_waveforms` + `apply_waveforms_with`.
+    #[test]
+    fn owned_materialization_matches_borrowed() {
+        use rsb_event::point::channel::block::Frame;
+
+        let samples = |values: [i16; 3]| {
+            values
+                .iter()
+                .flat_map(|value| value.to_ne_bytes())
+                .collect::<Vec<u8>>()
+        };
+
+        let point = rsb_event::Point {
+            channels: vec![
+                rsb_event::point::Channel {
+                    id: 0,
+                    blocks: vec![rsb_event::point::channel::Block {
+                        frames: vec![
+                            Frame {
+                                time: 5,
+                                data: samples([1, -2, 3]),
+                                ..Default::default()
+                            },
+                            Frame {
+                                time: 9,
+                                data: samples([4, 5, 6]),
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                rsb_event::point::Channel {
+                    id: 1,
+                    blocks: vec![rsb_event::point::channel::Block {
+                        // тот же кадр времени 5 — каналы сливаются в один кадр
+                        frames: vec![Frame {
+                            time: 5,
+                            data: samples([7, 8, 9]),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let steps = PreprocessParams::average().steps;
+        let borrowed = apply_waveforms(&extract_waveforms(&point), &steps).unwrap();
+        let owned = apply_waveforms_owned(point, &steps, None, None).unwrap();
+
+        assert_eq!(borrowed.len(), 2);
+        assert_eq!(
+            borrowed.keys().collect::<Vec<_>>(),
+            owned.processed.keys().collect::<Vec<_>>()
+        );
+        // Детекция не запрашивалась — записи нет.
+        assert!(owned.detection.is_empty());
+        for (time, frame) in &borrowed {
+            let owned_frame = &owned.processed[time];
+            assert_eq!(
+                frame.keys().collect::<Vec<_>>(),
+                owned_frame.keys().collect::<Vec<_>>()
+            );
+            for (channel, samples) in frame {
+                assert_eq!(samples.samples, owned_frame[channel].samples);
+                assert_eq!(samples.delay, owned_frame[channel].delay);
+            }
+        }
+    }
+
+    /// Детекторы в потребляющем пути дают то же, что [`detect_frame`]
+    /// по сырому кадру: числа сбросов и переполнений не должны меняться.
+    #[test]
+    fn owned_detection_matches_raw_frame_detection() {
+        use crate::process::{HWResetParams, detect_frame};
+
+        let samples = |values: [i16; 4]| {
+            values
+                .iter()
+                .flat_map(|value| value.to_ne_bytes())
+                .collect::<Vec<u8>>()
+        };
+
+        let point = rsb_event::Point {
+            channels: vec![
+                rsb_event::point::Channel {
+                    id: 0,
+                    blocks: vec![rsb_event::point::channel::Block {
+                        frames: vec![Frame {
+                            time: 5,
+                            // спад 1000 → 0 на отсчёте 1
+                            data: samples([1000, 1000, 0, 0]),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                rsb_event::point::Channel {
+                    id: 1,
+                    blocks: vec![rsb_event::point::channel::Block {
+                        frames: vec![Frame {
+                            time: 5,
+                            // маркер переполнения канала 1 на отсчёте 2
+                            data: samples([0, 0, 8189, 0]),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let params = HWResetParams {
+            window: 1,
+            treshold: 800,
+            size: 4,
+        };
+        let waveforms = extract_waveforms(&point);
+        let expected = detect_frame(&waveforms[&5], Some(&params));
+        let owned = apply_waveforms_owned(point, &[], None, Some(&params)).unwrap();
+
+        // Канал 0 даёт спад на 1 (→ 1..5), канал 1 — на маркере (→ 2..6):
+        // интервалы сливаются как min начала и max конца.
+        assert_eq!(expected.reset, Some((1, 6)));
+        assert_eq!(expected.overflow, vec![(1, 2, 4)]);
+        assert_eq!(owned.detection[&5], expected);
+        assert_eq!(owned.detection.len(), 1);
+    }
+
     fn acquire_meta() -> NumassMeta {
         use crate::types::second;
-
         let start_time = chrono::DateTime::from_timestamp(0, 0).unwrap().naive_utc();
         NumassMeta::Reply(Reply::AcquirePoint {
             acquisition_time: Time::new::<second>(10.0).get::<second>() as f32,

@@ -11,16 +11,16 @@
 //! ```
 //!
 //! Вход — реальная тестовая точка из `resources/test`. Предобработка
-//! (materialize + FIR/baseline) выполняется до таймера: участков,
-//! зависящих от фичи, у неё нет. Таймер охватывает `extract_processed`
-//! (внутри — `extract_frame` c `&mut None`) и `post_process` (внутри —
-//! `post_process_frame`/`merge_splits` c `None`), т.е. ровно режим
-//! «фича egui, но ui = None» в сборке с фичей.
+//! (materialize + FIR/baseline) и детекторы сброса/переполнения по сырым кодам
+//! выполняются до таймера: участков, зависящих от фичи, у них нет. Таймер
+//! охватывает `extract_processed` (внутри — `extract_frame` c `&mut None`)
+//! и `post_process` (внутри — `post_process_frame`/`merge_splits` c `None`),
+//! т.е. ровно режим «фича egui, но ui = None» в сборке с фичей.
 //!
 //! Известное по чтению кода место, где «фича без рисования» всё равно
 //! работает: пакетный прогон не должен собирать геометрию следа.
 
-use std::{hint::black_box, path::Path, time::Instant};
+use std::{collections::BTreeMap, hint::black_box, path::Path, time::Instant};
 
 use numass_processing::postprocess::{
     MergeChannelRule, PostProcessParams, PostProcessStep, post_process,
@@ -30,7 +30,7 @@ use numass_processing::preprocess::{
     extract_waveforms_corrected,
 };
 use numass_processing::process::{
-    Algorithm, LONGDIFF_DEFAULT, ProcessParams, TRAPEZOID_DEFAULT, extract_processed,
+    Algorithm, LONGDIFF_DEFAULT, ProcessParams, TRAPEZOID_DEFAULT, detect_frame, extract_processed,
 };
 use numass_processing::storage::{load_meta_sync, load_point_sync};
 use numass_processing::types::time_ns;
@@ -142,8 +142,19 @@ fn main() {
     ];
 
     for (name, processed, params) in cases {
+        // Детекторы по сырым кодам — вне таймера: `extract` их только читает.
+        let detection = raw
+            .iter()
+            .map(|(time, frame)| {
+                (
+                    *time,
+                    detect_frame(frame, params.algorithm.reset_detection()),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+
         // Отдельный прогон вне таймера: контекст (число событий) и лишний прогрев.
-        let event_count: usize = extract_processed(processed, &raw, params)
+        let event_count: usize = extract_processed(processed, &detection, params)
             .map(|events| events.values().map(Vec::len).sum())
             .expect("extract failed");
         println!("\n[{name}] events per point: {event_count}");
@@ -154,7 +165,8 @@ fn main() {
             || {
                 for _ in 0..POINTS_PER_REP {
                     black_box(
-                        extract_processed(processed, &raw, params).expect("extract stage failed"),
+                        extract_processed(processed, &detection, params)
+                            .expect("extract stage failed"),
                     );
                 }
             },
@@ -177,7 +189,7 @@ fn main() {
                 frames * POINTS_PER_REP,
                 || {
                     for _ in 0..POINTS_PER_REP {
-                        let events = extract_processed(processed, &raw, params)
+                        let events = extract_processed(processed, &detection, params)
                             .expect("extract stage failed");
                         black_box(
                             post_process((events, sp.clone()), &post_params)

@@ -589,13 +589,15 @@ def extract_frame(processed: ProcessedFrame, frame: Frame, algorithm: Algorithm,
     r"""
     Те же аргументы, что `process::extract_frame`.
     
-    `trace` — словарь [`DebugTrace`]. `{}` принимается и возвращается
-    заполненным; `None` и пропущенный аргумент след не пишут.
+    `frame` — сырые коды этого кадра: по ним работают детекторы сброса
+    и переполнения. `trace` — словарь [`DebugTrace`]. `{}` принимается
+    и возвращается заполненным; `None` и пропущенный аргумент след не пишут.
     """
 
 def extract_processed(processed: ProcessedPoint, waveforms: Waveforms, process: ProcessParams, meta: dict[str, typing.Any] | None = None) -> NumassEvents:
     r"""
-    События точки. `processed` и `waveforms` — одна точка после предобработки.
+    События точки. `processed` и `waveforms` — одна точка после предобработки;
+    сырые коды `waveforms` нужны детекторам сброса и переполнения.
     
     Тот же проход, что `process::extract_processed`: `extract_frame` по каждому
     кадру и перевод амплитуды в кэВ, если `process.convert_to_kev`.

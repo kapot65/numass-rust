@@ -6,8 +6,7 @@
 //! - сырых кадров: [`NumassFrame`], [`NumassWaveforms`] и их `Fast`-вариантов,
 //!   [`RawWaveform`];
 //! - обработанных отсчётов: [`ChannelSamples`], [`ProcessedFrame`],
-//!   [`ProcessedPoint`], [`ProcessedWaveform`] и [`FrameIn`] (сырой и
-//!   обработанный кадр, выровненные по бинам);
+//!   [`ProcessedPoint`], [`ProcessedWaveform`];
 //! - событий (амплитуд): [`FrameEvent`], [`NumassEvent`], [`NumassEvents`].
 //!
 //! Конфигурации и параметры обработки ([`PreprocessParams`](crate::preprocess::PreprocessParams),
@@ -31,13 +30,10 @@
 //!   `Fast`) и [`ProcessedPoint`] — одна строка на осциллограмму канала,
 //!   `value` — вектор значений бинов. Пустые данные дают таблицу высоты 0.
 
-use std::collections::BTreeSet;
-
 use polars::prelude::*;
 
 use crate::{
     preprocess::{ChannelSamples, ProcessedFrame, ProcessedPoint},
-    process::FrameIn,
     types::{
         FrameEvent, NumassEvent, NumassEvents, NumassFrame, NumassFrameFast, NumassWaveforms,
         NumassWaveformsFast, ProcessedWaveform, RawWaveform,
@@ -362,54 +358,7 @@ impl ToPolars for NumassEvents {
     }
 }
 
-// ===================== Кадр: сырой + обработанный =====================
-
-impl ToPolars for FrameIn<'_> {
-    /// Кадр, выровненный по сырым бинам: `channel`, `bin`, `raw` (код АЦП),
-    /// `processed`. Колонка `processed` — null в первых `delay` бинах (сдвиг
-    /// FIR) и для каналов, отсутствующих в одной из сторон.
-    fn to_polars(&self) -> DataFrame {
-        let channels: BTreeSet<u8> = self
-            .processed
-            .keys()
-            .chain(self.raw.keys())
-            .copied()
-            .collect();
-        let mut channel = Vec::new();
-        let mut bin = Vec::new();
-        let mut raw = Vec::new();
-        let mut processed = Vec::new();
-        for ch in channels {
-            let samples = self.processed.get(&ch);
-            let waveform = self.raw.get(&ch);
-            let height = samples
-                .map(|s| s.delay + s.samples.len())
-                .unwrap_or(0)
-                .max(waveform.map_or(0, |w| w.len()));
-            for idx in 0..height {
-                channel.push(ch as i64);
-                bin.push(idx as i64);
-                raw.push(
-                    waveform
-                        .and_then(|w| w.get(idx))
-                        .map(|sample| *sample as i64),
-                );
-                processed.push(match samples {
-                    Some(s) if idx >= s.delay && idx - s.delay < s.samples.len() => {
-                        Some(s.samples[idx - s.delay])
-                    }
-                    _ => None,
-                });
-            }
-        }
-        frame(vec![
-            Column::new("channel".into(), channel),
-            Column::new("bin".into(), bin),
-            Column::new("raw".into(), raw),
-            Column::new("processed".into(), processed),
-        ])
-    }
-}
+// ===================== Сырые вейвформы и обработанные кадры =====================
 
 #[cfg(test)]
 mod tests {
@@ -583,29 +532,5 @@ mod tests {
             column_names(&df),
             ["position", "kind", "channel", "amplitude", "size"]
         );
-    }
-
-    #[test]
-    fn frame_in_aligns_processed_to_raw_bins() {
-        let waveform = vec![10i16, 20, 30, 40];
-        let raw: NumassFrameFast = BTreeMap::from([(0u8, waveform.as_slice())]);
-        let processed: ProcessedFrame = BTreeMap::from([(
-            0u8,
-            ChannelSamples {
-                samples: vec![1.0, 2.0],
-                delay: 2,
-            },
-        )]);
-        let input = FrameIn {
-            processed: &processed,
-            raw: &raw,
-        };
-        let df = input.to_polars();
-
-        assert_eq!(df.height(), 4);
-        assert_eq!(column_names(&df), ["channel", "bin", "raw", "processed"]);
-        assert_eq!(ints(&df, "bin"), [Some(0), Some(1), Some(2), Some(3)]);
-        assert_eq!(ints(&df, "raw"), [Some(10), Some(20), Some(30), Some(40)]);
-        assert_eq!(floats(&df, "processed"), [None, None, Some(1.0), Some(2.0)]);
     }
 }

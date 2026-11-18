@@ -13,7 +13,7 @@ use numass_processing::{
         PreprocessParams, PreprocessStep, ProcessedFrame, ProcessedPoint, apply_frame_traced,
         extract_waveforms, frame_to_waveform,
     },
-    process::{ProcessParams, convert_to_kev, extract_frame},
+    process::{ProcessParams, convert_to_kev, detect_frame, extract_frame},
     storage::{load_meta, load_point},
     types::{FrameEvent, NumassFrameFast, NumassWaveformsFast, nanoseconds},
     utils::{format_time, waveform_hover_label},
@@ -347,7 +347,8 @@ impl FilteredViewer {
         let mut indexes = vec![];
 
         for (time, frame) in waveforms {
-            let events = extract_frame(&processed[time], frame, &process.algorithm, None)
+            let detection = detect_frame(frame, process.algorithm.reset_detection());
+            let events = extract_frame(&processed[time], &detection, &process.algorithm, None)
                 .and_then(|events| post_process_frame(events, postprocess, None))
                 .map_err(|err| err.to_string())?;
 
@@ -495,7 +496,8 @@ impl FilteredViewer {
         trace_raw_frame(&frame, trace);
         trace_processed_frame(processed, trace);
 
-        let mut events = extract_frame(processed, &frame, &self.process.algorithm, Some(trace))
+        let detection = detect_frame(&frame, self.process.algorithm.reset_detection());
+        let mut events = extract_frame(processed, &detection, &self.process.algorithm, Some(trace))
             .and_then(|events| post_process_frame(events, &self.postprocess, Some(trace)))
             .map_err(|err| err.to_string())?;
 

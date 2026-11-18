@@ -12,7 +12,7 @@ use numass_processing::debug_egui::draw_egui;
 use numass_processing::debug_trace::{DebugTrace, trace_processed_frame};
 use numass_processing::histogram::{HistogramParams, PointHistogram};
 use numass_processing::preprocess::{PreprocessParams, apply_frame, apply_frame_traced};
-use numass_processing::process::{Algorithm, ProcessParams, extract_frame};
+use numass_processing::process::{Algorithm, ProcessParams, detect_frame, extract_frame};
 use numass_processing::types::{
     FrameEvent, NumassFrame, NumassFrameFast, ProcessedWaveform, nanoseconds,
 };
@@ -231,8 +231,10 @@ fn main() {
                                         // no-GUI обработка: ошибка скрипта — паника, как раньше.
                                         let processed =
                                             apply_frame(&frame, &steps).expect("preprocess");
+                                        let detection =
+                                            detect_frame(&frame, algorithm.reset_detection());
                                         let events =
-                                            extract_frame(&processed, &frame, &algorithm, None)
+                                            extract_frame(&processed, &detection, &algorithm, None)
                                                 .expect("process");
 
                                         events.into_iter().for_each(|(_, event)| {
@@ -573,7 +575,8 @@ impl eframe::App for MyEguiApp {
                                 apply_frame_traced(&frame_fast, &steps, Some(&mut trace))
                                     .expect("preprocess");
                             trace_processed_frame(&processed, &mut trace);
-                            extract_frame(&processed, &frame_fast, &algorithm, Some(&mut trace))
+                            let detection = detect_frame(&frame_fast, algorithm.reset_detection());
+                            extract_frame(&processed, &detection, &algorithm, Some(&mut trace))
                                 .expect("process");
                             draw_egui(&trace, plot_ui);
                         }

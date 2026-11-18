@@ -13,7 +13,7 @@ use plotly::{Layout, Plot, common::Title, layout::Axis};
 use numass_processing::{
     histogram::PointHistogram,
     preprocess::{PreprocessParams, apply_waveforms, extract_waveforms_corrected},
-    process::{TRAPEZOID_DEFAULT, extract_frame},
+    process::{TRAPEZOID_DEFAULT, detect_frame, extract_frame},
     storage::load_point,
     types::FrameEvent,
 };
@@ -44,24 +44,30 @@ async fn main() {
                     let times = frames
                         .into_iter()
                         .flat_map(|(time, frame)| {
-                            let mut frame_times =
-                                extract_frame(&processed[&time], &frame, &TRAPEZOID_DEFAULT, None)
-                                    .expect("process")
-                                    .into_iter()
-                                    .filter_map(|(_ev_time, event)| {
-                                        if let FrameEvent::Event { .. } = event {
-                                            if precise {
-                                                Some(time + _ev_time as u64)
-                                            } else {
-                                                Some(time)
-                                            }
-                                        } else {
-                                            None
-                                        }
-                                    })
-                                    .collect::<HashSet<_>>()
-                                    .into_iter()
-                                    .collect::<Vec<_>>();
+                            let detection =
+                                detect_frame(&frame, TRAPEZOID_DEFAULT.reset_detection());
+                            let mut frame_times = extract_frame(
+                                &processed[&time],
+                                &detection,
+                                &TRAPEZOID_DEFAULT,
+                                None,
+                            )
+                            .expect("process")
+                            .into_iter()
+                            .filter_map(|(_ev_time, event)| {
+                                if let FrameEvent::Event { .. } = event {
+                                    if precise {
+                                        Some(time + _ev_time as u64)
+                                    } else {
+                                        Some(time)
+                                    }
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect::<HashSet<_>>()
+                            .into_iter()
+                            .collect::<Vec<_>>();
 
                             frame_times.sort();
                             frame_times

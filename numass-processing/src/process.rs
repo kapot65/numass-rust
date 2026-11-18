@@ -6,7 +6,7 @@
 
 use numass::{NumassMeta, protos::rsb_event};
 use serde::{Deserialize, Serialize};
-use std::cmp::Ordering;
+use std::{cmp::Ordering, collections::BTreeMap};
 
 use crate::{
     constants::{
@@ -20,12 +20,10 @@ use crate::{
     error::NumassError,
     postprocess::PostProcessParams,
     preprocess::{
-        PreprocessParams, ProcessedFrame, ProcessedPoint, StaticPointParams, apply_waveforms_with,
-        extract_waveforms,
+        PreprocessParams, ProcessedFrame, ProcessedPoint, StaticPointParams, apply_waveforms_owned,
     },
     types::{
-        FrameEvent, NumassEvent, NumassEvents, NumassFrameFast, NumassWaveformsFast, TICK_NS,
-        bin_time, nanosecond,
+        FrameEvent, NumassEvent, NumassEvents, NumassFrameFast, TICK_NS, bin_time, nanosecond,
     },
 };
 
@@ -184,6 +182,25 @@ impl Default for ProcessParams {
     }
 }
 
+impl Algorithm {
+    /// Параметры детектора сброса, если алгоритм его использует.
+    ///
+    /// Детектор смотрит на сырые коды кадра, поэтому эти параметры нужны ещё
+    /// до материализации — в [`crate::preprocess::apply_waveforms_owned`].
+    #[must_use]
+    pub fn reset_detection(&self) -> Option<&HWResetParams> {
+        match self {
+            Self::Trapezoid {
+                reset_detection, ..
+            }
+            | Self::LongDiff { reset_detection } => Some(reset_detection),
+            Self::Max {} | Self::Likhovid { .. } | Self::FirstPeak { .. } | Self::Average {} => {
+                None
+            }
+        }
+    }
+}
+
 /// StaticPointParams, extraction algorithm, and optional postprocess.
 #[cfg_attr(feature = "stubgen", pyo3_stub_gen::derive::gen_stub_pyclass)]
 #[cfg_attr(
@@ -242,10 +259,43 @@ pub struct PointHistogramResult {
     pub point: StaticPointParams,
 }
 
-/// Стандартизованный кадр и сырые коды АЦП одного триггера.
+/// Что детекторы берут из **сырых** кодов кадра.
+///
+/// Считается один раз, пока сырые коды живы: в batch-пути — при материализации
+/// точки (`apply_waveforms_owned`), в превью-путях — [`detect_frame`] по
+/// доступному кадру. Дальше извлечение работает только с этим результатом,
+/// так что точка освобождается сразу после предобработки.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FrameDetection {
+    /// Интервал сброса в координатах кадра: индекс отсчёта в **сыром** канале.
+    pub reset: Option<(usize, usize)>,
+    /// Первый маркер переполнения по каналу: канал, индекс в координатах кадра,
+    /// длина сырого канала в отсчётах.
+    pub overflow: Vec<(u8, usize, usize)>,
+}
+
+impl FrameDetection {
+    /// Маркер переполнения `channel`: индекс в координатах кадра и длина сырого
+    /// канала (нужна, когда сброса в кадре нет — тогда размер события считается
+    /// до длины канала).
+    #[must_use]
+    pub fn overflow_of(&self, channel: u8) -> Option<(usize, usize)> {
+        self.overflow
+            .iter()
+            .find(|(marked, ..)| *marked == channel)
+            .map(|&(_, index, raw_len)| (index, raw_len))
+    }
+}
+
+/// Кадр для извлечения событий: предобработанные отсчёты и результат
+/// детекторов по сырым кодам.
+///
+/// Извлекаются все каналы `processed`: отдельного списка сырых каналов больше
+/// нет, поэтому канал, добавленный скриптом, тоже участвует (раньше молча
+/// пропускался).
 pub struct FrameIn<'a> {
     pub processed: &'a ProcessedFrame,
-    pub raw: &'a NumassFrameFast<'a>,
+    pub detection: &'a FrameDetection,
 }
 
 /// Извлечение событий из уже стандартизованного кадра.
@@ -275,11 +325,9 @@ impl Extract for Algorithm {
                 treshold,
                 min_length,
                 skip,
-                reset_detection,
-            } => extract_trapezoid(input, *treshold, *min_length, skip, reset_detection, trace),
-            Algorithm::LongDiff { reset_detection } => {
-                extract_long_diff(input, reset_detection, trace)
-            }
+                ..
+            } => extract_trapezoid(input, *treshold, *min_length, skip, trace),
+            Algorithm::LongDiff { .. } => extract_long_diff(input, trace),
             Algorithm::Average {} => extract_average(input),
         }
     }
@@ -298,30 +346,42 @@ pub fn extract_events(
     process: &ProcessParams,
 ) -> Result<(NumassEvents, StaticPointParams), NumassError> {
     // Время кадров нормализуется до того, как точка разложена по ключам:
-    // после `extract_waveforms` карта `raw` и `processed` уже нельзя перекинуть.
+    // после `apply_waveforms_owned` карту `processed` уже нельзя перекинуть.
     let prepared = crate::prepare::prepare_point(meta.as_ref(), point, preprocess.timestamps)?;
     let meta_params = StaticPointParams::from_prepared_point(meta, &prepared.point)?;
-    let raw = extract_waveforms(&prepared.point);
-    let processed = apply_waveforms_with(&raw, &preprocess.steps, Some(&meta_params))?;
-    let events = extract_processed(&processed, &raw, process)?;
+    // Предобработка забирает точку: байты кадров освобождаются по ходу
+    // материализации, второй полной копии точки в памяти нет. Детекторы
+    // сброса и переполнения считаются там же — по сырым кодам, пока они живы.
+    let owned = apply_waveforms_owned(
+        prepared.point,
+        &preprocess.steps,
+        Some(&meta_params),
+        process.algorithm.reset_detection(),
+    )?;
+    let events = extract_processed(&owned.processed, &owned.detection, process)?;
     Ok((events, meta_params))
 }
 
 /// События всех кадров уже предобработанной точки.
 ///
-/// Тот же проход, что [`extract_events`] делает после `apply_waveforms`:
+/// Тот же проход, что [`extract_events`] делает после предобработки:
 /// [`extract_frame`] и, если `process.convert_to_kev`, перевод амплитуды в кэВ.
-/// `processed` и `raw` должны быть одной точкой.
+/// `detection` — результат детекторов по сырым кодам кадров (см.
+/// [`FrameDetection`]); кадра без записи — без сброса и переполнений.
 ///
 /// Первый `Err` останавливает проход по кадрам.
 pub fn extract_processed(
     processed: &ProcessedPoint,
-    raw: &NumassWaveformsFast<'_>,
+    detection: &BTreeMap<u64, FrameDetection>,
     process: &ProcessParams,
 ) -> Result<NumassEvents, NumassError> {
-    raw.iter()
+    let no_detection = FrameDetection::default();
+
+    processed
+        .iter()
         .map(|(time, frame)| {
-            let mut events = extract_frame(&processed[time], frame, &process.algorithm, None)?;
+            let detection = detection.get(time).unwrap_or(&no_detection);
+            let mut events = extract_frame(frame, detection, &process.algorithm, None)?;
             if process.convert_to_kev {
                 for (_, event) in events.iter_mut() {
                     if let FrameEvent::Event {
@@ -341,11 +401,14 @@ pub fn extract_processed(
 /// `trace = None` — тот же проход, без записи геометрии.
 pub fn extract_frame(
     processed: &ProcessedFrame,
-    raw: &NumassFrameFast<'_>,
+    detection: &FrameDetection,
     algorithm: &impl Extract,
     mut trace: Option<&mut DebugTrace>,
 ) -> Result<Vec<NumassEvent>, NumassError> {
-    let input = FrameIn { processed, raw };
+    let input = FrameIn {
+        processed,
+        detection,
+    };
     let mut events = algorithm.extract(&input, trace.as_deref_mut())?;
     events.sort_by_key(|(pos, _)| *pos);
 
@@ -379,10 +442,6 @@ pub fn convert_to_kev(
     Ok(a * amplitude + b)
 }
 
-/// Каналы, которые есть и в обработанном кадре, и в сырых кодах.
-///
-/// Кортеж: номер канала, отсчёты `f32`, `delay`, сырой сигнал `i16`.
-/// `'a` — время жизни данных кадра, а не короткой ссылки на [`FrameIn`].
 /// Позиция отсчёта в событии: номер бина → наносекунды.
 ///
 /// Без сужения до `u16`: позиция события — `u64`, как и ключ кадра.
@@ -390,22 +449,18 @@ fn position_ns(bin: usize) -> u64 {
     bin as u64 * u64::from(TICK_NS)
 }
 
-fn channels<'a>(input: &FrameIn<'a>) -> Vec<(u8, &'a [f32], usize, &'a [i16])> {
+/// Каналы предобработанного кадра: номер, отсчёты, `delay`.
+fn channels<'a>(input: &FrameIn<'a>) -> Vec<(u8, &'a [f32], usize)> {
     input
         .processed
         .iter()
-        .filter_map(|(channel, samples)| {
-            input
-                .raw
-                .get(channel)
-                .map(|raw| (*channel, samples.samples.as_slice(), samples.delay, *raw))
-        })
+        .map(|(channel, samples)| (*channel, samples.samples.as_slice(), samples.delay))
         .collect()
 }
 
 fn extract_max(input: &FrameIn<'_>) -> Result<Vec<NumassEvent>, NumassError> {
     let mut events = vec![];
-    for (channel, samples, delay, _) in channels(input) {
+    for (channel, samples, delay) in channels(input) {
         // Канал без отсчётов (например, скрипт вернул пустой канал) — события нет.
         // Сравнение с NaN — Equal: канал с NaN-отсчётами не должен паниковать.
         let Some((index, amplitude)) = samples
@@ -435,7 +490,7 @@ fn extract_likhovid(
     let left = left as usize;
     let right = right as usize;
     let mut events = vec![];
-    for (channel, samples, delay, _) in channels(input) {
+    for (channel, samples, delay) in channels(input) {
         // Пустой канал — события нет, сравнение с NaN — Equal (см. extract_max).
         let Some((index, _)) = samples
             .iter()
@@ -468,7 +523,7 @@ fn extract_first_peak(
     let left = left as usize;
     Ok(channels(input)
         .into_iter()
-        .filter_map(|(channel, samples, delay, _)| {
+        .filter_map(|(channel, samples, delay)| {
             find_first_peak(samples, threshold as f32).map(|pos| {
                 let start = pos.saturating_sub(left);
                 let amplitude = samples[start..].iter().sum::<f32>() / 50.0;
@@ -490,12 +545,12 @@ fn extract_trapezoid(
     treshold: i16,
     min_length: u16,
     skip: &Option<SkipOption>,
-    reset_detection: &HWResetParams,
     trace: Option<&mut DebugTrace>,
 ) -> Result<Vec<NumassEvent>, NumassError> {
     let min_length = min_length as usize;
     let threshold = treshold as f32;
-    let reset = detect_reset(input.raw, reset_detection);
+    // Детектор сброса уже отработал по сырым кодам (см. [`FrameDetection`]).
+    let reset = input.detection.reset;
     let mut bad_frame = reset.is_some();
 
     if let Some(trace) = trace {
@@ -507,18 +562,10 @@ fn extract_trapezoid(
     }
 
     let mut events = Vec::new();
-    for (channel, samples, delay, raw) in channels(input) {
-        if channel == 1
-            && let Some((idx, _)) = raw.iter().enumerate().find(|(_, value)| **value == 8189)
-        {
+    for (channel, samples, delay) in channels(input) {
+        if let Some((idx, raw_len)) = input.detection.overflow_of(channel) {
             bad_frame = true;
-            events.push(overflow_event(channel, idx, raw.len(), reset));
-        }
-        if channel == 5
-            && let Some((idx, _)) = raw.iter().enumerate().find(|(_, value)| **value == 8081)
-        {
-            bad_frame = true;
-            events.push(overflow_event(channel, idx, raw.len(), reset));
+            events.push(overflow_event(channel, idx, raw_len, reset));
         }
 
         let mut index = 0;
@@ -603,14 +650,13 @@ fn overflow_event(
 
 fn extract_long_diff(
     input: &FrameIn<'_>,
-    reset_detection: &HWResetParams,
     mut trace: Option<&mut DebugTrace>,
 ) -> Result<Vec<NumassEvent>, NumassError> {
     const WINDOW: usize = 12;
-    let reset = detect_reset(input.raw, reset_detection);
+    let reset = input.detection.reset;
     let mut events = Vec::new();
     if reset.is_none() {
-        for (channel, samples, _, _) in channels(input) {
+        for (channel, samples, _) in channels(input) {
             // Голова и хвост срезом по WINDOW отсчётов: короче некуда — ошибка
             // данных (сломанная точка или скрипт, укоротивший кадр).
             if samples.len() < WINDOW {
@@ -670,8 +716,8 @@ fn extract_average(input: &FrameIn<'_>) -> Result<Vec<NumassEvent>, NumassError>
         .into_iter()
         // Пустой канал (скрипт вернул пустой кадр) — события нет: среднее
         // вырождается в NaN и было бы отброшено гистограммой всё равно.
-        .filter(|(_, samples, ..)| !samples.is_empty())
-        .map(|(channel, samples, _, _)| {
+        .filter(|(_, samples, _)| !samples.is_empty())
+        .map(|(channel, samples, _)| {
             let amplitude = samples.iter().sum::<f32>() / samples.len() as f32;
             (
                 0,
@@ -685,35 +731,76 @@ fn extract_average(input: &FrameIn<'_>) -> Result<Vec<NumassEvent>, NumassError>
         .collect())
 }
 
-fn detect_reset(frame: &NumassFrameFast, params: &HWResetParams) -> Option<(usize, usize)> {
-    let HWResetParams {
-        window,
-        treshold,
-        size,
-    } = params;
+/// Маркеры переполнения АЦП в сырых кодах: канал и значение, которое сигнал
+/// дать не может.
+const OVERFLOW_MARKERS: [(u8, i16); 2] = [(1, 8189), (5, 8081)];
 
-    let window = *window as usize;
-    let size = *size as usize;
+/// Первый маркер переполнения `channel` в сырых кодах канала.
+pub(crate) fn detect_overflow(channel: u8, raw: &[i16]) -> Option<usize> {
+    let marker = OVERFLOW_MARKERS
+        .iter()
+        .find_map(|(marked_channel, marker)| (*marked_channel == channel).then_some(*marker))?;
+    raw.iter().position(|value| *value == marker)
+}
 
-    let mut reset: Option<(usize, usize)> = None;
-    frame.iter().for_each(|(_, waveform)| {
-        // Скрипт может укоротить кадр: если окно поиска не влезает в
-        // осциллограмму, не ищем в ней сбой (иначе underflow в `len - window`).
-        if waveform.len() <= window {
-            return;
+/// Детектор сбоя (reset) по сырым кодам одного канала: спад сигнала больше
+/// `treshold` за `window` отсчётов.
+///
+/// Индексы — в координатах кадра (сырые отсчёты канала), без `delay`:
+/// его добавляет trapezoid, сравнивая с `index + delay`.
+///
+/// Вычитание — в `i16`, как в прежнем детекторе: числа сбросов должны совпадать
+/// с ним побитово, поэтому тип не расширяется.
+pub(crate) fn detect_reset_channel(raw: &[i16], params: &HWResetParams) -> Option<(usize, usize)> {
+    let window = params.window as usize;
+    let size = params.size as usize;
+
+    // Скрипт может укоротить кадр: если окно поиска не влезает в
+    // осциллограмму, не ищем в ней сбой (иначе underflow в `len - window`).
+    if raw.len() <= window {
+        return None;
+    }
+    for i in 0..(raw.len() - window) {
+        if raw[i] - raw[i + window] > params.treshold {
+            return Some((i, i + size));
         }
-        for i in 0..(waveform.len() - window) {
-            if waveform[i] - waveform[i + window] > *treshold {
-                if let Some(reset_last) = reset {
-                    reset = Some((i.min(reset_last.0), (i + size).max(reset_last.1)));
-                } else {
-                    reset = Some((i, i + size))
-                }
-                break;
-            }
+    }
+    None
+}
+
+/// Что детекторы берут из сырого кадра: сброс по всем каналам и маркеры
+/// переполнения.
+///
+/// Превью-пути, у которых сырой кадр под рукой, считают это на месте;
+/// batch-путь получает то же самое из материализации точки
+/// ([`crate::preprocess::apply_waveforms_owned`]). Числа совпадают с прежним
+/// детектором по сырым кодам:
+/// - сброс — первый спад больше `treshold` за `window` в каждом канале,
+///   интервалы каналов сливаются как `min` начала и `max` конца;
+/// - переполнение — первый маркер (`8189` на канале 1, `8081` на канале 5).
+#[must_use]
+pub fn detect_frame(frame: &NumassFrameFast<'_>, reset: Option<&HWResetParams>) -> FrameDetection {
+    let mut detection = FrameDetection::default();
+
+    if let Some(params) = reset {
+        for waveform in frame.values() {
+            let Some((start, end)) = detect_reset_channel(waveform, params) else {
+                continue;
+            };
+            detection.reset = Some(match detection.reset {
+                Some((reset_start, reset_end)) => (start.min(reset_start), end.max(reset_end)),
+                None => (start, end),
+            });
         }
-    });
-    reset
+    }
+
+    for (channel, waveform) in frame {
+        if let Some(index) = detect_overflow(*channel, waveform) {
+            detection.overflow.push((*channel, index, waveform.len()));
+        }
+    }
+
+    detection
 }
 
 pub fn find_first_peak<T>(waveform: &[T], threshold: T) -> Option<usize>
@@ -737,11 +824,30 @@ mod tests {
     use std::collections::BTreeMap;
 
     use crate::error::NumassError;
-    use crate::preprocess::{ChannelSamples, PreprocessStep, apply_frame};
-    use crate::process::{
-        Algorithm, HWResetParams, ProcessParams, convert_to_kev, extract_frame, extract_processed,
+    use crate::preprocess::{
+        ChannelSamples, PreprocessStep, ProcessedFrame, ProcessedPoint, apply_frame,
     };
-    use crate::types::{FrameEvent, TICK_NS};
+    use crate::process::{
+        Algorithm, Extract, FrameDetection, HWResetParams, ProcessParams, convert_to_kev,
+        detect_frame, extract_frame, extract_processed,
+    };
+    use crate::types::{FrameEvent, NumassEvent, NumassEvents, NumassFrameFast, TICK_NS};
+
+    /// Кадр без детекции по сырым кодам (у тестов сырого кадра нет).
+    fn extract(
+        processed: &ProcessedFrame,
+        algorithm: &impl Extract,
+    ) -> Result<Vec<NumassEvent>, NumassError> {
+        extract_frame(processed, &FrameDetection::default(), algorithm, None)
+    }
+
+    /// Точка без детекции по сырым кодам.
+    fn extract_point(
+        processed: &ProcessedPoint,
+        process: &ProcessParams,
+    ) -> Result<NumassEvents, NumassError> {
+        extract_processed(processed, &BTreeMap::new(), process)
+    }
 
     /// Позиция события — `u64`: большой `delay` не режется до 65 535 нс.
     #[test]
@@ -753,10 +859,7 @@ mod tests {
                 delay: 10_000,
             },
         )]);
-        let raw_samples = [1i16, 2, 3];
-        let raw = BTreeMap::from([(0u8, raw_samples.as_slice())]);
-
-        let events = extract_frame(&processed, &raw, &Algorithm::Max {}, None).unwrap();
+        let events = extract(&processed, &Algorithm::Max {}).unwrap();
 
         // максимум — третий отсчёт: (index + delay) * TICK_NS
         assert_eq!(events[0].0, (2 + 10_000) * u64::from(TICK_NS));
@@ -767,10 +870,7 @@ mod tests {
         let samples = vec![0.0f32, 0.0, 20.0, 0.0];
         let processed =
             BTreeMap::from([(0u8, crate::preprocess::ChannelSamples { samples, delay: 0 })]);
-        let raw_samples = [0i16; 4];
-        let raw = BTreeMap::from([(0u8, raw_samples.as_slice())]);
-
-        let events = extract_frame(&processed, &raw, &Algorithm::Average {}, None).unwrap();
+        let events = extract(&processed, &Algorithm::Average {}).unwrap();
 
         let (pos, event) = &events[0];
         assert_eq!(*pos, 0);
@@ -800,13 +900,10 @@ mod tests {
                 },
             )]),
         )]);
-        let raw_samples = [0i16; 4];
-        let raw = BTreeMap::from([(10u64, BTreeMap::from([(0u8, raw_samples.as_slice())]))]);
         let algorithm = Algorithm::Max {};
 
-        let events = extract_processed(
+        let events = extract_point(
             &processed,
-            &raw,
             &ProcessParams {
                 algorithm: algorithm.clone(),
                 convert_to_kev: false,
@@ -831,9 +928,8 @@ mod tests {
             other => panic!("expected max event, got {other:?}"),
         }
 
-        let events = extract_processed(
+        let events = extract_point(
             &processed,
-            &raw,
             &ProcessParams {
                 algorithm: algorithm.clone(),
                 convert_to_kev: true,
@@ -861,11 +957,8 @@ mod tests {
                 },
             )]),
         )]);
-        let raw = BTreeMap::from([(0u64, BTreeMap::from([(9u8, [0i16].as_slice())]))]);
-
-        let events = extract_processed(
+        let events = extract_point(
             &processed,
-            &raw,
             &ProcessParams {
                 algorithm: Algorithm::Max {},
                 convert_to_kev: true,
@@ -880,15 +973,11 @@ mod tests {
     fn long_diff_on_short_frame_is_data_error() {
         let samples = vec![0.0f32; 8];
         let processed = BTreeMap::from([(0u8, ChannelSamples { samples, delay: 0 })]);
-        let raw = BTreeMap::from([(0u8, [0i16; 8].as_slice())]);
-
-        let events = extract_frame(
+        let events = extract(
             &processed,
-            &raw,
             &Algorithm::LongDiff {
                 reset_detection: HWResetParams::default(),
             },
-            None,
         );
         let err = events.expect_err("short frame must fail");
         assert!(matches!(err, NumassError::Data(_)), "{err}");
@@ -913,9 +1002,7 @@ mod tests {
                 },
             ),
         ]);
-        let raw = BTreeMap::from([(0u8, [0i16; 2].as_slice()), (1u8, [0i16; 2].as_slice())]);
-
-        let events = extract_frame(&processed, &raw, &Algorithm::Max {}, None).unwrap();
+        let events = extract(&processed, &Algorithm::Max {}).unwrap();
 
         assert_eq!(events.len(), 1);
         assert!(matches!(events[0].1, FrameEvent::Event { channel: 1, .. }));
@@ -935,9 +1022,8 @@ mod tests {
         )
         .unwrap();
 
-        let events = extract_frame(
+        let events = extract(
             &processed,
-            &frame,
             &Algorithm::Trapezoid {
                 treshold: 10,
                 min_length: 2,
@@ -948,7 +1034,6 @@ mod tests {
                     size: 4,
                 },
             },
-            None,
         )
         .unwrap();
 
@@ -979,11 +1064,8 @@ mod tests {
                 delay: 0,
             },
         )]);
-        let raw = BTreeMap::from([(0u8, [0i16; 5].as_slice())]);
-
-        let events = extract_frame(
+        let events = extract(
             &processed,
-            &raw,
             &Algorithm::Trapezoid {
                 treshold: 10,
                 min_length: 2,
@@ -994,7 +1076,6 @@ mod tests {
                     size: 4,
                 },
             },
-            None,
         )
         .unwrap();
 
@@ -1110,6 +1191,102 @@ mod tests {
         assert_eq!(query, decoded);
     }
 
+    /// Маркер канала 5 (`8081`): в нынешних данных канал 5 не пишется, поэтому
+    /// ветка закрыта синтетическим кадром.
+    #[test]
+    fn overflow_marker_of_channel_5_is_recognised() {
+        let raw_samples = vec![5i16, 5, 5, 8081, 5];
+        let raw: NumassFrameFast = BTreeMap::from([(5u8, raw_samples.as_slice())]);
+
+        assert_eq!(
+            detect_frame(&raw, None).overflow,
+            vec![(5, 3, raw_samples.len())]
+        );
+        // Ни один другой канал маркером не считается: 8189 — только для канала 1.
+        let wrong_channel: NumassFrameFast = BTreeMap::from([(4u8, raw_samples.as_slice())]);
+        assert!(detect_frame(&wrong_channel, None).overflow.is_empty());
+    }
+
+    /// Маркеры переполнения ищутся в **сырых** кодах кадра и приходят
+    /// в извлечение вместе с кадром ([`FrameDetection`]).
+    #[test]
+    fn overflow_marker_is_taken_from_raw_codes() {
+        let raw_samples = vec![0i16, 8189, 0];
+        let raw: NumassFrameFast = BTreeMap::from([(1u8, raw_samples.as_slice())]);
+        let detection = detect_frame(&raw, None);
+
+        assert_eq!(detection.overflow, vec![(1, 1, raw_samples.len())]);
+        assert_eq!(detection.reset, None);
+
+        // Предобработанные отсчёты после FIR/baseline маркер уже не содержат —
+        // событие всё равно есть, потому что детектор сработал по сырым кодам.
+        let processed = BTreeMap::from([(
+            1u8,
+            ChannelSamples {
+                samples: vec![3.0, 5.0, 7.0],
+                delay: 2,
+            },
+        )]);
+        let events = extract_frame(
+            &processed,
+            &detection,
+            &Algorithm::Trapezoid {
+                treshold: 16,
+                min_length: 16,
+                skip: None,
+                reset_detection: HWResetParams::default(),
+            },
+            None,
+        )
+        .unwrap();
+
+        let overflow = events
+            .iter()
+            .find(|(_, event)| matches!(event, FrameEvent::Overflow { .. }))
+            .expect("marker 8189 on channel 1 is an overflow");
+        assert_eq!(overflow.0, u64::from(TICK_NS));
+    }
+
+    /// Сброс ищется в сырых кодах: спад больше порога за `window` отсчётов.
+    #[test]
+    fn reset_is_taken_from_raw_codes() {
+        let raw_samples = vec![1000i16, 1000, 0, 0];
+        let raw: NumassFrameFast = BTreeMap::from([(0u8, raw_samples.as_slice())]);
+        let params = HWResetParams {
+            window: 1,
+            treshold: 800,
+            size: 2,
+        };
+        let detection = detect_frame(&raw, Some(&params));
+
+        // Спад на отсчёте 1: интервал (1, 3) в координатах кадра.
+        assert_eq!(detection.reset, Some((1, 3)));
+
+        let processed = BTreeMap::from([(
+            0u8,
+            ChannelSamples {
+                samples: vec![0.0, 0.0, 0.0, 0.0],
+                delay: 0,
+            },
+        )]);
+        let events = extract_frame(
+            &processed,
+            &detection,
+            &Algorithm::LongDiff {
+                reset_detection: params,
+            },
+            None,
+        )
+        .unwrap();
+
+        assert!(
+            events
+                .iter()
+                .any(|(_, event)| matches!(event, FrameEvent::Reset { size: 2 })),
+            "reset interval comes from raw codes: {events:?}"
+        );
+    }
+
     /// След не меняет события. Trapezoid пишет именованную горизонталь порога.
     #[test]
     fn recording_trace_matches_noop_and_keeps_trigger() {
@@ -1129,9 +1306,15 @@ mod tests {
             },
         };
 
-        let silent = extract_frame(&processed, &frame, &algorithm, None).unwrap();
+        let silent = extract(&processed, &algorithm).unwrap();
         let mut trace = DebugTrace::default();
-        let recorded = extract_frame(&processed, &frame, &algorithm, Some(&mut trace)).unwrap();
+        let recorded = extract_frame(
+            &processed,
+            &FrameDetection::default(),
+            &algorithm,
+            Some(&mut trace),
+        )
+        .unwrap();
 
         assert_eq!(format!("{silent:?}"), format!("{recorded:?}"));
         assert!(!trace.is_empty());
@@ -1157,9 +1340,15 @@ mod tests {
             reset_detection: HWResetParams::default(),
         };
 
-        let silent = extract_frame(&processed, &frame, &algorithm, None).unwrap();
+        let silent = extract(&processed, &algorithm).unwrap();
         let mut trace = DebugTrace::default();
-        let recorded = extract_frame(&processed, &frame, &algorithm, Some(&mut trace)).unwrap();
+        let recorded = extract_frame(
+            &processed,
+            &FrameDetection::default(),
+            &algorithm,
+            Some(&mut trace),
+        )
+        .unwrap();
 
         assert_eq!(format!("{silent:?}"), format!("{recorded:?}"));
         let curves = trace.curves.as_ref().expect("range curves");

@@ -113,6 +113,11 @@ pub fn api_url(prefix: &str, filepath: &Path) -> String {
 /// DF01 header length. Known to the client; the file server does not parse it.
 const DF_HEADER_LEN: usize = 30;
 
+/// Размер буфера чтения при потоковом разборе точки. Кадры мелкие, поэтому
+/// файл читается пачками, а не по кадру.
+#[cfg(not(target_arch = "wasm32"))]
+const POINT_READ_BUFFER: usize = 1 << 20;
+
 fn read_df_header(
     header_bytes: &[u8],
 ) -> Result<dataforge::DFBinaryHeader, dataforge::DFParseError> {
@@ -143,8 +148,21 @@ fn meta_from_parts(
     }
 }
 
-fn point_from_data(data: &[u8]) -> Result<rsb_event::Point, protobuf::Error> {
-    rsb_event::Point::parse_from_bytes(data)
+/// Разбор точки из готовой секции данных (wasm: диапазон пришёл по HTTP целиком).
+///
+/// Буфер забирается по значению и освобождается сразу после разбора.
+#[cfg(target_arch = "wasm32")]
+fn point_from_data(data: Vec<u8>) -> Result<rsb_event::Point, protobuf::Error> {
+    rsb_event::Point::parse_from_bytes(&data)
+}
+
+/// Разбор точки прямо из потока секции данных.
+///
+/// Полного буфера секции в памяти нет: `Point` собирается на ходу, поэтому
+/// пик — одна точка, а не точка плюс копия всего файла.
+#[cfg(not(target_arch = "wasm32"))]
+fn point_from_reader(reader: &mut dyn std::io::Read) -> Result<rsb_event::Point, LoadPointError> {
+    rsb_event::Point::parse_from_reader(reader).map_err(LoadPointError::from)
 }
 
 /// Read `len` bytes at `start`. Native code seeks in the local file.
@@ -264,17 +282,25 @@ pub async fn load_modified_time(filepath: PathBuf) -> Option<SystemTime> {
 /// Ошибки разбора (заголовок DataForge, protobuf) и доступа (Io/Http)
 /// возвращаются в [`LoadPointError`]: Python-биндинги превращают её в
 /// исключение, вьювер — в сообщение пользователю.
+///
+/// Секция данных читается потоково: полного `Vec<u8>` файла в памяти нет.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_point_sync(filepath: &Path) -> Result<rsb_event::Point, LoadPointError> {
-    let header_bytes = read_range_sync(filepath, 0, DF_HEADER_LEN)?;
+    use std::io::{BufReader, Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(filepath).map_err(LoadPointError::from)?;
+    let mut header_bytes = [0u8; DF_HEADER_LEN];
+    file.read_exact(&mut header_bytes)
+        .map_err(LoadPointError::from)?;
     let header = read_df_header(&header_bytes).map_err(LoadPointError::from)?;
     let (meta_len, data_len) = region_lengths(&header);
-    let data = read_range_sync(
-        filepath,
+    file.seek(SeekFrom::Start(
         DF_HEADER_LEN as u64 + u64::try_from(meta_len).unwrap(),
-        data_len,
-    )?;
-    point_from_data(&data).map_err(LoadPointError::from)
+    ))
+    .map_err(LoadPointError::from)?;
+
+    let mut data_reader = BufReader::with_capacity(POINT_READ_BUFFER, file).take(data_len as u64);
+    point_from_reader(&mut data_reader)
 }
 
 /// Load and parse point binary data from the storage.
@@ -282,16 +308,30 @@ pub fn load_point_sync(filepath: &Path) -> Result<rsb_event::Point, LoadPointErr
 ///
 /// Ошибки разбора и доступа — в [`LoadPointError`] (см. [`load_point_sync`]).
 pub async fn load_point(filepath: &Path) -> Result<rsb_event::Point, LoadPointError> {
-    let header_bytes = read_range(filepath, 0, DF_HEADER_LEN).await?;
-    let header = read_df_header(&header_bytes).map_err(LoadPointError::from)?;
-    let (meta_len, data_len) = region_lengths(&header);
-    let data = read_range(
-        filepath,
-        DF_HEADER_LEN as u64 + u64::try_from(meta_len).unwrap(),
-        data_len,
-    )
-    .await?;
-    point_from_data(&data).map_err(LoadPointError::from)
+    // Native: разбор потоковый и блокирующий, поэтому уходит в blocking-пул —
+    // заодно не занимает воркер рантайма на всё время разбора большого файла.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let filepath = filepath.to_owned();
+        tokio::task::spawn_blocking(move || load_point_sync(&filepath))
+            .await
+            .map_err(|err| LoadPointError::from(std::io::Error::other(err)))?
+    }
+
+    // Wasm не умеет читать файл потоково: диапазон приходит по HTTP целиком.
+    #[cfg(target_arch = "wasm32")]
+    {
+        let header_bytes = read_range(filepath, 0, DF_HEADER_LEN).await?;
+        let header = read_df_header(&header_bytes).map_err(LoadPointError::from)?;
+        let (meta_len, data_len) = region_lengths(&header);
+        let data = read_range(
+            filepath,
+            DF_HEADER_LEN as u64 + u64::try_from(meta_len).unwrap(),
+            data_len,
+        )
+        .await?;
+        point_from_data(data).map_err(LoadPointError::from)
+    }
 }
 
 /// Temporal numass file storage representation.
