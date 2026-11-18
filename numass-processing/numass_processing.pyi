@@ -476,7 +476,7 @@ class ProcessedFrame:
 @typing.final
 class ProcessedPoint:
     r"""
-    Точка после [`apply_waveforms`].
+    Точка после [`apply_waveforms_borrowed`].
     """
     def to_polars(self) -> polars.DataFrame:
         r"""
@@ -574,7 +574,7 @@ def apply_frame(frame: Frame, steps: typing.Sequence[PreprocessStep]) -> Process
 
 def apply_waveforms(waveforms: Waveforms, steps: typing.Sequence[PreprocessStep]) -> ProcessedPoint:
     r"""
-    Те же шаги, что `preprocess::apply_waveforms`.
+    Те же шаги, что `preprocess::apply_waveforms_borrowed`.
     
     Ошибка шага скрипта (парсинг/исполнение) — исключение (`SyntaxError`/
     `RuntimeError`), процесс не умирает.

@@ -36,7 +36,7 @@ use numass_processing::preprocess::ProcessedFrame;
 use numass_processing::{
     debug_trace::DebugTrace,
     error::NumassError,
-    preprocess::{PreprocessStep, ProcessedPoint, StaticPointParams, apply_frame_traced},
+    preprocess::{PreprocessStep, ProcessedPoint, StaticPointParams, apply_frame},
     types::NumassWaveformsFast,
 };
 
@@ -274,7 +274,7 @@ fn dispatch_script(task: ScriptTask) -> ScriptReply {
             };
         }
         let mut trace = DebugTrace::default();
-        return match apply_frame_traced(frame, &task.steps, Some(&mut trace)) {
+        return match apply_frame(frame, &task.steps, Some(&mut trace)) {
             Ok(processed) => ScriptReply {
                 result: Ok(BTreeMap::from([(0, processed)])),
                 trace: Some(trace),
@@ -304,7 +304,7 @@ fn dispatch_script(task: ScriptTask) -> ScriptReply {
 
 /// Один кадр со следом скрипта, в воркере.
 ///
-/// Натив вьюер зовёт `apply_frame_traced` напрямую: ждать воркер там нечего.
+/// Натив вьюер зовёт `apply_frame` напрямую: ждать воркер там нечего.
 /// wasm без скриптового шага тоже считается локально — Lua-throw нечему случиться.
 #[cfg(target_arch = "wasm32")]
 pub(crate) async fn apply_open_frame(
@@ -320,7 +320,7 @@ pub(crate) async fn apply_open_frame(
             .map(|(channel, samples)| (*channel, samples.as_slice()))
             .collect();
         return Ok((
-            numass_processing::preprocess::apply_frame(&fast, steps)?,
+            numass_processing::preprocess::apply_frame(&fast, steps, None)?,
             DebugTrace::default(),
         ));
     }

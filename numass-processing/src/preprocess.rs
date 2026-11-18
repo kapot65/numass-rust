@@ -477,21 +477,13 @@ pub fn apply_waveforms_owned(
     })
 }
 
-/// Та же цепочка на одном кадре. `Baseline::Point` видит только этот кадр.
-/// Скрипт видит `point == nil`.
-pub fn apply_frame(
-    frame: &NumassFrameFast<'_>,
-    steps: &[PreprocessStep],
-) -> Result<ProcessedFrame, NumassError> {
-    apply_frame_traced(frame, steps, None)
-}
-
-/// Та же цепочка на одном кадре, со следом скрипта.
+/// Та же цепочка на одном кадре. `Baseline::Point` видит только этот кадр,
+/// скрипт видит `point == nil`.
 ///
-/// След — один кадр. Несколько кадров в один [`DebugTrace`] не пишутся:
-/// это ошибка вызывающего, пакетный прогон след не ведёт.
-/// `None` — тот же проход, без записи геометрии.
-pub fn apply_frame_traced(
+/// `trace` — след скрипта этого кадра (`None` — тот же проход без записи
+/// геометрии). Несколько кадров в один [`DebugTrace`] не пишутся: для точки —
+/// [`apply_waveforms_owned`].
+pub fn apply_frame(
     frame: &NumassFrameFast<'_>,
     steps: &[PreprocessStep],
     trace: Option<&mut DebugTrace>,
@@ -777,8 +769,34 @@ pub fn histogram_peaks(histogram: &PointHistogram) -> [f32; 7] {
     peaks
 }
 
-pub fn frame_to_waveform(frame: &Frame) -> &[i16] {
+/// Сырые отсчёты кадра без копирования.
+///
+/// Примитив для zero-copy просмотра и отрисовки: сырые коды читаются как
+/// `i16` (native-endian). Не путь обработки — для неё есть
+/// [`extract_waveforms`] и [`apply_waveforms_owned`].
+pub(crate) fn frame_to_waveform(frame: &Frame) -> &[i16] {
     unsafe { std::slice::from_raw_parts(frame.data.as_ptr() as *const i16, frame.data.len() / 2) }
+}
+
+/// Сырые вейвформы каналов одного кадра — без копирования отсчётов.
+///
+/// `None` — кадра с таким временем в точке нет. Время — как у ключей
+/// [`extract_waveforms`] (без нормализации).
+#[must_use]
+pub fn frame_at(point: &rsb_event::Point, time: u64) -> Option<NumassFrameFast<'_>> {
+    let mut frame: NumassFrameFast<'_> = BTreeMap::new();
+
+    for channel in &point.channels {
+        for block in &channel.blocks {
+            for point_frame in &block.frames {
+                if point_frame.time == time {
+                    frame.insert(channel.id as u8, frame_to_waveform(point_frame));
+                }
+            }
+        }
+    }
+
+    (!frame.is_empty()).then_some(frame)
 }
 
 /// Раскладывает кадры точки по ключам без копирования отсчётов.
@@ -1330,9 +1348,9 @@ mod tests {
             source: AVERAGE_SCRIPT.to_owned(),
         }];
 
-        let silent = apply_frame(&frame, &steps).unwrap();
+        let silent = apply_frame(&frame, &steps, None).unwrap();
         let mut trace = DebugTrace::default();
-        let traced = apply_frame_traced(&frame, &steps, Some(&mut trace)).unwrap();
+        let traced = apply_frame(&frame, &steps, Some(&mut trace)).unwrap();
 
         assert_eq!(silent[&0].samples, traced[&0].samples);
         let lines = trace.hlines.expect("baseline line");

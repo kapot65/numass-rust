@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, mem, ops::Range, path::PathBuf, sync::Arc};
+use std::{mem, ops::Range, path::PathBuf, sync::Arc};
 
 use egui::mutex::Mutex;
 use egui_plot::Legend;
@@ -10,8 +10,8 @@ use numass_processing::{
     postprocess::{PostProcessParams, post_process_frame},
     prepare::prepare_point,
     preprocess::{
-        PreprocessParams, PreprocessStep, ProcessedFrame, ProcessedPoint, apply_frame_traced,
-        extract_waveforms, frame_to_waveform,
+        PreprocessParams, PreprocessStep, ProcessedFrame, ProcessedPoint, apply_frame,
+        extract_waveforms, frame_at,
     },
     process::{ProcessParams, convert_to_kev, detect_frame, extract_frame},
     storage::{load_meta, load_point},
@@ -376,19 +376,7 @@ impl FilteredViewer {
 
     /// Сырые вейвформы каналов кадра с данным временем (без копирования).
     fn frame_at(&self, time: u64) -> NumassFrameFast<'_> {
-        let mut frame = BTreeMap::new();
-
-        for channel in &self.point.channels {
-            for block in &channel.blocks {
-                for point_frame in &block.frames {
-                    if point_frame.time == time {
-                        frame.insert(channel.id as u8, frame_to_waveform(point_frame));
-                    }
-                }
-            }
-        }
-
-        frame
+        frame_at(&self.point, time).unwrap_or_default()
     }
 
     /// Открытый кадр со следом скрипта.
@@ -407,8 +395,8 @@ impl FilteredViewer {
             let _ = ctx;
             let frame = self.frame_at(time);
             let mut trace = DebugTrace::default();
-            let processed = apply_frame_traced(&frame, &steps, Some(&mut trace))
-                .map_err(|err| err.to_string())?;
+            let processed =
+                apply_frame(&frame, &steps, Some(&mut trace)).map_err(|err| err.to_string())?;
             Ok(Some((processed, trace)))
         }
 
@@ -419,8 +407,7 @@ impl FilteredViewer {
                 .any(|step| matches!(step, PreprocessStep::Script { .. }))
             {
                 let frame = self.frame_at(time);
-                let processed =
-                    apply_frame_traced(&frame, &steps, None).map_err(|err| err.to_string())?;
+                let processed = apply_frame(&frame, &steps, None).map_err(|err| err.to_string())?;
                 return Ok(Some((processed, DebugTrace::default())));
             }
             let mut slot = self.open.lock();

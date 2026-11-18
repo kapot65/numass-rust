@@ -1019,6 +1019,7 @@ mod tests {
                 center: 1,
                 right: 1,
             }],
+            None,
         )
         .unwrap();
 
@@ -1294,7 +1295,7 @@ mod tests {
 
         let waveform = vec![0i16, 0, 50, 50, 50, 0];
         let frame = BTreeMap::from([(0u8, waveform.as_slice())]);
-        let processed = apply_frame(&frame, &[]).unwrap();
+        let processed = apply_frame(&frame, &[], None).unwrap();
         let algorithm = Algorithm::Trapezoid {
             treshold: 10,
             min_length: 2,
@@ -1334,7 +1335,7 @@ mod tests {
 
         let waveform = vec![0i16; 16];
         let frame = BTreeMap::from([(0u8, waveform.as_slice())]);
-        let mut processed = apply_frame(&frame, &[]).unwrap();
+        let mut processed = apply_frame(&frame, &[], None).unwrap();
         processed.get_mut(&0).unwrap().samples[12..].fill(48.0);
         let algorithm = Algorithm::LongDiff {
             reset_detection: HWResetParams::default(),

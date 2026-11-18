@@ -506,7 +506,7 @@ fn apply_frame(
         return Err(PyKeyError::new_err(frame.time));
     };
     Ok(ProcessedFrame {
-        inner: crate::preprocess::apply_frame(&fast, &steps).map_err(pipeline_error)?,
+        inner: crate::preprocess::apply_frame(&fast, &steps, None).map_err(pipeline_error)?,
     })
 }
 
