@@ -85,6 +85,9 @@ async fn main() {
             let current_runs = Arc::clone(&current_runs);
 
             tokio::spawn(async move {
+                // Слот ограничителя: точка в работе стоит больше своего файла.
+
+                let _slot = numass_processing::limits::acquire().await;
                 let (_, meta) = read_df_header_and_meta_sync::<NumassMeta>(
                     &mut std::fs::File::open(&filepath).unwrap(),
                 )

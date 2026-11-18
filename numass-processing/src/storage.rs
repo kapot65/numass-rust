@@ -22,6 +22,9 @@ use crate::{
 /// Process point from the storage.
 /// This function will load point from storage (both local and remote) and executes [extract_events](crate::process::extract_events).
 ///
+/// Слот из [`crate::limits`] берётся здесь и держится до конца обработки: сколько
+/// точек одновременно в памяти, решает тот же ограничитель, что и в batch-циклах.
+///
 /// Ошибка пайплайна (скриптовый шаг и т.п.) возвращается: вьювер показывает её
 /// пользователю, batch-код делает `unwrap` — как раньше паникали сами шаги.
 pub async fn process_point(
@@ -30,6 +33,8 @@ pub async fn process_point(
     process: &ProcessParams,
     postprocess: Option<&PostProcessParams>,
 ) -> Result<Option<(NumassMeta, Option<(NumassEvents, StaticPointParams)>)>, NumassError> {
+    let _slot = crate::limits::acquire().await;
+
     // Ошибка чтения меты (файл исчез после переименования, битый заголовок,
     // сетевой сбой) — это НЕ «меты нет»: возвращаем её наверх, чтобы вьювер
     // показал ошибку точки вместо молчаливого сброса галочки.

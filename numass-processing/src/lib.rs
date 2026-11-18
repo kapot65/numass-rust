@@ -10,6 +10,7 @@ pub mod debug_egui;
 pub mod debug_plotly;
 pub mod debug_trace;
 pub mod error;
+pub mod limits;
 pub mod postprocess;
 pub mod prepare;
 pub mod preprocess;

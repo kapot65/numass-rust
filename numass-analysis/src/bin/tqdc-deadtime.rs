@@ -36,6 +36,8 @@ async fn main() {
                 let hist = Arc::clone(&hist);
                 let filepath = filepath.clone();
                 tokio::spawn(async move {
+                    // Слот ограничителя: точка в работе стоит больше своего файла.
+                    let _slot = numass_processing::limits::acquire().await;
                     let mut point = load_point(&filepath).await.expect("load point");
 
                     // Дельты считаются по абсолютным временам кадров, поэтому

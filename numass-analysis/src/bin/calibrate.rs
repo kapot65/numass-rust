@@ -62,6 +62,8 @@ async fn main() {
                 let calibration_data = Arc::clone(&calibration_data);
                 let algorithm = algorithm.clone();
                 tokio::spawn(async move {
+                    // Слот ограничителя: точка в работе стоит больше своего файла.
+                    let _slot = numass_processing::limits::acquire().await;
                     let filepath = PathBuf::from(filepath);
 
                     let meta = load_meta(&filepath).await.expect("load meta");

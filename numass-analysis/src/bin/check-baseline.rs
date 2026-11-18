@@ -33,6 +33,8 @@ async fn main() {
             let baseline_plot = Arc::clone(&baseline_plot);
             let pb = Arc::clone(&pb);
             tokio::spawn(async move {
+                // Слот ограничителя: точка в работе стоит больше своего файла.
+                let _slot = numass_processing::limits::acquire().await;
                 if let Ok(DFMessage {
                     meta: numass::Reply::AcquirePoint { start_time, .. },
                     data: Some(data),

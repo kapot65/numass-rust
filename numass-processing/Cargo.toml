@@ -75,6 +75,9 @@ xmltree = { version = "0.12", default-features = false }
 default = []
 clap = ["dep:clap"]
 egui = ["dep:egui", "dep:egui_plot", "dep:egui_extras", "dep:egui_code_editor"]
+# Снять ограничение параллельной обработки точек (см. `limits`): замеры и
+# отладка. По умолчанию ограничение включено и равно числу потоков.
+nolimit = []
 plotly = ["dep:plotly", "dep:rgb_hsv"]
 polars = ["dep:polars"]
 # Весь Python-binding код, включая to_polars. Maturin включает только эту фичу.

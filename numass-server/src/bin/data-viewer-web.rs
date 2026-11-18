@@ -155,6 +155,10 @@ async fn main() {
                 return Err((StatusCode::BAD_REQUEST, "invalid hist params".into()));
             };
 
+            // Тот же ограничитель, что в native-пайплайне: одновременных точек
+            // в памяти не больше, чем потоков (у axum своих лимитов нет).
+            let _slot = numass_processing::limits::acquire().await;
+
             let mut point_file = tokio::fs::File::open(args.directory.join(&filepath)).await
                 .map_err(|err| (StatusCode::NOT_FOUND, format!("cannot open {filepath:?}: {err}")))?;
             // Ошибка чтения сообщения (битый файл, обрыв) — HTTP 500, а не
@@ -211,6 +215,10 @@ async fn main() {
             else {
                 return Err((StatusCode::BAD_REQUEST, "invalid histogram params".into()));
             };
+
+            // Тот же ограничитель, что в native-пайплайне: одновременных точек
+            // в памяти не больше, чем потоков (у axum своих лимитов нет).
+            let _slot = numass_processing::limits::acquire().await;
 
             let mut point_file = tokio::fs::File::open(args.directory.join(&filepath)).await
                 .map_err(|err| (StatusCode::NOT_FOUND, format!("cannot open {filepath:?}: {err}")))?;

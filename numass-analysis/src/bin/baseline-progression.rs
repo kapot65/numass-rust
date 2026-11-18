@@ -81,6 +81,9 @@ async fn main() {
             }
 
             tokio::spawn(async move {
+                // Слот ограничителя: точка в работе стоит больше своего файла.
+
+                let _slot = numass_processing::limits::acquire().await;
                 // no-GUI: битая точка — паника.
                 let point = load_point(&PathBuf::from(point_path))
                     .await
