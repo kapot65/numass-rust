@@ -76,6 +76,15 @@ pub struct DataViewerApp {
     state: Arc<Mutex<BTreeMap<String, PointState>>>,
 }
 
+/// Легенда точки: путь файла относительно корня открытого хранилища, как в
+/// веб-версии, где пути WebDAV относительные изначально. Если файл лежит вне
+/// корня (или корень неизвестен) — возвращается полный путь.
+fn legend_name(root: Option<&Path>, name: &str) -> String {
+    root.and_then(|root| Path::new(name).strip_prefix(root).ok())
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| name.to_owned())
+}
+
 /// Write the point's meta JSON and open it in the default application.
 #[cfg(not(target_arch = "wasm32"))]
 fn open_point_meta(path: &Path) {
@@ -412,6 +421,14 @@ impl DataViewerApp {
                 }
             }
         });
+    }
+
+    /// Путь корня открытого хранилища (`None`, пока папка не открыта или её
+    /// листинг упал). Нужен, чтобы показывать имена в легенде относительными.
+    fn storage_root_path(&self) -> Option<PathBuf> {
+        let root = self.root.try_lock().ok()?;
+        let listing = root.as_ref()?.as_ref().ok()?;
+        Some(listing.to_filename())
     }
 
     /// Recursive file tree drawer with logic embedded. Узел — `Result`:
@@ -807,6 +824,10 @@ impl eframe::App for DataViewerApp {
         });
 
         egui::CentralPanel::default().show(ui, |ui| {
+            // Имена в легенде — относительно корня открытого хранилища, как в
+            // веб-версии (там пути WebDAV относительные изначально).
+            let root_path = self.storage_root_path();
+
             let state = self.state.lock();
 
             let thickness = if ctx.global_style().visuals.dark_mode {
@@ -858,7 +879,8 @@ impl eframe::App for DataViewerApp {
                                     ..
                                 } = cache
                                 {
-                                    hist.draw_egui(plot_ui, Some(name), Some(thickness), None);
+                                    let name = legend_name(root_path.as_deref(), name);
+                                    hist.draw_egui(plot_ui, Some(&name), Some(thickness), None);
                                 }
                             })
                         }
