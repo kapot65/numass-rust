@@ -346,7 +346,11 @@ pub(crate) async fn apply_open_frame(
     let processed = result.result.map_err(NumassError::Data)?;
     let trace = result.trace.unwrap_or_default();
     Ok((
-        processed.into_iter().next().map(|(_, frame)| frame).unwrap_or_default(),
+        processed
+            .into_iter()
+            .next()
+            .map(|(_, frame)| frame)
+            .unwrap_or_default(),
         trace,
     ))
 }
@@ -550,7 +554,7 @@ async fn await_reply(id: u64, request: &[u8]) -> Vec<u8> {
         .to_vec()
 }
 
-#[cfg(any())] // Порт тестов на `f16`-буфер отложен: см. PR ветки hard-optimization.
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -593,7 +597,7 @@ mod tests {
 
         let reply = dispatch_script_task(request);
         let processed = reply.result.expect("dispatch must succeed");
-        assert_eq!(processed[&0][&1].samples[0], 42.0);
+        assert_eq!(processed[&0][&1].samples.to_f32()[0], 42.0);
     }
 
     /// Тайпчек-гейт раньше исполнения: ошибки сигнатур не приводят к прогону.

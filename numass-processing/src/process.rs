@@ -846,7 +846,7 @@ where
         .map(|(idx, _)| idx)
 }
 
-#[cfg(any())] // Порт тестов на `f16`-буфер отложен: см. PR ветки hard-optimization.
+#[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
@@ -879,10 +879,10 @@ mod tests {
     /// Позиция события — `u64`: большой `delay` не режется до 65 535 нс.
     #[test]
     fn extracted_position_is_not_narrowed_to_u16() {
-        let processed = BTreeMap::from([(
+        let processed = ProcessedFrame::from([(
             0u8,
             ChannelSamples {
-                samples: vec![1.0, 2.0, 3.0],
+                samples: (vec![1.0, 2.0, 3.0]).into(),
                 delay: 10_000,
             },
         )]);
@@ -895,8 +895,13 @@ mod tests {
     #[test]
     fn average_reads_mean_of_standardized_frame() {
         let samples = vec![0.0f32, 0.0, 20.0, 0.0];
-        let processed =
-            BTreeMap::from([(0u8, crate::preprocess::ChannelSamples { samples, delay: 0 })]);
+        let processed = ProcessedFrame::from([(
+            0u8,
+            crate::preprocess::ChannelSamples {
+                samples: samples.into(),
+                delay: 0,
+            },
+        )]);
         let events = extract(&processed, &Algorithm::Average {}).unwrap();
 
         let (pos, event) = &events[0];
@@ -917,12 +922,12 @@ mod tests {
 
     #[test]
     fn extract_processed_keeps_max_and_applies_kev_flag() {
-        let processed = BTreeMap::from([(
+        let processed = ProcessedPoint::from([(
             10u64,
-            BTreeMap::from([(
+            ProcessedFrame::from([(
                 0u8,
                 ChannelSamples {
-                    samples: vec![1.0, 4.0, 2.0],
+                    samples: (vec![1.0, 4.0, 2.0]).into(),
                     delay: 1,
                 },
             )]),
@@ -974,12 +979,12 @@ mod tests {
     /// События канала вне калибровки (0..=6) не паникуют, а дают ошибку данных.
     #[test]
     fn kev_of_unknown_channel_is_data_error() {
-        let processed = BTreeMap::from([(
+        let processed = ProcessedPoint::from([(
             0u64,
-            BTreeMap::from([(
+            ProcessedFrame::from([(
                 9u8,
                 ChannelSamples {
-                    samples: vec![1.0],
+                    samples: (vec![1.0]).into(),
                     delay: 0,
                 },
             )]),
@@ -999,7 +1004,13 @@ mod tests {
     #[test]
     fn long_diff_on_short_frame_is_data_error() {
         let samples = vec![0.0f32; 8];
-        let processed = BTreeMap::from([(0u8, ChannelSamples { samples, delay: 0 })]);
+        let processed = ProcessedFrame::from([(
+            0u8,
+            ChannelSamples {
+                samples: samples.into(),
+                delay: 0,
+            },
+        )]);
         let events = extract(
             &processed,
             &Algorithm::LongDiff {
@@ -1013,18 +1024,18 @@ mod tests {
     /// Канал без отсчётов (скрипт вернул пустой канал) — событие нет, не паника.
     #[test]
     fn empty_channel_yields_no_event() {
-        let processed = BTreeMap::from([
+        let processed = ProcessedFrame::from([
             (
                 0u8,
                 ChannelSamples {
-                    samples: Vec::new(),
+                    samples: Vec::new().into(),
                     delay: 0,
                 },
             ),
             (
                 1u8,
                 ChannelSamples {
-                    samples: vec![4.0],
+                    samples: (vec![4.0]).into(),
                     delay: 0,
                 },
             ),
@@ -1085,10 +1096,10 @@ mod tests {
     /// Без FIR (delay == 0) амплитуда — среднее по событию, а не `inf`.
     #[test]
     fn trapezoid_without_fir_keeps_amplitude_finite() {
-        let processed = BTreeMap::from([(
+        let processed = ProcessedFrame::from([(
             0u8,
             ChannelSamples {
-                samples: vec![0.0f32, 20.0, 20.0, 20.0, 0.0],
+                samples: (vec![0.0f32, 20.0, 20.0, 20.0, 0.0]).into(),
                 delay: 0,
             },
         )]);
@@ -1248,10 +1259,10 @@ mod tests {
 
         // Предобработанные отсчёты после FIR/baseline маркер уже не содержат —
         // событие всё равно есть, потому что детектор сработал по сырым кодам.
-        let processed = BTreeMap::from([(
+        let processed = ProcessedFrame::from([(
             1u8,
             ChannelSamples {
-                samples: vec![3.0, 5.0, 7.0],
+                samples: (vec![3.0, 5.0, 7.0]).into(),
                 delay: 2,
             },
         )]);
@@ -1290,10 +1301,10 @@ mod tests {
         // Спад на отсчёте 1: интервал (1, 3) в координатах кадра.
         assert_eq!(detection.reset, Some((1, 3)));
 
-        let processed = BTreeMap::from([(
+        let processed = ProcessedFrame::from([(
             0u8,
             ChannelSamples {
-                samples: vec![0.0, 0.0, 0.0, 0.0],
+                samples: (vec![0.0, 0.0, 0.0, 0.0]).into(),
                 delay: 0,
             },
         )]);
@@ -1363,7 +1374,9 @@ mod tests {
         let waveform = vec![0i16; 16];
         let frame = BTreeMap::from([(0u8, waveform.as_slice())]);
         let mut processed = apply_frame(&frame, &[], None).unwrap();
-        processed.get_mut(&0).unwrap().samples[12..].fill(48.0);
+        let mut widened = processed[&0].samples.to_f32();
+        widened[12..].fill(48.0);
+        processed.get_mut(&0).unwrap().samples.assign_f32(&widened);
         let algorithm = Algorithm::LongDiff {
             reset_detection: HWResetParams::default(),
         };

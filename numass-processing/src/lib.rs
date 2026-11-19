@@ -23,7 +23,7 @@ pub mod storage;
 pub mod to_polars;
 #[cfg(feature = "polars")]
 pub use to_polars::ToPolars;
-#[cfg(any())] // Python-биндинги на ветке hard-optimization отключены (f16-буфер).
+#[cfg(feature = "python")]
 mod python;
 pub mod types;
 pub mod utils;

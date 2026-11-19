@@ -16,6 +16,7 @@ use crate::{
     debug_trace::DebugTrace,
     histogram::PointHistogram,
     process::{FrameDetection, HWResetParams, detect_overflow, detect_reset_channel},
+    script::{PreprocessHost, ScriptRuntime},
     types::{NumassFrameFast, NumassWaveformsFast, Time, bin_time, nanoseconds, time_ns},
     utils::correct_frame_time,
 };
@@ -371,8 +372,10 @@ pub use crate::buffer::{ChannelSamples, ProcessedFrame, ProcessedPoint, Samples}
 ///
 /// Сырые кадры остаются у вызывающего: эта функция нужна там, где они
 /// действительно живы одновременно с обработанными — превью-вьюверы и
-/// wasm-воркер скриптов. Для batch-пути (сырые коды больше не нужны) есть
-/// [`apply_waveforms_owned`]: она забирает точку и переиспользует её байты.
+/// wasm-воркер скриптов. Математика шагов считается в `f32`, результат
+/// пишется в буфер `f16` ([`Samples`]). Для batch-пути (сырые коды больше
+/// не нужны) есть [`apply_waveforms_owned`]: она забирает точку и переиспользует
+/// её байты.
 ///
 /// `point` — параметры точки для скриптового шага (`None` — `point == nil`).
 /// Точка раскладывается в таблицу один раз на прогон, не на кадр.
@@ -397,12 +400,13 @@ pub struct OwnedPoint {
     pub detection: BTreeMap<u64, FrameDetection>,
 }
 
-/// Материализует точку в `f32`, забирая её по значению.
+/// Материализует точку, забирая её по значению: байты кадров становятся
+/// буфером отсчётов (`f16`, см. [`Samples`]).
 ///
-/// Байты кадров конвертируются в `f32` по одному и сразу освобождаются,
-/// поэтому вторая полная копия данных точки в памяти не живёт: для точек
-/// с миллионами кадров это заметная экономия. Пока байты кадра живы,
-/// по ним же считаются детекторы сброса и переполнения ([`FrameDetection`]).
+/// Копий нет: кадр остаётся сырым `i16` до первого шага, который запишет
+/// отсчёт, поэтому в памяти живёт только одна копия данных точки, а не две.
+/// Пока байты кадра живы (до шагов), по ним же считаются детекторы сброса
+/// и переполнения ([`FrameDetection`]).
 ///
 /// Время кадров берётся как есть: в batch-пути его нормализует
 /// [`prepare_point`](crate::prepare::prepare_point) (тогда же отсекаются
@@ -458,9 +462,13 @@ pub fn apply_waveforms_owned(
                         index
                     }
                 };
-                buffers
-                    .frame_mut(slot)
-                    .insert(id, ChannelSamples { samples, delay: 0 });
+                buffers.frame_mut(slot).insert(
+                    id,
+                    ChannelSamples {
+                        samples,
+                        delay: 0,
+                    },
+                );
             }
         }
     }
@@ -521,8 +529,8 @@ fn apply_steps(
 fn apply_step(
     buffers: &mut ProcessedPoint,
     step: &PreprocessStep,
-    _point: Option<&StaticPointParams>,
-    _trace: Option<&mut DebugTrace>,
+    point: Option<&StaticPointParams>,
+    trace: Option<&mut DebugTrace>,
 ) -> Result<(), NumassError> {
     match step {
         PreprocessStep::Fir {
@@ -597,12 +605,17 @@ fn apply_step(
             }
             Ok(())
         }
-        // Скриптовый шаг работает на `f32`-буфере (Luau `buffer` и хостовые
-        // функции), а ветка `feat/hard-optimization` держит отсчёты в `f16`
-        // и на месте: расширение буфера отменило бы всю экономию.
-        PreprocessStep::Script { .. } => Err(NumassError::data(
-            "preprocess script step is not supported on feat/hard-optimization (f16 buffer)",
-        )),
+        // VM создаётся на один вызов шага и остаётся в текущем потоке.
+        // Хост не хранит состояния, поэтому синхронизация между точками
+        // не требуется. Скрипт видит кадр через буфер `f32`: VM расширяет канал
+        // по одному и записывает результат обратно в `f16`.
+        PreprocessStep::Script { source } => {
+            let runtime = ScriptRuntime::compile(source, &PreprocessHost)?;
+            // След ведёт только однокадровый прогон (открытый кадр графика).
+            // Пакетный прогон передаёт nil: второй аргумент скрипта ничего не пишет.
+            runtime.apply(buffers, point, trace)?;
+            Ok(())
+        }
     }
 }
 
@@ -891,7 +904,7 @@ fn extract_waveforms_with(
     waveforms
 }
 
-#[cfg(any())] // Порт тестов на `f16`-буфер отложен: см. PR ветки hard-optimization.
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1036,13 +1049,13 @@ mod tests {
         );
         // Детекция не запрашивалась — записи нет.
         assert!(owned.detection.is_empty());
-        for (time, frame) in &borrowed {
+        for (time, frame) in borrowed.iter() {
             let owned_frame = &owned.processed[time];
             assert_eq!(
                 frame.keys().collect::<Vec<_>>(),
                 owned_frame.keys().collect::<Vec<_>>()
             );
-            for (channel, samples) in frame {
+            for (channel, samples) in frame.iter() {
                 assert_eq!(samples.samples, owned_frame[channel].samples);
                 assert_eq!(samples.delay, owned_frame[channel].delay);
             }
@@ -1152,13 +1165,13 @@ mod tests {
         let mut waveform = vec![100i16; 30];
         waveform.extend([80i16; 10]);
         let (_, processed) = one_frame(&waveform);
-        let samples = &processed[&0].samples;
+        let samples = processed[&0].samples.to_f32();
 
         assert!(samples[..30].iter().all(|value| value.abs() < 1e-4));
         assert!(
             samples[30..]
                 .iter()
-                .all(|value| (*value - 20.0).abs() < 1e-4)
+                .all(|value| (value - 20.0).abs() < 1e-4)
         );
         assert_eq!(samples.iter().sum::<f32>() / samples.len() as f32, 5.0);
     }
@@ -1188,7 +1201,7 @@ mod tests {
             processed[&0][&0]
                 .samples
                 .iter()
-                .all(|value| (*value - expected).abs() < 1e-3)
+                .all(|value| (value - expected).abs() < 1e-3)
         );
     }
 
@@ -1224,12 +1237,12 @@ mod tests {
 
         assert_eq!(channel.delay, 2);
         assert_eq!(channel.samples.len(), once.len());
-        assert!(once.iter().all(|value| (*value - 20.0).abs() < 1e-4));
+        assert!(once.iter().all(|value| (value - 20.0).abs() < 1e-4));
         assert!(
             channel
                 .samples
                 .iter()
-                .all(|value| (*value - (20.0 - 20.25)).abs() < 1e-3)
+                .all(|value| (value - (20.0 - 20.25)).abs() < 1e-3)
         );
     }
 
@@ -1335,7 +1348,7 @@ mod tests {
 
         let frame = &processed[&0];
         assert_eq!(frame.len(), 1);
-        assert_eq!(frame[&0].samples, vec![11.0, 22.0, 33.0]);
+        assert_eq!(frame[&0].samples.to_f32(), vec![11.0, 22.0, 33.0]);
     }
 
     #[test]
@@ -1364,7 +1377,7 @@ mod tests {
             merged
                 .samples
                 .iter()
-                .all(|value| (*value - 40.0).abs() < 1e-4)
+                .all(|value| (value - 40.0).abs() < 1e-4)
         );
     }
 
@@ -1386,7 +1399,10 @@ mod tests {
         let builtin =
             apply_waveforms_borrowed(&waveforms, &PreprocessParams::average().steps, None).unwrap();
 
-        assert_eq!(scripted[&0][&0].samples, builtin[&0][&0].samples);
+        assert_eq!(
+            scripted[&0][&0].samples.to_f32(),
+            builtin[&0][&0].samples.to_f32()
+        );
         assert_eq!(scripted[&0][&0].delay, builtin[&0][&0].delay);
     }
 
@@ -1451,7 +1467,7 @@ mod tests {
         )
         .unwrap();
 
-        let samples = &processed[&7][&1].samples;
+        let samples = processed[&7][&1].samples.to_f32();
         assert_eq!(samples[0], 14_000.0);
         assert_eq!(&samples[1..], &[2.0, 3.0, 4.0]);
     }

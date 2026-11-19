@@ -158,6 +158,11 @@ impl Samples {
         self.f16_from += 1;
     }
 
+    /// Отсчёты по одному как `f32` (только чтение).
+    pub fn iter(&self) -> impl Iterator<Item = f32> + '_ {
+        (0..self.len()).map(move |index| self.read(index))
+    }
+
     /// Копия в `Vec<f16>`; паника, если в буфере ещё есть сырые коды.
     #[must_use]
     pub fn to_vec(&self) -> Vec<f16> {
@@ -182,12 +187,12 @@ impl Samples {
         let done = self.f16_from.min(len);
         // Сконвертированная часть — `f16` → `f32` (аппаратно, если есть `f16c`).
         let input = &self.data[..done * 2];
-        widen(&input, &mut out[..done]);
+        widen(input, &mut out[..done]);
         // Остаток — сырые `i16`, перевод точный.
-        for index in done..len {
+        for (index, value) in out.iter_mut().enumerate().skip(done) {
             let offset = index * 2;
             let bits = u16::from_ne_bytes([self.data[offset], self.data[offset + 1]]);
-            out[index] = f32::from(bits as i16);
+            *value = f32::from(bits as i16);
         }
     }
 

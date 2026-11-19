@@ -1,6 +1,6 @@
 use std::{
     cell::Cell,
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     rc::Rc,
 };
 
@@ -13,8 +13,8 @@ use super::{
     PreprocessHost, ScriptError, ScriptHost, ScriptRuntime, check_script, host_hover_lines,
 };
 use crate::preprocess::{
-    AVERAGE_SCRIPT, ChannelSamples, ProcessedFrame, StaticPointParams, emulate_fir, high_pass,
-    moving_average,
+    AVERAGE_SCRIPT, ChannelSamples, ProcessedFrame, ProcessedPoint, StaticPointParams, emulate_fir,
+    high_pass, moving_average,
 };
 
 /// Ключи таблицы как отсортированное множество (сверки defs/hover).
@@ -41,9 +41,15 @@ fn run_script(
     delay: usize,
 ) -> Result<ChannelSamples, ScriptError> {
     let runtime = ScriptRuntime::compile(source, host).unwrap();
-    let mut frames = BTreeMap::from([(
+    let mut frames = ProcessedPoint::from([(
         0u64,
-        BTreeMap::from([(0u8, ChannelSamples { samples, delay })]),
+        ProcessedFrame::from([(
+            0u8,
+            ChannelSamples {
+                samples: samples.into(),
+                delay,
+            },
+        )]),
     )]);
     runtime.apply(&mut frames, None, None)?;
     Ok(frames
@@ -57,19 +63,30 @@ fn run_script(
         .1)
 }
 
+/// Один отсчёт канала `channel` в кадре (для тестов с ручной правкой).
+fn set_sample(frame: &mut ProcessedFrame, channel: u8, value: f32) {
+    let mut widened = frame[&channel].samples.to_f32();
+    widened[0] = value;
+    frame
+        .get_mut(&channel)
+        .unwrap()
+        .samples
+        .assign_f32(&widened);
+}
+
 fn two_channels() -> ProcessedFrame {
-    BTreeMap::from([
+    ProcessedFrame::from([
         (
             0u8,
             ChannelSamples {
-                samples: vec![1.0, 2.0],
+                samples: (vec![1.0, 2.0]).into(),
                 delay: 0,
             },
         ),
         (
             1,
             ChannelSamples {
-                samples: vec![3.0, 4.0],
+                samples: (vec![3.0, 4.0]).into(),
                 delay: 0,
             },
         ),
@@ -111,19 +128,32 @@ fn host_is_installed_once_per_vm() {
     .unwrap();
 
     let channel = || ChannelSamples {
-        samples: vec![1.0, 2.0],
+        samples: (vec![1.0, 2.0]).into(),
         delay: 0,
     };
-    let mut frames = BTreeMap::from([
-        (0u64, BTreeMap::from([(0u8, channel())])),
-        (1, BTreeMap::from([(0u8, channel())])),
+    let mut frames = ProcessedPoint::from([
+        (0u64, ProcessedFrame::from([(0u8, channel())])),
+        (1, ProcessedFrame::from([(0u8, channel())])),
     ]);
     runtime.apply(&mut frames, None, None).unwrap();
 
     assert_eq!(host.installs.get(), 1);
     assert_eq!(host.calls.get(), 2);
-    assert_eq!(frames[&0][&0].samples[0], 7.0);
-    assert_eq!(frames[&1][&0].samples[0], 7.0);
+    assert_eq!(frames[&0][&0].samples.to_f32()[0], 7.0);
+    assert_eq!(frames[&1][&0].samples.to_f32()[0], 7.0);
+}
+
+/// Сравнение с допуском `f16`: буфер кадров хранится в `f16`, точное
+/// равенство с `f32`-эталоном проверять нельзя.
+fn assert_close(actual: &[f32], expected: &[f32]) {
+    assert_eq!(actual.len(), expected.len());
+    for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+        let tolerance = 1e-2 * (1.0 + expected.abs());
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "sample {index}: {actual} vs {expected}"
+        );
+    }
 }
 
 /// Скрипт продолжает работать с таблицей после host-операции: `host.fir`
@@ -143,7 +173,7 @@ fn host_fir_refreshes_snapshot() {
         .iter()
         .map(|v| v * 2.0)
         .collect();
-    assert_eq!(channel.samples, expected);
+    assert_close(&channel.samples.to_f32(), &expected);
     // `host.fir` увеличивает delay на ширину окна, как `PreprocessStep::Fir`.
     assert_eq!(channel.delay, 2);
 }
@@ -160,7 +190,7 @@ fn host_fir_matches_native_fir() {
     )
     .unwrap();
 
-    assert_eq!(channel.samples, emulate_fir(&samples, 6, 15, 6));
+    assert_close(&channel.samples.to_f32(), &emulate_fir(&samples, 6, 15, 6));
     assert_eq!(channel.delay, 3 + 27);
 }
 
@@ -177,7 +207,7 @@ fn host_lpf_matches_native_moving_average() {
     )
     .unwrap();
 
-    assert_eq!(channel.samples, moving_average(&samples, 8));
+    assert_close(&channel.samples.to_f32(), &moving_average(&samples, 8));
     assert_eq!(channel.delay, 3 + 8);
 }
 
@@ -203,7 +233,7 @@ fn host_hpf_matches_native_high_pass() {
         .enumerate()
         .map(|(i, v)| v + if i == 0 { 0.5 } else { 0.0 })
         .collect::<Vec<f32>>();
-    assert_eq!(channel.samples, expected);
+    assert_close(&channel.samples.to_f32(), &expected);
     assert_eq!(channel.samples.len(), 64);
     assert_eq!(channel.delay, 3);
 }
@@ -233,33 +263,33 @@ fn channel_length_change_between_points() {
     )
     .unwrap();
 
-    let mut frames = BTreeMap::from([
+    let mut frames = ProcessedPoint::from([
         (
             0u64,
-            BTreeMap::from([(
+            ProcessedFrame::from([(
                 0u8,
                 ChannelSamples {
-                    samples: vec![1.0, 2.0, 3.0],
+                    samples: (vec![1.0, 2.0, 3.0]).into(),
                     delay: 0,
                 },
             )]),
         ),
         (
             1,
-            BTreeMap::from([(
+            ProcessedFrame::from([(
                 0u8,
                 ChannelSamples {
-                    samples: vec![4.0, 5.0],
+                    samples: (vec![4.0, 5.0]).into(),
                     delay: 0,
                 },
             )]),
         ),
         (
             2,
-            BTreeMap::from([(
+            ProcessedFrame::from([(
                 0u8,
                 ChannelSamples {
-                    samples: vec![6.0, 7.0, 8.0, 9.0],
+                    samples: (vec![6.0, 7.0, 8.0, 9.0]).into(),
                     delay: 0,
                 },
             )]),
@@ -267,9 +297,9 @@ fn channel_length_change_between_points() {
     ]);
     runtime.apply(&mut frames, None, None).unwrap();
 
-    assert_eq!(frames[&0][&0].samples, vec![-1.0, 2.0, 3.0]);
-    assert_eq!(frames[&1][&0].samples, vec![-1.0, 5.0]);
-    assert_eq!(frames[&2][&0].samples, vec![-1.0, 7.0, 8.0, 9.0]);
+    assert_eq!(frames[&0][&0].samples.to_f32(), vec![-1.0, 2.0, 3.0]);
+    assert_eq!(frames[&1][&0].samples.to_f32(), vec![-1.0, 5.0]);
+    assert_eq!(frames[&2][&0].samples.to_f32(), vec![-1.0, 7.0, 8.0, 9.0]);
 }
 
 /// Канал, снятый с таблицы, не возвращается в кадр. Соседний канал
@@ -281,11 +311,11 @@ fn script_can_remove_channel() {
         &PreprocessHost,
     )
     .unwrap();
-    let mut frames = BTreeMap::from([(0u64, two_channels())]);
+    let mut frames = ProcessedPoint::from([(0u64, two_channels())]);
     runtime.apply(&mut frames, None, None).unwrap();
 
     assert!(!frames[&0].contains_key(&1));
-    assert_eq!(frames[&0][&0].samples, vec![9.0, 2.0]);
+    assert_eq!(frames[&0][&0].samples.to_f32(), vec![9.0, 2.0]);
 }
 
 /// `frame[id] = nil` — то же удаление, что `host.remove`. Тайпчек Luau
@@ -295,7 +325,7 @@ fn script_can_drop_channel_by_nil() {
     let runtime =
         ScriptRuntime::compile("return function(frame) frame[1] = nil end", &PreprocessHost)
             .unwrap();
-    let mut frames = BTreeMap::from([(0u64, two_channels())]);
+    let mut frames = ProcessedPoint::from([(0u64, two_channels())]);
     runtime.apply(&mut frames, None, None).unwrap();
 
     assert_eq!(frames[&0].keys().copied().collect::<Vec<_>>(), vec![0]);
@@ -310,14 +340,14 @@ fn removed_channel_does_not_leak_into_next_frame() {
     )
     .unwrap();
     let mut first = two_channels();
-    first.get_mut(&1).unwrap().samples[0] = 1.0;
+    set_sample(&mut first, 1, 1.0);
     let mut second = two_channels();
-    second.get_mut(&1).unwrap().samples[0] = 2.0;
-    let mut frames = BTreeMap::from([(0u64, first), (1, second)]);
+    set_sample(&mut second, 1, 2.0);
+    let mut frames = ProcessedPoint::from([(0u64, first), (1, second)]);
     runtime.apply(&mut frames, None, None).unwrap();
 
     assert!(!frames[&0].contains_key(&1));
-    assert_eq!(frames[&1][&1].samples, vec![2.0, 4.0]);
+    assert_eq!(frames[&1][&1].samples.to_f32(), vec![2.0, 4.0]);
 }
 
 /// Номера, которого нет в кадре, `host.remove` не проглатывает.
@@ -350,12 +380,12 @@ fn host_trace_appends_geometry_and_keeps_existing() {
         &PreprocessHost,
     )
     .unwrap();
-    let mut frames = BTreeMap::from([(0u64, two_channels())]);
+    let mut frames = ProcessedPoint::from([(0u64, two_channels())]);
     let mut trace = DebugTrace::default();
     trace.hline(TraceHLine::new(1.0).named("already"));
     runtime.apply(&mut frames, None, Some(&mut trace)).unwrap();
 
-    assert_eq!(frames[&0][&0].samples, vec![1.0, 2.0]);
+    assert_eq!(frames[&0][&0].samples.to_f32(), vec![1.0, 2.0]);
     let expected = {
         let mut trace = DebugTrace::default();
         trace.hline(TraceHLine::new(1.0).named("already"));
@@ -396,7 +426,7 @@ fn nil_trace_writes_nothing() {
     )
     .unwrap();
 
-    assert_eq!(channel.samples, vec![1.0, 2.0]);
+    assert_eq!(channel.samples.to_f32(), vec![1.0, 2.0]);
 }
 
 /// Битая спецификация отклоняется и без следа: ошибка не прячется за nil.
@@ -428,7 +458,7 @@ fn host_log_renders_message_of_any_type() {
         &PreprocessHost,
     )
     .unwrap();
-    let mut frames = BTreeMap::from([(0u64, two_channels())]);
+    let mut frames = ProcessedPoint::from([(0u64, two_channels())]);
     let mut trace = DebugTrace::default();
     runtime.apply(&mut frames, None, Some(&mut trace)).unwrap();
 
@@ -505,7 +535,7 @@ fn script_can_trim_channel() {
     )
     .unwrap();
 
-    assert_eq!(channel.samples, vec![1.0, 2.0]);
+    assert_eq!(channel.samples.to_f32(), vec![1.0, 2.0]);
 }
 
 /// `host.refresh` вручную подтягивает буфер в снимок — для host-функций,
@@ -541,7 +571,7 @@ fn host_refresh_updates_snapshot() {
     )
     .unwrap();
 
-    assert_eq!(channel.samples, vec![102.0, 4.0]);
+    assert_eq!(channel.samples.to_f32(), vec![102.0, 4.0]);
 }
 
 /// Пустой кадр: скрипт получает пустую таблицу, шаг не падает.
@@ -553,7 +583,7 @@ fn empty_frame_is_passed_through() {
     )
     .unwrap();
 
-    let mut frames = BTreeMap::from([(0u64, BTreeMap::<u8, ChannelSamples>::new())]);
+    let mut frames = ProcessedPoint::from([(0u64, ProcessedFrame::new())]);
     runtime.apply(&mut frames, None, None).unwrap();
 
     assert!(frames[&0].is_empty());

@@ -24,7 +24,7 @@ mod defs;
 mod fields;
 mod host;
 mod runtime;
-#[cfg(any())] // Порт тестов на `f16`-буфер отложен: см. PR ветки hard-optimization.
+#[cfg(test)]
 mod tests;
 mod trace;
 

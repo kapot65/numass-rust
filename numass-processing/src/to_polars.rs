@@ -65,7 +65,7 @@ impl ToPolars for ChannelSamples {
         frame(vec![
             Column::new("index".into(), (0..height as i64).collect::<Vec<_>>()),
             Column::new("delay".into(), vec![self.delay as i64; height]),
-            Column::new("value".into(), self.samples.clone()),
+            Column::new("value".into(), self.samples.to_f32()),
         ])
     }
 }
@@ -77,8 +77,9 @@ impl ToPolars for ProcessedFrame {
         let mut index = Vec::new();
         let mut delay = Vec::new();
         let mut value = Vec::new();
-        for (ch, samples) in self {
-            for (idx, sample) in samples.samples.iter().enumerate() {
+        for (ch, samples) in self.iter() {
+            let values = samples.samples.to_f32();
+            for (idx, sample) in values.iter().enumerate() {
                 channel.push(*ch as i64);
                 index.push(idx as i64);
                 delay.push(samples.delay as i64);
@@ -113,12 +114,12 @@ impl ToPolars for ProcessedPoint {
             bins,
             DataType::Float32,
         );
-        for (frame_time, frame) in self {
-            for (ch, samples) in frame {
+        for (frame_time, frame) in self.iter() {
+            for (ch, samples) in frame.iter() {
                 time.push(*frame_time as i64);
                 channel.push(*ch as i64);
                 delay.push(samples.delay as i64);
-                value.append_slice(&samples.samples);
+                value.append_slice(&samples.samples.to_f32());
             }
         }
         frame(vec![
