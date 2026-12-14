@@ -296,7 +296,7 @@ impl Viewer {
                     self.notice = result.unwrap_or_else(|error| format!("Export failed: {error}"));
                 }
             }
-            Message::Parameters(m) => self.parameters.update(m),
+            Message::Parameters(m) => return self.parameters.update(m).map(Message::Parameters),
             Message::Apply => match self.apply() {
                 Ok(task) => return task,
                 Err(error) => self.notice = error,

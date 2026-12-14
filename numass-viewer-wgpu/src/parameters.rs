@@ -11,6 +11,8 @@ use numass_processing::{
 
 mod controls;
 mod editors;
+#[cfg(not(target_arch = "wasm32"))]
+mod luau;
 mod preprocessing;
 use preprocessing::StepEditor;
 #[cfg(test)]
@@ -23,6 +25,8 @@ pub struct Parameters {
     bins: String,
     steps: Vec<StepEditor>,
     next_id: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    luau: luau::Client,
     json: Option<text_editor::Content>,
     json_error: Option<String>,
 }
@@ -53,6 +57,8 @@ pub enum StepAction {
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    #[cfg(not(target_arch = "wasm32"))]
+    Luau(usize, luau::Action),
     Step(usize, StepAction),
     Min(String),
     Max(String),
@@ -77,6 +83,8 @@ impl Parameters {
         let steps = std::mem::take(&mut state.preprocess.steps);
         Self {
             next_id: steps.len(),
+            #[cfg(not(target_arch = "wasm32"))]
+            luau: Default::default(),
             steps: steps
                 .into_iter()
                 .enumerate()
@@ -91,9 +99,15 @@ impl Parameters {
         }
     }
 
-    pub fn update(&mut self, msg: Message) {
-        self.json_error = None;
+    pub fn update(&mut self, msg: Message) -> iced::Task<Message> {
+        match &msg {
+            #[cfg(not(target_arch = "wasm32"))]
+            Message::Luau(..) => {}
+            _ => self.json_error = None,
+        }
         match msg {
+            #[cfg(not(target_arch = "wasm32"))]
+            Message::Luau(id, action) => return self.update_luau(id, action),
             Message::Step(id, action) => self.update_step(id, action),
             Message::AddStep(step) => self.add_step(step),
             Message::OpenJson => {
@@ -140,6 +154,7 @@ impl Parameters {
                 }
             }
         }
+        iced::Task::none()
     }
 
     fn fields(&self) -> Result<ViewerState, String> {

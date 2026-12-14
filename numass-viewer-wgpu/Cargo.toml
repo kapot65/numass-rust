@@ -24,12 +24,14 @@ rfd = "0.14.1"
 iced = { version = "0.14", features = ["tokio"] }
 clap.workspace = true
 tokio.workspace = true
+tokio-util = { version = "0.7", features = ["compat"] }
+async-lsp = { version = "0.2.4", default-features = false }
+tempfile = "3"
 opendal = { version = "0.60", default-features = false, features = ["services-webdav", "http-transport-reqwest", "executors-tokio", "blocking"] }
 url = "2.5"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 iced_runtime = "0.14"
-tempfile = "3"
 axum = "0.8"
 dav-server = { version = "0.11", default-features = false, features = ["localfs"] }
 
