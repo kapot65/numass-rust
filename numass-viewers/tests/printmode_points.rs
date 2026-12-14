@@ -46,4 +46,11 @@ fn printmode_thickens_plot_points() {
     // Как это делает флаг --printmode в бинарниках вьюверов:
     numass_viewers::apply_print_mode(&ctx, true);
     assert_eq!(collect_marker_radii(&ctx), vec![6.0, 6.0]);
+
+    // На светлом фоне print mode белый порог триггера не виден: палитра
+    // режима красит его чёрным.
+    assert_eq!(
+        numass_processing::palette::palette().trigger.to_color32(),
+        egui::Color32::BLACK
+    );
 }

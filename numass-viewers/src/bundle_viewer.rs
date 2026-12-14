@@ -1,8 +1,9 @@
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use crate::ChunkedData;
+use crate::legend::LegendHidden;
 use egui::mutex::Mutex;
-use egui_plot::{Legend, Points};
+use egui_plot::Points;
 use numass_processing::{
     error::NumassError,
     numass::{NumassMeta, protos::rsb_event},
@@ -38,6 +39,9 @@ pub struct BundleViewer {
     /// Ошибка пайплайна (скриптовый шаг): рисуется банером, снимается
     /// успешным recalculate (кнопка apply).
     error: Arc<Mutex<Option<String>>>,
+    /// Скрытые в легенде записи: переживают смену чанка, даже если канала
+    /// в новом кадре нет.
+    legend_hidden: LegendHidden,
 }
 
 /// Раскладывает события по чанкам длиной `limit`.
@@ -127,6 +131,7 @@ impl BundleViewer {
             data: Arc::new(Mutex::new(None)),
             current_chunk: 0,
             error: Arc::new(Mutex::new(None)),
+            legend_hidden: LegendHidden::default(),
         };
 
         let point = Arc::clone(&viewer.point);
@@ -314,8 +319,18 @@ impl eframe::App for BundleViewer {
                     "Amplitude, ADC"
                 };
 
+                let plot_id = crate::legend::plot_id("waveforms");
+                // Имена записей текущего кадра: скрытость легенды хранится
+                // во вьюере, а не в памяти плота (та забывает записи,
+                // которых нет в кадре).
+                let present = chunks[self.current_chunk]
+                    .iter()
+                    .map(|(ch_num, ..)| format!("ch #{}", ch_num + 1))
+                    .collect::<Vec<_>>();
+
                 let plot_response = egui_plot::Plot::new("waveforms")
-                    .legend(Legend::default())
+                    .id(plot_id)
+                    .legend(self.legend_hidden.legend())
                     .x_axis_label("Time")
                     .y_axis_label(amplitude_label)
                     .x_axis_formatter(|mark, _| format_time(nanoseconds(mark.value)))
@@ -338,6 +353,9 @@ impl eframe::App for BundleViewer {
                             )
                         }
                     });
+
+                self.legend_hidden
+                    .update(ui.ctx(), plot_id, present.iter().map(String::as_str));
 
                 // Стрелки листания — только при наведении на график или слайдер
                 // позиции (см. crate::arrow_nav_on_hover).

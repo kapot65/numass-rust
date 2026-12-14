@@ -1,7 +1,6 @@
 use std::{mem, ops::Range, path::PathBuf, sync::Arc};
 
 use egui::mutex::Mutex;
-use egui_plot::Legend;
 
 use numass_processing::{
     debug_egui::draw_egui,
@@ -19,6 +18,8 @@ use numass_processing::{
     utils::{format_time, waveform_hover_label},
     widgets::{HISTOGRAM_MAX, HISTOGRAM_MIN, UserInput},
 };
+
+use crate::legend::LegendHidden;
 
 #[cfg(not(target_arch = "wasm32"))]
 use tokio::spawn;
@@ -45,7 +46,9 @@ pub struct FilteredViewer {
     point: Arc<rsb_event::Point>,
     /// Результат предобработки; пишется задачей репроцесса, читается ui.
     processed: Arc<Mutex<ProcessedPoint>>,
-    raw_hidden_seeded: bool,
+    /// Скрытые в легенде записи: переживают смену кадра, даже если канала
+    /// в новом кадре нет.
+    legend_hidden: LegendHidden,
     /// Времена кадров с событиями в `range` (триггеры): стрелки листают по ним.
     indexes: Arc<Mutex<Option<Vec<u64>>>>,
     /// Все времена кадров точки, отсортированы: отображаемый список в режиме
@@ -157,7 +160,7 @@ impl FilteredViewer {
             range,
             point: Arc::new(rsb_event::Point::default()),
             processed: Arc::new(Mutex::new(ProcessedPoint::default())),
-            raw_hidden_seeded: false,
+            legend_hidden: raw_channels_hidden(),
             indexes: Arc::new(Mutex::new(None)),
             all_frames: Vec::new(),
             show_all_frames: false,
@@ -227,7 +230,7 @@ impl FilteredViewer {
             range,
             point,
             processed: Arc::new(Mutex::new(ProcessedPoint::default())),
-            raw_hidden_seeded: false,
+            legend_hidden: raw_channels_hidden(),
             indexes: Arc::new(Mutex::new(None)),
             all_frames,
             show_all_frames: false,
@@ -549,6 +552,14 @@ impl FilteredViewer {
     }
 }
 
+/// Легенда вейвформ: сырые кривые каналов скрыты по умолчанию. Скрытость
+/// задаётся здесь, чтобы пережить смену кадра (см. [`LegendHidden`]).
+fn raw_channels_hidden() -> LegendHidden {
+    let mut legend = LegendHidden::default();
+    legend.hide((0..7).map(|ch| format!("ch #{}", ch + 1)));
+    legend
+}
+
 /// Состояние области графика открытого кадра.
 enum PlotOf {
     /// Воркер ещё считает кадр.
@@ -690,25 +701,20 @@ impl eframe::App for FilteredViewer {
                             None
                         }
                         PlotOf::Ready(trace) => {
-                            let legend = if self.raw_hidden_seeded {
-                                Legend::default()
-                            } else {
-                                self.raw_hidden_seeded = true;
-                                Legend::default().hidden_items(
-                                    (0..7).map(|ch| egui::Id::new(format!("ch #{}", ch + 1))),
-                                )
-                            };
-                            Some(
-                                egui_plot::Plot::new("waveforms")
-                                    .legend(legend)
-                                    .x_axis_label("Time")
-                                    .y_axis_label("Amplitude")
-                                    .x_axis_formatter(|mark, _| {
-                                        format_time(nanoseconds(mark.value))
-                                    })
-                                    .label_formatter(waveform_hover_label)
-                                    .show(ui, |plot_ui| draw_egui(&trace, plot_ui)),
-                            )
+                            // Скрытость легенды хранится во вьюере: память
+                            // плота забывает записи, которых нет в кадре.
+                            let plot_id = crate::legend::plot_id("waveforms");
+                            let response = egui_plot::Plot::new("waveforms")
+                                .id(plot_id)
+                                .legend(self.legend_hidden.legend())
+                                .x_axis_label("Time")
+                                .y_axis_label("Amplitude")
+                                .x_axis_formatter(|mark, _| format_time(nanoseconds(mark.value)))
+                                .label_formatter(waveform_hover_label)
+                                .show(ui, |plot_ui| draw_egui(&trace, plot_ui));
+                            self.legend_hidden
+                                .update(&ctx, plot_id, trace.legend_names());
+                            Some(response)
                         }
                     }
                 };
@@ -770,7 +776,7 @@ mod tests {
             range: 0.0..1.0,
             point: Arc::new(rsb_event::Point::default()),
             processed: Arc::new(Mutex::new(ProcessedPoint::default())),
-            raw_hidden_seeded: false,
+            legend_hidden: raw_channels_hidden(),
             indexes: Arc::new(Mutex::new(Some(triggers))),
             all_frames,
             show_all_frames: true,

@@ -4,8 +4,9 @@ use std::{
 };
 
 use crate::ChunkedData;
+use crate::legend::LegendHidden;
 use egui::mutex::Mutex;
-use egui_plot::{GridMark, Legend};
+use egui_plot::GridMark;
 use numass_processing::{
     error::NumassError,
     numass::{NumassMeta, protos::rsb_event},
@@ -43,6 +44,9 @@ pub struct PointViewer {
     error: Arc<Mutex<Option<String>>>,
     /// Номер загрузки: ответ устаревшей перезагрузки не перезаписывает новую.
     generation: Arc<Mutex<u64>>,
+    /// Скрытые в легенде записи: переживают смену чанка, даже если канала
+    /// в новом кадре нет.
+    legend_hidden: LegendHidden,
 }
 
 /// Раскладывает подготовленные кадры по чанкам длиной `limit`.
@@ -116,6 +120,7 @@ impl PointViewer {
             state: Arc::new(Mutex::new(AppState::Initializing)),
             error: Arc::new(Mutex::new(None)),
             generation: Arc::new(Mutex::new(0)),
+            legend_hidden: LegendHidden::default(),
         };
         viewer.reload();
         viewer
@@ -252,8 +257,18 @@ impl eframe::App for PointViewer {
                             ui.weak(label);
                         }
 
+                        let plot_id = crate::legend::plot_id("waveforms");
+                        // Имена записей текущего кадра: скрытость легенды
+                        // хранится во вьюере, а не в памяти плота (та
+                        // забывает записи, которых нет в кадре).
+                        let present = chunks[self.current_chunk]
+                            .iter()
+                            .map(|(ch_num, ..)| format!("ch #{}", ch_num + 1))
+                            .collect::<Vec<_>>();
+
                         let plot_response = egui_plot::Plot::new("waveforms")
-                            .legend(Legend::default())
+                            .id(plot_id)
+                            .legend(self.legend_hidden.legend())
                             .x_axis_label("Time")
                             .y_axis_label("Amplitude, ADC")
                             .x_axis_formatter(|GridMark { value, .. }, _| {
@@ -272,6 +287,12 @@ impl eframe::App for PointViewer {
                                     );
                                 }
                             });
+
+                        self.legend_hidden.update(
+                            ui.ctx(),
+                            plot_id,
+                            present.iter().map(String::as_str),
+                        );
 
                         // Стрелки листания — только при наведении на график или
                         // слайдер позиции; прыжок — к ближайшему непустому чанку.
