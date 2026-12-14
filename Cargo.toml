@@ -7,6 +7,7 @@ members = [
     "numass-processing",
     "numass-server",
     "numass-viewers",
+    "numass-viewer-core",
     "tqdc-controller-rust/apps",
     "tqdc-controller-rust/tqdc",
 ]

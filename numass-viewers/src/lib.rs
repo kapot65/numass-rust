@@ -14,14 +14,9 @@ use numass_processing::{
     preprocess::{PreprocessParams, StaticPointParams},
     process::ProcessParams,
     utils::construct_filename,
-    viewer::{EMPTY_POINT, PointState},
+    viewer::{EMPTY_POINT, PointState, ViewerState},
 };
-
-#[cfg(target_arch = "wasm32")]
-use numass_processing::{
-    query::{PointHistogramQuery, PointHistogramResult},
-    storage::api_url,
-};
+use numass_viewer_core::load;
 
 pub mod app;
 pub mod bundle_viewer;
@@ -279,10 +274,15 @@ async fn load_point_state(
     histogram: HistogramParams,
     modified: Option<std::time::SystemTime>,
 ) -> PointState {
-    // Ошибка пайплайна (скриптовый шаг) — не паника: вьюер показывает её
-    // пользователю в дереве файлов и не падает.
-    match load_histogram(filepath, preprocess, process, post_process, histogram).await {
-        Ok(Some((histogram, point))) => point_from_histogram(histogram, point, modified),
+    let settings = ViewerState {
+        preprocess,
+        process,
+        post_process,
+        histogram,
+        changed: false,
+    };
+    match load::histogram_if_point(filepath, &settings).await {
+        Ok(Some(result)) => point_from_histogram(result.histogram, result.point, modified),
         Ok(None) => EMPTY_POINT,
         Err(err) => PointState {
             opened: true,
@@ -309,75 +309,42 @@ fn point_from_histogram(
     }
 }
 
-/// Нативно события читаются с диска и складываются в гистограмму здесь.
-#[cfg(not(target_arch = "wasm32"))]
-async fn load_histogram(
-    filepath: &Path,
-    preprocess: PreprocessParams,
-    process: ProcessParams,
-    post_process: PostProcessParams,
-    histogram: HistogramParams,
-) -> Result<Option<(PointHistogram, StaticPointParams)>, String> {
-    use numass_processing::utils::events_to_histogram;
-
-    let events = numass_processing::storage::process_point(
-        filepath,
-        &preprocess,
-        &process,
-        Some(&post_process),
-    )
-    .await
-    .map_err(|err| err.to_string())?;
-
-    Ok(events.and_then(|(_, events)| {
-        events.map(|(events, point)| (events_to_histogram(events, histogram), point))
-    }))
-}
-
-/// Веб не тянет события: сервер считает гистограмму и отдаёт только её.
-#[cfg(target_arch = "wasm32")]
-async fn load_histogram(
-    filepath: &Path,
-    preprocess: PreprocessParams,
-    process: ProcessParams,
-    post_process: PostProcessParams,
-    histogram: HistogramParams,
-) -> Result<Option<(PointHistogram, StaticPointParams)>, String> {
-    use numass_processing::error::LoadPointError;
-
-    let query = PointHistogramQuery {
-        preprocess,
-        process,
-        postprocess: Some(post_process),
-        histogram,
-    }
-    .to_query_string();
-    let response = gloo::net::http::Request::get(&format!(
-        "{}?{query}",
-        api_url("api/process/histogram", filepath)
-    ))
-    .send()
-    .await
-    .map_err(|err| LoadPointError::Http(err.to_string()).to_string())?;
-
-    let status = response.status();
-    if status != 200 {
-        let text = response.text().await.unwrap_or_default();
-        return Err(
-            LoadPointError::Http(format!("process/histogram: HTTP {status}: {text}")).to_string(),
-        );
-    }
-
-    let decoded: Option<PointHistogramResult> = response
-        .json()
-        .await
-        .map_err(|err| LoadPointError::Http(format!("json body: {err}")).to_string())?;
-    Ok(decoded.map(|result| (result.histogram, result.point)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn non_point_is_empty_in_the_tree_but_an_error_for_single_point_loads() {
+        use numass_processing::numass::NumassMeta;
+
+        let path = std::env::temp_dir().join(format!("numass-info-{}.df", std::process::id()));
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        dataforge::write_df_message_sync(&mut file, NumassMeta::InfoFile {}, None).unwrap();
+        drop(file);
+
+        let settings = ViewerState::default();
+        let optional = load::histogram_if_point(&path, &settings).await;
+        let required = load::histogram(&path, &settings).await;
+        let raw = load::sample_frame(&path, &settings).await;
+        let state = process_point(
+            path.clone(),
+            settings.preprocess,
+            settings.process,
+            settings.post_process,
+            settings.histogram,
+        )
+        .await;
+        std::fs::remove_file(path).unwrap();
+
+        assert!(optional.unwrap().is_none());
+        assert!(required.unwrap_err().contains("not a point"));
+        assert!(raw.unwrap_err().contains("not a point"));
+        let state = state.unwrap();
+        assert!(!state.opened);
+        assert!(state.error.is_none());
+        assert!(state.histogram.is_none());
+    }
 
     #[test]
     fn trace_log_line_keeps_message_and_prefixes_timestamp() {

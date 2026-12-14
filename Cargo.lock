@@ -4517,6 +4517,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "numass-viewer-core"
+version = "3.3.0"
+dependencies = [
+ "gloo",
+ "numass-processing",
+ "tokio",
+]
+
+[[package]]
 name = "numass-viewers"
 version = "3.3.0"
 dependencies = [
@@ -4529,11 +4538,11 @@ dependencies = [
  "egui_extras",
  "egui_plot",
  "globset",
- "gloo",
  "home",
  "js-sys",
  "natord",
  "numass-processing",
+ "numass-viewer-core",
  "protobuf",
  "rfd",
  "rmp-serde",

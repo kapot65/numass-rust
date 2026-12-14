@@ -98,7 +98,7 @@ pub async fn process_point(
 }
 
 #[cfg(target_arch = "wasm32")]
-/// Construct API url for the path relative to the storage root.
+/// Construct an API URL from a decoded path relative to the storage root.
 /// The empty path addresses the storage root itself.
 /// This function is needed to work inside web worker.
 pub fn api_url(prefix: &str, filepath: &Path) -> String {
@@ -107,12 +107,17 @@ pub fn api_url(prefix: &str, filepath: &Path) -> String {
         .unwrap()
         .as_string()
         .unwrap();
-    let path = filepath.to_str().unwrap();
-    if path.is_empty() {
-        format!("{base_url}/{prefix}")
-    } else {
-        format!("{base_url}/{prefix}/{path}")
+    api_url_at(&base_url, prefix, filepath)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn api_url_at(origin: &str, prefix: &str, filepath: &Path) -> String {
+    let mut url = format!("{origin}/{prefix}");
+    for segment in filepath {
+        url.push('/');
+        url.push_str(&urlencoding::encode(&segment.to_string_lossy()));
     }
+    url
 }
 
 /// DF01 header length. Known to the client; the file server does not parse it.
@@ -816,6 +821,29 @@ mod tests {
     use crate::storage::LoadState;
     use std::path::PathBuf;
     use std::time::SystemTime;
+
+    #[cfg(target_arch = "wasm32")]
+    #[test]
+    fn api_url_encodes_each_decoded_storage_segment_once() {
+        use super::{api_url_at, href_storage_path};
+
+        let origin = "https://example.org";
+        let href = "/files/run%201/%CE%BC%2B%252F/100%25%23%3F.df";
+        let path = href_storage_path(href);
+        assert_eq!(path, PathBuf::from("run 1/μ+%2F/100%#?.df"));
+        assert_eq!(
+            api_url_at(origin, "files", &path),
+            format!("{origin}{href}")
+        );
+        assert_eq!(
+            api_url_at(origin, "api/process/histogram", &path),
+            "https://example.org/api/process/histogram/run%201/%CE%BC%2B%252F/100%25%23%3F.df"
+        );
+        assert_eq!(
+            api_url_at(origin, "files", &PathBuf::new()),
+            "https://example.org/files"
+        );
+    }
 
     #[test]
     fn directory_keeps_error_child() {
