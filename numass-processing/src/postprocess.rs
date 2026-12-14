@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     constants::DETECTOR_BORDERS,
-    debug_trace::{DebugTrace, trace_postprocess_events},
+    debug_trace::{DebugTrace, trace_merge, trace_postprocess_events},
     error::NumassError,
     preprocess::{CUTOFF_BIN_SIZE, StaticPointParams},
     types::{FrameEvent, NumassEvent, NumassEvents, time_ns},
@@ -174,7 +174,7 @@ pub fn post_process(
     (events, params): (NumassEvents, StaticPointParams),
     postprocess: &PostProcessParams,
 ) -> Result<(NumassEvents, StaticPointParams), NumassError> {
-    let groups = run_steps(events, postprocess, &params)?;
+    let groups = run_steps(events, postprocess, &params, None)?;
     Ok((groups_to_events(groups)?, params))
 }
 
@@ -187,7 +187,11 @@ pub fn post_process_with_provenance(
     (events, params): (NumassEvents, StaticPointParams),
     postprocess: &PostProcessParams,
 ) -> Result<(PostProcessedPoint, StaticPointParams), NumassError> {
-    let groups = run_steps(events, postprocess, &params)?;
+    let groups = run_steps(events, postprocess, &params, None)?;
+    Ok((with_provenance(groups)?, params))
+}
+
+fn with_provenance(groups: Vec<Group>) -> Result<PostProcessedPoint, NumassError> {
     let mut result = PostProcessedPoint {
         events: BTreeMap::new(),
         provenance: BTreeMap::new(),
@@ -204,6 +208,26 @@ pub fn post_process_with_provenance(
         }
         result.provenance.insert(key, sources);
     }
+    Ok(result)
+}
+
+/// Like [`post_process_with_provenance`], appending only merge connectors to
+/// the corresponding output group traces. Positions are group-relative ns.
+/// Groups without merges do not create entries.
+pub fn post_process_with_frame_traces(
+    (events, params): (NumassEvents, StaticPointParams),
+    postprocess: &PostProcessParams,
+    traces: &mut BTreeMap<u64, DebugTrace>,
+) -> Result<(PostProcessedPoint, StaticPointParams), NumassError> {
+    let mut capture = MergeCapture::default();
+    let groups = run_steps(events, postprocess, &params, Some(&mut capture))?;
+    let result = with_provenance(groups)?;
+    for ((key, _, _), links) in capture.links {
+        let trace = traces.entry(key).or_default();
+        for link in links {
+            link.draw(key, trace);
+        }
+    }
     Ok((result, params))
 }
 
@@ -211,14 +235,17 @@ pub fn post_process_with_provenance(
 ///
 /// Applies only group-local steps. `group by time` and `drop bad blocks` need
 /// the whole point; they return an error here instead of silently
-/// approximating the production pass. The filtered viewer preview still uses
-/// this entry point until it moves to the canonical whole-point snapshot.
+/// approximating the production pass. A supplied trace receives both merge
+/// connectors and final event markers. For whole points, use
+/// [`post_process_with_frame_traces`] and draw markers per selected group.
 pub fn post_process_frame(
-    mut events: Vec<NumassEvent>,
+    events: Vec<NumassEvent>,
     params: &PostProcessParams,
     trace: Option<&mut DebugTrace>,
 ) -> Result<Vec<NumassEvent>, NumassError> {
     validate_steps(&params.steps)?;
+    let mut group = Group::new(0, events);
+    let mut capture = trace.as_ref().map(|_| MergeCapture::default());
 
     for step in &params.steps {
         if step.is_point_wide() {
@@ -227,20 +254,24 @@ pub fn post_process_frame(
                 step.name()
             )));
         }
-        apply_group_step(&mut events, step)?;
+        apply_group_step(&mut group, step, capture.as_mut())?;
     }
 
-    if let Some(trace) = trace {
-        trace_postprocess_events(&events, trace);
+    if let (Some(trace), Some(capture)) = (trace, capture) {
+        for link in capture.links.into_values().flatten() {
+            link.draw(group.key, trace);
+        }
+        trace_postprocess_events(&group.records, trace);
     }
 
-    Ok(events)
+    Ok(group.records)
 }
 
 fn run_steps(
     events: NumassEvents,
     params: &PostProcessParams,
     static_params: &StaticPointParams,
+    mut capture: Option<&mut MergeCapture>,
 ) -> Result<Vec<Group>, NumassError> {
     validate_steps(&params.steps)?;
 
@@ -250,7 +281,7 @@ fn run_steps(
         .collect::<Vec<_>>();
 
     for step in &params.steps {
-        apply_step(&mut groups, step, static_params)?;
+        apply_step(&mut groups, step, static_params, capture.as_deref_mut())?;
     }
 
     Ok(groups)
@@ -283,17 +314,23 @@ fn apply_step(
     groups: &mut Vec<Group>,
     step: &PostProcessStep,
     static_params: &StaticPointParams,
+    mut capture: Option<&mut MergeCapture>,
 ) -> Result<(), NumassError> {
     match step {
         PostProcessStep::GroupByTime { max_gap_ns } => {
-            *groups = group_by_time(std::mem::take(groups), static_params, *max_gap_ns)?;
+            *groups = group_by_time(std::mem::take(groups), static_params, *max_gap_ns, capture)?;
         }
         PostProcessStep::DropBadBlocks {} => {
             groups.retain(|group| !is_bad_block(group.key, static_params));
+            if let Some(capture) = capture {
+                capture
+                    .links
+                    .retain(|(key, _, _), _| !is_bad_block(*key, static_params));
+            }
         }
         step => {
             for group in groups.iter_mut() {
-                apply_group_step(&mut group.records, step)?;
+                apply_group_step(group, step, capture.as_deref_mut())?;
             }
         }
     }
@@ -301,16 +338,20 @@ fn apply_step(
 }
 
 fn apply_group_step(
-    records: &mut Vec<NumassEvent>,
+    group: &mut Group,
     step: &PostProcessStep,
+    capture: Option<&mut MergeCapture>,
 ) -> Result<(), NumassError> {
+    let records = &mut group.records;
     match step {
         PostProcessStep::DropChannels { channels } => drop_channels(records, channels),
         PostProcessStep::SuppressBelowAmplitude { threshold } => {
             suppress_below_amplitude(records, *threshold)?;
         }
-        PostProcessStep::LegacySplitMerge {} => legacy_split_merge(records),
-        PostProcessStep::MergeEvents { channel_rule } => merge_events(records, *channel_rule),
+        PostProcessStep::LegacySplitMerge {} => legacy_split_merge(group, capture),
+        PostProcessStep::MergeEvents { channel_rule } => {
+            merge_events(group, *channel_rule, capture)
+        }
         PostProcessStep::GroupByTime { .. } | PostProcessStep::DropBadBlocks {} => {
             return Err(NumassError::data(format!(
                 "postprocess: \"{}\" needs the whole point and cannot be applied to one group",
@@ -353,7 +394,13 @@ fn group_by_time(
     groups: Vec<Group>,
     static_params: &StaticPointParams,
     max_gap_ns: u64,
+    capture: Option<&mut MergeCapture>,
 ) -> Result<Vec<Group>, NumassError> {
+    // A group may split. Move each chain alongside its actual survivor; frame
+    // provenance alone cannot tell which output group owns the connector.
+    let mut rekey = capture
+        .filter(|c| !c.links.is_empty())
+        .map(|c| (std::mem::take(&mut c.links), &mut c.links));
     let frame_len = time_ns(static_params.frame_len) as i128;
 
     // (effective time, group index, record index); flatten order is group key
@@ -392,8 +439,20 @@ fn group_by_time(
                 effective - *t0
             ))
         })?;
-        records_out.push((position, groups[group_idx].records[record_idx].1.clone()));
-        groups[group_idx].source_keys(sources);
+        let group = &groups[group_idx];
+        let (old_position, event) = &group.records[record_idx];
+        if let Some((previous, regrouped)) = &mut rekey
+            && let FrameEvent::Event { channel, .. } = event
+            && let Some(links) = previous.remove(&(group.key, *old_position, *channel))
+        {
+            let key = group_key(*t0, frame_len)?;
+            regrouped
+                .entry((key, position, *channel))
+                .or_default()
+                .extend(links);
+        }
+        records_out.push((position, event.clone()));
+        group.source_keys(sources);
     }
 
     if let Some((t0, records, sources)) = current.take() {
@@ -409,16 +468,19 @@ fn finish_group(
     sources: BTreeSet<u64>,
     frame_len: i128,
 ) -> Result<Group, NumassError> {
+    Ok(Group {
+        key: group_key(t0, frame_len)?,
+        records,
+        sources: Some(sources.into_iter().collect()),
+    })
+}
+
+fn group_key(t0: i128, frame_len: i128) -> Result<u64, NumassError> {
     let key = t0 + frame_len;
-    let key = u64::try_from(key).map_err(|_| {
+    u64::try_from(key).map_err(|_| {
         NumassError::data(format!(
             "group by time: group start {key} ns does not fit u64"
         ))
-    })?;
-    Ok(Group {
-        key,
-        records,
-        sources: Some(sources.into_iter().collect()),
     })
 }
 
@@ -467,7 +529,8 @@ fn suppress_below_amplitude(
 /// removed. The window ignores channel topology. Split electrons arrive in
 /// random order, but this scan is deterministic. The merged record keeps the
 /// historical `size = 0`.
-fn legacy_split_merge(records: &mut Vec<NumassEvent>) {
+fn legacy_split_merge(group: &mut Group, mut capture: Option<&mut MergeCapture>) {
+    let records = &mut group.records;
     let mut removed = vec![false; records.len()];
 
     for idx in 0..records.len() {
@@ -499,6 +562,9 @@ fn legacy_split_merge(records: &mut Vec<NumassEvent>) {
                 && !removed[past]
             {
                 amplitude += neighbour;
+                if let Some(capture) = &mut capture {
+                    capture.pairs.push((idx, past));
+                }
                 removed[past] = true;
             }
         }
@@ -515,6 +581,9 @@ fn legacy_split_merge(records: &mut Vec<NumassEvent>) {
                 && !removed[next]
             {
                 amplitude += neighbour;
+                if let Some(capture) = &mut capture {
+                    capture.pairs.push((idx, next));
+                }
                 removed[next] = true;
             }
             next += 1;
@@ -530,12 +599,7 @@ fn legacy_split_merge(records: &mut Vec<NumassEvent>) {
         );
     }
 
-    let mut idx = 0;
-    records.retain(|_| {
-        let keep = !removed[idx];
-        idx += 1;
-        keep
-    });
+    finish_merge(group, removed, capture);
 }
 
 /// Sums eligible events within one group.
@@ -545,7 +609,8 @@ fn legacy_split_merge(records: &mut Vec<NumassEvent>) {
 /// [`MergeChannelRule::AllChannels`] every event in the group merges into the
 /// first one; with [`MergeChannelRule::LegacyTopology`] a non-neighbouring
 /// event becomes a new survivor. Markers are never summed or removed.
-fn merge_events(records: &mut Vec<NumassEvent>, rule: MergeChannelRule) {
+fn merge_events(group: &mut Group, rule: MergeChannelRule, mut capture: Option<&mut MergeCapture>) {
+    let records = &mut group.records;
     let mut survivors: Vec<usize> = Vec::new();
     let mut removed = vec![false; records.len()];
 
@@ -586,9 +651,86 @@ fn merge_events(records: &mut Vec<NumassEvent>, rule: MergeChannelRule) {
                 {
                     *survivor_amplitude += amplitude;
                 }
+                if let Some(capture) = &mut capture {
+                    capture.pairs.push((survivor, idx));
+                }
                 removed[idx] = true;
             }
             None => survivors.push(idx),
+        }
+    }
+
+    finish_merge(group, removed, capture);
+}
+
+#[derive(Default)]
+struct MergeCapture {
+    pairs: Vec<(usize, usize)>,
+    // (group key, position, channel) of the current survivor. A later merge
+    // transfers its entire chain, without changing the original endpoints.
+    links: BTreeMap<(u64, u64, u8), Vec<MergeLink>>,
+}
+
+struct MergeLink {
+    survivor: i128,
+    sum: f32,
+    absorbed: i128,
+    amplitude: f32,
+    channel: u8,
+}
+
+impl MergeLink {
+    // Subtract the final group key before conversion: an absorbed split can
+    // predate the new origin, and absolute timestamps may exceed f64 precision.
+    fn draw(&self, key: u64, trace: &mut DebugTrace) {
+        trace_merge(
+            trace,
+            [(self.survivor - key as i128) as f64, self.sum as f64],
+            [(self.absorbed - key as i128) as f64, self.amplitude as f64],
+            self.channel,
+        );
+    }
+}
+
+fn finish_merge(group: &mut Group, removed: Vec<bool>, capture: Option<&mut MergeCapture>) {
+    let records = &mut group.records;
+    // Read the final sums before compaction invalidates the captured indices.
+    if let Some(capture) = capture {
+        for (target, source) in capture.pairs.drain(..) {
+            if let (
+                x,
+                FrameEvent::Event {
+                    amplitude: sum,
+                    channel: survivor_channel,
+                    ..
+                },
+            ) = records[target]
+                && let (
+                    y,
+                    FrameEvent::Event {
+                        channel, amplitude, ..
+                    },
+                ) = records[source]
+            {
+                let from = (group.key, y, channel);
+                let to = (group.key, x, survivor_channel);
+                let previous = if from == to {
+                    None
+                } else {
+                    capture.links.remove(&from)
+                };
+                let links = capture.links.entry(to).or_default();
+                if let Some(previous) = previous {
+                    links.extend(previous);
+                }
+                links.push(MergeLink {
+                    survivor: group.key as i128 + x as i128,
+                    sum,
+                    absorbed: group.key as i128 + y as i128,
+                    amplitude,
+                    channel,
+                });
+            }
         }
     }
 
@@ -624,8 +766,9 @@ mod tests {
 
     use super::{
         MergeChannelRule, PostProcessParams, PostProcessStep, post_process, post_process_frame,
-        post_process_with_provenance,
+        post_process_with_frame_traces, post_process_with_provenance,
     };
+    use crate::debug_trace::{DebugTrace, TraceStyle, channel_color};
     use crate::preprocess::StaticPointParams;
     use crate::types::{FrameEvent, NumassEvent, NumassEvents, Time, bin_time, second};
 
@@ -1175,6 +1318,170 @@ mod tests {
 
         assert_eq!(records(&suppressed_first, 0), [event(8, 0, 3.0)]);
         assert!(records(&merged_first, 0).is_empty());
+    }
+
+    #[test]
+    fn frame_traces_are_sparse_and_relative_to_output_groups() {
+        let events = BTreeMap::from([
+            (100, vec![event(4, 0, 1.0), event(40, 0, 3.0)]),
+            (108, vec![event(2, 1, 2.0), event(36, 1, 4.0)]),
+            (200, vec![event(0, 0, 5.0), marker(2), event(4, 2, 6.0)]),
+        ]);
+        let steps = params(vec![
+            PostProcessStep::GroupByTime { max_gap_ns: 10 },
+            PostProcessStep::MergeEvents {
+                channel_rule: MergeChannelRule::LegacyTopology,
+            },
+        ]);
+        let input = (events, static_params(10));
+        let (expected, expected_params) =
+            post_process_with_provenance(input.clone(), &steps).unwrap();
+        let mut traces = BTreeMap::new();
+        let (actual, actual_params) =
+            post_process_with_frame_traces(input, &steps, &mut traces).unwrap();
+
+        assert_eq!(actual.events, expected.events);
+        assert_eq!(actual.provenance, expected.provenance);
+        assert_eq!(
+            serde_json::to_value(actual_params).unwrap(),
+            serde_json::to_value(expected_params).unwrap()
+        );
+        assert_eq!(traces.keys().copied().collect::<Vec<_>>(), [104, 140]);
+        for (key, points) in [
+            (104, [[0.0, 3.0], [6.0, 2.0]]),
+            (140, [[0.0, 7.0], [4.0, 4.0]]),
+        ] {
+            let trace = &traces[&key];
+            assert!(trace.markers.is_none());
+            let curves = trace.curves.as_ref().unwrap();
+            assert_eq!(curves.len(), 1);
+            assert_eq!(curves[0].points, points);
+        }
+    }
+
+    #[test]
+    fn frame_traces_follow_survivors_when_a_later_step_splits_the_frame() {
+        let events = BTreeMap::from([(
+            100,
+            vec![
+                event(5, 0, 1.0),
+                event(10, 5, 2.0),
+                event(500, 5, 3.0),
+                event(508, 1, 4.0),
+            ],
+        )]);
+        let steps = params(vec![
+            PostProcessStep::LegacySplitMerge {},
+            PostProcessStep::GroupByTime { max_gap_ns: 20 },
+        ]);
+        let mut traces = BTreeMap::new();
+        let (point, _) =
+            post_process_with_frame_traces((events, static_params(1)), &steps, &mut traces)
+                .unwrap();
+
+        assert_eq!(point.events.keys().copied().collect::<Vec<_>>(), [110, 600]);
+        assert!(traces.keys().eq(point.events.keys()));
+        assert_eq!(
+            traces[&110].curves.as_ref().unwrap()[0].points,
+            [[0.0, 3.0], [-5.0, 1.0]]
+        );
+        assert_eq!(
+            traces[&600].curves.as_ref().unwrap()[0].points,
+            [[0.0, 7.0], [8.0, 4.0]]
+        );
+    }
+
+    #[test]
+    fn frame_traces_keep_the_chain_when_a_survivor_is_absorbed_before_regrouping() {
+        let events = BTreeMap::from([(
+            100,
+            vec![event(10, 0, 1.0), event(300, 5, 2.0), event(308, 1, 3.0)],
+        )]);
+        let steps = params(vec![
+            PostProcessStep::LegacySplitMerge {},
+            PostProcessStep::MergeEvents {
+                channel_rule: MergeChannelRule::AllChannels,
+            },
+            PostProcessStep::GroupByTime { max_gap_ns: 20 },
+        ]);
+        let mut traces = BTreeMap::new();
+        post_process_with_frame_traces((events, static_params(1)), &steps, &mut traces).unwrap();
+        let curves = traces[&110].curves.as_ref().unwrap();
+        assert_eq!(curves.len(), 2);
+        assert_eq!(curves[0].points, [[290.0, 5.0], [298.0, 3.0]]);
+        assert_eq!(curves[1].points, [[0.0, 6.0], [290.0, 5.0]]);
+    }
+
+    #[test]
+    fn frame_traces_skip_dropped_groups_and_nonmerges() {
+        let events = BTreeMap::from([
+            (100, vec![event(0, 0, 1.0), event(10, 1, 2.0)]),
+            (
+                super::CUTOFF_BIN_SIZE,
+                vec![marker(0), event(1, 2, 3.0), event(201, 0, 4.0)],
+            ),
+        ]);
+        let mut point = static_params(1);
+        point.bad_blocks.insert(0);
+        let steps = params(vec![
+            PostProcessStep::MergeEvents {
+                channel_rule: MergeChannelRule::LegacyTopology,
+            },
+            PostProcessStep::DropBadBlocks {},
+        ]);
+        let mut traces = BTreeMap::new();
+        let (result, _) =
+            post_process_with_frame_traces((events, point), &steps, &mut traces).unwrap();
+        assert_eq!(result.events.len(), 1);
+        assert!(traces.is_empty());
+    }
+
+    #[test]
+    fn frame_trace_connects_absorbed_events_to_the_final_sum() {
+        let events = vec![
+            event(4, 0, 1.0),
+            marker(6),
+            event(8, 1, 2.0),
+            event(12, 2, 3.0),
+        ];
+        let steps = params(vec![PostProcessStep::MergeEvents {
+            channel_rule: MergeChannelRule::AllChannels,
+        }]);
+        let expected = post_process_frame(events.clone(), &steps, None).unwrap();
+        let mut trace = DebugTrace::default();
+        let actual = post_process_frame(events, &steps, Some(&mut trace)).unwrap();
+
+        assert_eq!(actual, expected);
+        assert_eq!(trace.markers.unwrap()[0].points, [[4.0, 6.0]]);
+        let curves = trace.curves.unwrap_or_default();
+        assert_eq!(curves.len(), 2);
+        assert_eq!(curves[0].points, [[4.0, 6.0], [8.0, 2.0]]);
+        assert_eq!(curves[0].channel, Some(1));
+        assert_eq!(curves[0].color, Some(channel_color(1)));
+        assert_eq!(curves[0].style, Some(TraceStyle::Dotted));
+        assert_eq!(curves[1].points, [[4.0, 6.0], [12.0, 3.0]]);
+    }
+
+    #[test]
+    fn frame_trace_connects_only_splits_inside_the_window() {
+        let events = vec![
+            event(0, 0, 1.0),
+            event(1, 1, 2.0),
+            marker(100),
+            event(200, 5, 3.0),
+            event(399, 2, 4.0),
+            event(400, 3, 5.0),
+        ];
+        let steps = params(vec![PostProcessStep::LegacySplitMerge {}]);
+        let expected = post_process_frame(events.clone(), &steps, None).unwrap();
+        let mut trace = DebugTrace::default();
+        let actual = post_process_frame(events, &steps, Some(&mut trace)).unwrap();
+
+        assert_eq!(actual, expected);
+        let curves = trace.curves.unwrap_or_default();
+        assert_eq!(curves.len(), 2);
+        assert_eq!(curves[0].points, [[200.0, 9.0], [1.0, 2.0]]);
+        assert_eq!(curves[1].points, [[200.0, 9.0], [399.0, 4.0]]);
     }
 
     #[test]

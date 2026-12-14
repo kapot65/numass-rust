@@ -472,6 +472,21 @@ pub fn trace_processed_frame(frame: &crate::preprocess::ProcessedFrame, trace: &
     }
 }
 
+/// Connect the survivor's sum to the absorbed event in the latter's color.
+pub(crate) fn trace_merge(
+    trace: &mut DebugTrace,
+    survivor: [f64; 2],
+    absorbed: [f64; 2],
+    channel: u8,
+) {
+    trace.curve(
+        TraceCurve::new(vec![survivor, absorbed])
+            .channel(channel)
+            .style(TraceStyle::Dotted)
+            .color(channel_color(channel as usize)),
+    );
+}
+
 /// Маркеры событий после постпроцесса. Квадрат, залитый — в отличие от ромба
 /// извлечения. Имя включает индекс: после слияния порядок в кадре меняется.
 pub fn trace_postprocess_events(events: &[NumassEvent], trace: &mut DebugTrace) {
