@@ -367,10 +367,14 @@ pub fn correct_amp(y0: f32, y1: f32, y2: f32) -> (f32, f32) {
 #[cfg(feature = "egui")]
 /// Returns color for channel index
 /// Color will be same as [color_for_index_str](color_for_index_str)
+///
+/// Параметры HSV берутся из палитры текущего режима: в print mode каналы
+/// насыщеннее и темнее — контрастнее на светлом фоне.
 pub fn color_for_index(idx: usize) -> Color32 {
     let golden_ratio = (5.0_f32.sqrt() - 1.0) / 2.0; // 0.61803398875
     let h = idx as f32 * golden_ratio;
-    Hsva::new(h, 0.85, 0.5, 1.0).into()
+    let crate::palette::ChannelColors { saturation, value } = crate::palette::palette().channels;
+    Hsva::new(h, saturation, value, 1.0).into()
 }
 
 #[cfg(feature = "plotly")]

@@ -14,8 +14,7 @@ use crate::{
         KEV_COEFF_MAX, KEV_COEFF_TRAPEZIOD,
     },
     debug_trace::{
-        DebugTrace, TraceColor, TraceCurve, TraceHLine, TraceStyle, channel_color,
-        trace_process_events,
+        DebugTrace, TraceCurve, TraceHLine, TraceStyle, channel_color, trace_process_events,
     },
     error::NumassError,
     postprocess::PostProcessParams,
@@ -582,7 +581,7 @@ fn extract_trapezoid(
         trace.hline(
             TraceHLine::new(treshold as f64)
                 .named("TRIGGER")
-                .color(TraceColor::WHITE),
+                .color(crate::palette::palette().trigger),
         );
     }
 

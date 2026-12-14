@@ -12,6 +12,7 @@ pub mod debug_trace;
 pub mod buffer;
 pub mod error;
 pub mod limits;
+pub mod palette;
 pub mod postprocess;
 pub mod prepare;
 pub mod preprocess;

@@ -4,7 +4,7 @@ use std::{
 };
 
 use crate::RepairStats;
-use egui::{Color32, mutex::Mutex};
+use egui::mutex::Mutex;
 use egui_plot::{GridMark, Legend, VLine};
 use numass_processing::{
     histogram::PointHistogram,
@@ -301,12 +301,9 @@ impl eframe::App for TriggerViewer {
                         if let Some(StaticPointParams { bad_blocks, .. }) =
                             &self.static_params.lock().as_ref()
                         {
-                            // В print mode фон светлый — белые линии невидимы.
-                            let bad_color = if numass_processing::print_mode::enabled() {
-                                Color32::BLACK
-                            } else {
-                                Color32::WHITE
-                            };
+                            // В print mode фон светлый — цвет берётся из палитры режима.
+                            let bad_color =
+                                numass_processing::palette::palette().bad_block.to_color32();
                             bad_blocks.iter().for_each(|idx| {
                                 plot_ui.vline(
                                     VLine::new("BAD", CUTOFF_BIN_SIZE as f64 * (*idx as f64))

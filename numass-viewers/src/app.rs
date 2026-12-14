@@ -1052,12 +1052,10 @@ impl eframe::App for DataViewerApp {
                                 ..
                             } = state[current]
                         {
-                            // В print mode фон светлый — белая линия невидима.
-                            let selection_color = if numass_processing::print_mode::enabled() {
-                                Color32::BLACK
-                            } else {
-                                Color32::WHITE
-                            };
+                            // Цвет отметки берётся из палитры: в print mode фон
+                            // светлый, и белая линия на нём не видна.
+                            let selection_color =
+                                numass_processing::palette::palette().selection.to_color32();
                             plot_ui.hline(
                                 HLine::new(
                                     "selection",

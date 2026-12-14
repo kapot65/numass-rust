@@ -11,9 +11,9 @@ use crate::types::{FrameEvent, NumassEvent, bin_time, nanosecond, nanoseconds};
 /// Цвет в линейном RGB, каждая компонента в `0..=1`.
 ///
 /// Не sRGB и не `Color32`: перевод в байты и в строку plotly делает адаптер.
-/// [`channel_color`] повторяет hue egui (`idx * φ`, s = 0.85, v = 0.5), чтобы
-/// канал в двух бэкендах был одним цветом. Plotly раньше брал v = 0.66 —
-/// адаптер сдвинется к этому значению.
+/// Генеративные цвета каналов задаёт палитра режима ([`crate::palette`]): там
+/// же hue `idx * φ` и параметры HSV, общие для egui и plotly, так что канал
+/// получает один цвет во всех бэкендах и обоих режимах печати.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TraceColor {
     pub r: f32,
@@ -28,16 +28,26 @@ impl TraceColor {
         b: 1.0,
     };
 
+    pub const BLACK: Self = Self {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+    };
+
     pub const fn new(r: f32, g: f32, b: f32) -> Self {
         Self { r, g, b }
+    }
+
+    /// Линейный RGB в `Color32` тем же путём, что `Color32::from(Hsva)`.
+    #[cfg(feature = "egui")]
+    pub fn to_color32(self) -> egui::Color32 {
+        egui::Color32::from(egui::Rgba::from_rgb(self.r, self.g, self.b))
     }
 }
 
 /// Цвет канала. `idx` — номер канала, не порядковый номер кривой.
 pub fn channel_color(idx: usize) -> TraceColor {
-    let golden_ratio = (5.0_f32.sqrt() - 1.0) / 2.0;
-    let [r, g, b] = rgb_from_hsv((idx as f32 * golden_ratio, 0.85, 0.5));
-    TraceColor { r, g, b }
+    crate::palette::palette().channels.color(idx)
 }
 
 /// Стиль линии. Длина штриха — свойство виджета, в след не пишется.
@@ -327,6 +337,35 @@ impl DebugTrace {
         entry.timestamp = timestamp;
         self.stdout.get_or_insert_with(Vec::new).push(entry);
     }
+
+    /// Имена записей легенды: `egui_plot` группирует записи по имени и строит
+    /// id элемента как `Id::new(имя)`. Пустые имена в легенду не попадают.
+    pub fn legend_names(&self) -> Vec<&str> {
+        self.curves
+            .iter()
+            .flatten()
+            .filter_map(|item| item.name.as_deref())
+            .chain(
+                self.hlines
+                    .iter()
+                    .flatten()
+                    .filter_map(|item| item.name.as_deref()),
+            )
+            .chain(
+                self.vlines
+                    .iter()
+                    .flatten()
+                    .filter_map(|item| item.name.as_deref()),
+            )
+            .chain(
+                self.markers
+                    .iter()
+                    .flatten()
+                    .filter_map(|item| item.name.as_deref()),
+            )
+            .filter(|name| !name.is_empty())
+            .collect()
+    }
 }
 
 /// Общие маркеры событий кадра. Не зависит от алгоритма: вызывающий пишет
@@ -368,12 +407,12 @@ pub fn trace_process_events(events: &[NumassEvent], trace: &mut DebugTrace) {
                 trace.vline(
                     TraceVLine::new(*pos as f64)
                         .named("RESET")
-                        .color(TraceColor::WHITE),
+                        .color(crate::palette::palette().reset),
                 );
                 trace.vline(
                     TraceVLine::new(event_end(*pos, *size))
                         .named("RESET")
-                        .color(TraceColor::WHITE),
+                        .color(crate::palette::palette().reset),
                 );
             }
             FrameEvent::Overflow { channel, size } => {
@@ -458,26 +497,6 @@ fn event_end(pos: u64, size: u16) -> f64 {
     (nanoseconds(pos as f64) + bin_time(size as usize)).get::<nanosecond>()
 }
 
-/// Линейный RGB из HSV. Копия `ecolor::rgb_from_hsv`: hue заворачивается, s и
-/// промежуточные компоненты — как у `Color32::from(Hsva)`.
-fn rgb_from_hsv((h, s, v): (f32, f32, f32)) -> [f32; 3] {
-    let h = (h.fract() + 1.0).fract();
-    let s = s.clamp(0.0, 1.0);
-    let f = h * 6.0 - (h * 6.0).floor();
-    let p = v * (1.0 - s);
-    let q = v * (1.0 - f * s);
-    let t = v * (1.0 - (1.0 - f) * s);
-    match (h * 6.0).floor() as i32 % 6 {
-        0 => [v, t, p],
-        1 => [q, v, p],
-        2 => [p, v, t],
-        3 => [p, q, v],
-        4 => [t, p, v],
-        5 => [v, p, q],
-        _ => unreachable!(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -535,6 +554,17 @@ mod tests {
         assert_eq!(json["stdout"][0]["message"], "overflow ch 2");
         assert_eq!(json["stdout"][0]["timestamp"], "120");
         assert_eq!(serde_json::from_value::<DebugTrace>(json).unwrap(), trace);
+    }
+
+    #[test]
+    fn legend_names_skip_missing_and_empty() {
+        let mut trace = DebugTrace::default();
+        trace.curve(TraceCurve::new(vec![[0.0, 1.0]]).named("pre ch #1"));
+        trace.curve(TraceCurve::new(vec![[0.0, 1.0]]));
+        trace.vline(TraceVLine::new(1.0).named("RESET"));
+        trace.hline(TraceHLine::new(2.0).named(""));
+
+        assert_eq!(trace.legend_names(), ["pre ch #1", "RESET"]);
     }
 
     #[test]

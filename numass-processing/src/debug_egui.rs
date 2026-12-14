@@ -4,7 +4,7 @@
 //! Записи следа разобраны без `..`: новое поле или вариант не соберётся с фичей
 //! `egui`, пока этот файл его не нарисует.
 
-use egui::{Color32, Rgba};
+use egui::Color32;
 use egui_plot::{HLine, Line, LineStyle, MarkerShape, PlotUi, Points, VLine};
 
 use crate::debug_trace::{
@@ -12,15 +12,10 @@ use crate::debug_trace::{
     TraceStyle, TraceVLine, channel_color,
 };
 
-/// Линейный RGB следа в sRGB байты, тем же путём, что `Color32::from(Rgba)`.
-fn color32(color: TraceColor) -> Color32 {
-    Color32::from(Rgba::from_rgb(color.r, color.g, color.b))
-}
-
 fn resolved(color: Option<TraceColor>, channel: Option<u8>) -> Option<Color32> {
     color
         .or_else(|| channel.map(|channel| channel_color(channel as usize)))
-        .map(color32)
+        .map(TraceColor::to_color32)
 }
 
 fn line_style(style: Option<TraceStyle>) -> Option<LineStyle> {
