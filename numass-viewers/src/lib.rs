@@ -257,19 +257,39 @@ pub async fn process_point(
     post_process: PostProcessParams,
     histogram: HistogramParams,
 ) -> Option<PointState> {
-    let modified = numass_processing::storage::load_modified_time(filepath.clone()).await; // TODO: remove clone
+    let modified = numass_processing::storage::load_modified_time(filepath.clone()).await;
+    Some(
+        load_point_state(
+            &filepath,
+            preprocess,
+            process,
+            post_process,
+            histogram,
+            modified,
+        )
+        .await,
+    )
+}
 
+async fn load_point_state(
+    filepath: &Path,
+    preprocess: PreprocessParams,
+    process: ProcessParams,
+    post_process: PostProcessParams,
+    histogram: HistogramParams,
+    modified: Option<std::time::SystemTime>,
+) -> PointState {
     // Ошибка пайплайна (скриптовый шаг) — не паника: вьюер показывает её
     // пользователю в дереве файлов и не падает.
-    match load_histogram(&filepath, preprocess, process, post_process, histogram).await {
-        Ok(Some((histogram, point))) => Some(point_from_histogram(histogram, point, modified)),
-        Ok(None) => Some(EMPTY_POINT),
-        Err(err) => Some(PointState {
+    match load_histogram(filepath, preprocess, process, post_process, histogram).await {
+        Ok(Some((histogram, point))) => point_from_histogram(histogram, point, modified),
+        Ok(None) => EMPTY_POINT,
+        Err(err) => PointState {
             opened: true,
             modified,
             error: Some(err),
             ..EMPTY_POINT
-        }),
+        },
     }
 }
 

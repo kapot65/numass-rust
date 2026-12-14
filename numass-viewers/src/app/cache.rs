@@ -17,20 +17,6 @@ struct Applied {
 impl Applied {
     /// None is a hit; empty results and failures still replace stale data.
     async fn refresh(&self, path: PathBuf, candidate: Option<SystemTime>) -> Option<PointState> {
-        if candidate.is_none() {
-            let params = self.params.clone();
-            return Some(
-                crate::process_point(
-                    path,
-                    params.preprocess,
-                    params.process,
-                    params.post_process,
-                    params.histogram,
-                )
-                .await
-                .unwrap_or(EMPTY_POINT),
-            );
-        }
         let modified = load_modified_time(path.clone()).await;
         if CachedPoint::matches_revision(candidate, modified) {
             return None;
@@ -40,25 +26,15 @@ impl Applied {
         // Reuse its histogram loader and the revision we just read instead.
         let params = self.params.clone();
         Some(
-            match crate::load_histogram(
+            crate::load_point_state(
                 &path,
                 params.preprocess,
                 params.process,
                 params.post_process,
                 params.histogram,
+                modified,
             )
-            .await
-            {
-                Ok(Some((histogram, point))) => {
-                    crate::point_from_histogram(histogram, point, modified)
-                }
-                Ok(None) => EMPTY_POINT,
-                Err(error) => PointState {
-                    error: Some(error),
-                    modified,
-                    ..EMPTY_POINT
-                },
-            },
+            .await,
         )
     }
 }
