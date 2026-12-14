@@ -51,29 +51,65 @@ fn pipeline_edits_are_independent_and_ordered() {
 #[test]
 fn script_is_optional_checked_and_appended_after_the_preset() {
     let mut draft = Parameters::default();
-    draft.update(Message::EnableScript(true));
-    draft.update(Message::CheckScript);
-    assert_eq!(draft.diagnostic, Some(Ok(())));
+    draft.update(Message::AddStep(PreprocessStep::Script {
+        source: numass_processing::preprocess::AVERAGE_SCRIPT.into(),
+    }));
+    let id = draft.steps.last().unwrap().id;
+    draft.update(Message::Step(id, StepAction::Check));
+    assert_eq!(
+        draft
+            .steps
+            .last()
+            .unwrap()
+            .script
+            .as_ref()
+            .unwrap()
+            .diagnostic,
+        Some(Ok(()))
+    );
     let snapshot = draft.settings().unwrap();
     assert!(matches!(
         snapshot.preprocess.steps.last(),
         Some(PreprocessStep::Script { .. })
     ));
-    draft.update(Message::Script(text_editor::Action::Edit(
-        text_editor::Edit::Insert(')'),
-    )));
-    assert_eq!(draft.diagnostic, None);
-    draft.update(Message::CheckScript);
-    assert!(matches!(draft.diagnostic, Some(Err(_))));
+    draft.update(Message::Step(
+        id,
+        StepAction::Script(text_editor::Action::Edit(text_editor::Edit::Insert(')'))),
+    ));
+    assert_eq!(
+        draft
+            .steps
+            .last()
+            .unwrap()
+            .script
+            .as_ref()
+            .unwrap()
+            .diagnostic,
+        None
+    );
+    draft.update(Message::Step(id, StepAction::Check));
+    assert!(matches!(
+        draft
+            .steps
+            .last()
+            .unwrap()
+            .script
+            .as_ref()
+            .unwrap()
+            .diagnostic,
+        Some(Err(_))
+    ));
     assert!(draft.settings().unwrap_err().contains("Luau"));
-    draft.update(Message::EnableScript(false));
+    draft.update(Message::Step(id, StepAction::Remove));
     assert_eq!(draft.settings().unwrap(), ViewerState::default());
 }
 
 #[test]
 fn json_is_a_validated_snapshot_and_returns_to_fields_without_duplicate_scripts() {
     let mut draft = Parameters::default();
-    draft.update(Message::EnableScript(true));
+    draft.update(Message::AddStep(PreprocessStep::Script {
+        source: "return function(frame: Frame)\nend".into(),
+    }));
     let original = draft.settings().unwrap();
     draft.update(Message::OpenJson);
     assert!(draft.json.is_some());
@@ -102,8 +138,184 @@ fn json_is_a_validated_snapshot_and_returns_to_fields_without_duplicate_scripts(
     assert_eq!(draft.settings().unwrap(), custom);
     draft.update(Message::UseJson);
     assert!(draft.json.is_none());
-    assert!(draft.script_enabled);
+    assert!(draft.steps.last().unwrap().script.is_some());
     assert_eq!(draft.settings().unwrap(), custom);
+}
+
+#[test]
+fn json_round_trip_keeps_scripts_editable_in_place_and_snapshots_owned() {
+    let mut custom = ViewerState::default();
+    let source = "return function(frame: Frame)\nend";
+    custom.preprocess.steps = vec![
+        PreprocessStep::Script {
+            source: source.into(),
+        },
+        PreprocessStep::Invert {},
+        PreprocessStep::Script {
+            source: format!("-- second\n{source}\n"),
+        },
+    ];
+    let mut draft = Parameters {
+        json: Some(text_editor::Content::with_text(
+            &serde_json::to_string(&custom).unwrap(),
+        )),
+        ..Parameters::default()
+    };
+    draft.update(Message::UseJson);
+    let applied = draft.settings().unwrap();
+    assert_eq!(applied, custom);
+
+    draft.update(Message::Step(
+        0,
+        StepAction::Script(text_editor::Action::SelectAll),
+    ));
+    let replacement = format!("-- first\n{source}");
+    draft.update(Message::Step(
+        0,
+        StepAction::Script(text_editor::Action::Edit(text_editor::Edit::Paste(
+            replacement.clone().into(),
+        ))),
+    ));
+    assert_eq!(applied, custom);
+    custom.preprocess.steps[0] = PreprocessStep::Script {
+        source: replacement,
+    };
+    assert_eq!(draft.settings().unwrap(), custom);
+    draft.update(Message::OpenJson);
+    assert_eq!(draft.settings().unwrap(), custom);
+    draft.update(Message::UseJson);
+    assert_eq!(draft.settings().unwrap(), custom);
+}
+
+#[test]
+fn moving_identical_scripts_keeps_drafts_and_checks_with_their_rows() {
+    let mut draft = Parameters::default();
+    draft.update(Message::Preprocess(PreprocessParams::empty()));
+    let script = PreprocessStep::Script {
+        source: "return function(frame: Frame) end".into(),
+    };
+    for step in [script.clone(), PreprocessStep::Merge {}, script.clone()] {
+        draft.update(Message::AddStep(step));
+    }
+    let first = draft.steps[0].id;
+    let second = draft.steps[2].id;
+    draft.update(Message::Step(first, StepAction::Check));
+    draft.update(Message::Step(
+        second,
+        StepAction::Script(text_editor::Action::Edit(text_editor::Edit::Insert(')'))),
+    ));
+    draft.update(Message::Step(second, StepAction::Check));
+    assert!(draft.settings().unwrap_err().contains("Luau step 3"));
+    draft.update(Message::Step(second, StepAction::Up));
+    draft.update(Message::Step(first, StepAction::Down));
+    draft.update(Message::Step(second, StepAction::Up));
+    assert!(draft.settings().unwrap_err().contains("Luau step 1"));
+    assert!(matches!(
+        draft.steps[0].script.as_ref().unwrap().diagnostic,
+        Some(Err(_))
+    ));
+    assert_eq!(
+        draft.steps[1].script.as_ref().unwrap().diagnostic,
+        Some(Ok(()))
+    );
+    draft.update(Message::Step(second, StepAction::Remove));
+    draft.update(Message::Step(second, StepAction::Remove));
+    assert_eq!(
+        draft.settings().unwrap().preprocess.steps,
+        [script, PreprocessStep::Merge {}]
+    );
+    draft.update(Message::Preprocess(PreprocessParams::trapezoid()));
+    assert_eq!(
+        draft.settings().unwrap().preprocess,
+        PreprocessParams::trapezoid()
+    );
+}
+
+#[test]
+fn edited_steps_match_a_concrete_waveform_pipeline() {
+    use numass_processing::preprocess::{AVERAGE_SCRIPT, Baseline, apply_frame};
+    use std::collections::BTreeMap;
+    let mut draft = Parameters::default();
+    draft.update(Message::Preprocess(PreprocessParams::empty()));
+    let [fir, head, point, constant, invert, merge, script] = preprocessing::step_options();
+    for choice in [fir, point, script, head, constant, invert, merge] {
+        draft.update(Message::AddStep(choice.1));
+    }
+    let edit = |draft: &mut Parameters, index: usize, action| {
+        draft.update(Message::Step(draft.steps[index].id, action));
+    };
+    edit(&mut draft, 0, StepAction::Left(1));
+    edit(&mut draft, 0, StepAction::Center(0));
+    edit(&mut draft, 0, StepAction::Right(2));
+    edit(&mut draft, 1, StepAction::Min(-5.5));
+    edit(&mut draft, 1, StepAction::Max(25.0));
+    edit(&mut draft, 1, StepAction::Width(0.25));
+    edit(&mut draft, 3, StepAction::Bins(2));
+    let values = [1.5, -2.0, 0.25, 3.0, 10.0, 0.0, 4.0];
+    for (channel, value) in values.into_iter().enumerate() {
+        edit(&mut draft, 4, StepAction::Channel(channel, value));
+    }
+    edit(&mut draft, 5, StepAction::Up);
+    let applied = draft.settings().unwrap().preprocess;
+    assert_eq!(
+        applied.steps,
+        [
+            PreprocessStep::Fir {
+                left: 1,
+                center: 0,
+                right: 2
+            },
+            PreprocessStep::Baseline(Baseline::Point {
+                min: -5.5,
+                max: 25.0,
+                step: 0.25
+            }),
+            PreprocessStep::Script {
+                source: AVERAGE_SCRIPT.into()
+            },
+            PreprocessStep::Baseline(Baseline::Head { bins: 2 }),
+            PreprocessStep::Invert {},
+            PreprocessStep::Baseline(Baseline::Constant(values)),
+            PreprocessStep::Merge {},
+        ]
+    );
+    assert_eq!(applied.timestamps, PreprocessParams::empty().timestamps);
+    draft.update(Message::OpenJson);
+    draft.update(Message::UseJson);
+    assert_eq!(draft.settings().unwrap().preprocess, applied);
+    for _ in 0..3 {
+        edit(&mut draft, 0, StepAction::Remove);
+    }
+    let frame = BTreeMap::from([(0u8, &[10i16, 12, 6][..]), (6, &[2, 6, 1][..])]);
+    let output = apply_frame(&frame, &draft.settings().unwrap().preprocess.steps, None).unwrap();
+    assert_eq!(output.len(), 1);
+    assert_eq!(output[&0].samples.to_f32(), [-2.5, -8.5, 2.5]);
+}
+
+#[test]
+fn reject_invalid_windows_before_processing() {
+    use numass_processing::preprocess::Baseline;
+    for invalid in [
+        PreprocessStep::Fir {
+            left: 0,
+            center: 1,
+            right: 0,
+        },
+        PreprocessStep::Baseline(Baseline::Point {
+            min: 2.,
+            max: 2.,
+            step: 1.,
+        }),
+        PreprocessStep::Baseline(Baseline::Point {
+            min: 2.,
+            max: 3.,
+            step: 0.,
+        }),
+    ] {
+        let mut draft = Parameters::default();
+        draft.update(Message::AddStep(invalid));
+        assert!(draft.settings().is_err());
+    }
 }
 
 #[test]

@@ -23,6 +23,34 @@ pub(super) async fn selected_point() -> Viewer {
 }
 
 #[tokio::test]
+async fn custom_pipeline_matches_direct_processing_of_a_real_point() {
+    use numass_processing::preprocess::{Baseline, PreprocessStep};
+    let mut viewer = selected_point().await;
+    let path = viewer.catalog.selected().pop().unwrap();
+    let mut settings = ViewerState::default();
+    settings.preprocess.steps = vec![
+        PreprocessStep::Baseline(Baseline::Head { bins: 8 }),
+        PreprocessStep::Invert {},
+        PreprocessStep::Merge {},
+    ];
+    let expected = load::histogram(&path, &settings).await.unwrap();
+    let _ = viewer.update(Message::Parameters(parameters::Message::Step(
+        0,
+        parameters::StepAction::Bins(8),
+    )));
+    let _ = viewer.update(Message::Parameters(parameters::Message::AddStep(
+        PreprocessStep::Merge {},
+    )));
+    let task = viewer.update(Message::Apply);
+    deliver(&mut viewer, task).await;
+    assert_eq!(viewer.run.applied.preprocess, settings.preprocess);
+    assert_eq!(
+        viewer.run.points[&path].histogram.channels,
+        expected.histogram.channels
+    );
+}
+
+#[tokio::test]
 async fn frame_is_not_exportable_and_cannot_replace_a_later_plot() {
     let mut viewer = selected_point().await;
     let task = viewer.update(Message::Apply);

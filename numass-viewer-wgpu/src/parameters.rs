@@ -4,10 +4,15 @@ use numass_processing::{
     histogram::MAX_BINS, postprocess::PostProcessStep, preprocess::PreprocessParams,
     process::Algorithm, viewer::ViewerState,
 };
-use numass_processing::{preprocess::PreprocessStep, script::typecheck_script};
+use numass_processing::{
+    preprocess::{Baseline, PreprocessStep},
+    script::typecheck_script,
+};
 
 mod controls;
 mod editors;
+mod preprocessing;
+use preprocessing::StepEditor;
 #[cfg(test)]
 mod tests;
 
@@ -16,9 +21,8 @@ pub struct Parameters {
     min: String,
     max: String,
     bins: String,
-    script_enabled: bool,
-    script: text_editor::Content,
-    diagnostic: Option<Result<(), String>>,
+    steps: Vec<StepEditor>,
+    next_id: usize,
     json: Option<text_editor::Content>,
     json_error: Option<String>,
 }
@@ -30,7 +34,26 @@ impl Default for Parameters {
 }
 
 #[derive(Debug, Clone)]
+pub enum StepAction {
+    Script(text_editor::Action),
+    Check,
+    Toggle,
+    Left(u16),
+    Center(u16),
+    Right(u16),
+    Bins(u16),
+    Min(f32),
+    Max(f32),
+    Width(f32),
+    Channel(usize, f32),
+    Up,
+    Down,
+    Remove,
+}
+
+#[derive(Debug, Clone)]
 pub enum Message {
+    Step(usize, StepAction),
     Min(String),
     Max(String),
     Bins(String),
@@ -41,9 +64,7 @@ pub enum Message {
     DropDuplicates(bool),
     Append(PostProcessStep),
     Remove(usize),
-    EnableScript(bool),
-    Script(text_editor::Action),
-    CheckScript,
+    AddStep(PreprocessStep),
     OpenJson,
     Json(text_editor::Action),
     UseJson,
@@ -51,13 +72,18 @@ pub enum Message {
 }
 
 impl Parameters {
-    fn from_state(state: ViewerState) -> Self {
+    fn from_state(mut state: ViewerState) -> Self {
+        // Keep the ordered drafts as the only source of waveform steps until Apply.
+        let steps = std::mem::take(&mut state.preprocess.steps);
         Self {
-            script_enabled: false,
-            script: text_editor::Content::with_text("return function(frame: Frame)\n\nend"),
+            next_id: steps.len(),
+            steps: steps
+                .into_iter()
+                .enumerate()
+                .map(|(id, step)| StepEditor::new(id, step))
+                .collect(),
             json: None,
             json_error: None,
-            diagnostic: None,
             min: state.histogram.range.start.to_string(),
             max: state.histogram.range.end.to_string(),
             bins: state.histogram.bins.to_string(),
@@ -68,6 +94,8 @@ impl Parameters {
     pub fn update(&mut self, msg: Message) {
         self.json_error = None;
         match msg {
+            Message::Step(id, action) => self.update_step(id, action),
+            Message::AddStep(step) => self.add_step(step),
             Message::OpenJson => {
                 let result = self.settings().and_then(|state| {
                     serde_json::to_string_pretty(&state).map_err(|e| e.to_string())
@@ -84,36 +112,22 @@ impl Parameters {
             }
             Message::CancelJson => self.json = None,
             Message::UseJson => match self.settings() {
-                Ok(state) => {
-                    // Only the last script belongs to the simple editor. Earlier steps stay in order.
-                    let mut fields = Self::from_state(state);
-                    if let Some(PreprocessStep::Script { source }) =
-                        fields.state.preprocess.steps.last()
-                    {
-                        fields.script = text_editor::Content::with_text(source);
-                        fields.script_enabled = true;
-                        fields.state.preprocess.steps.pop();
-                    } else {
-                        fields.script = std::mem::take(&mut self.script);
-                    }
-                    *self = fields;
-                }
+                Ok(state) => *self = Self::from_state(state),
                 Err(error) => self.json_error = Some(error),
             },
-            Message::EnableScript(enabled) => self.script_enabled = enabled,
-            Message::Script(action) => {
-                if action.is_edit() {
-                    self.diagnostic = None;
-                }
-                self.script.perform(action);
-            }
-            Message::CheckScript => self.diagnostic = Some(check_script(&self.script.text())),
+
             Message::Min(value) => self.min = value,
             Message::Max(value) => self.max = value,
             Message::Bins(value) => self.bins = value,
             Message::Algorithm(value) => self.state.process.algorithm = value,
             Message::Kev(value) => self.state.process.convert_to_kev = value,
-            Message::Preprocess(value) => self.state.preprocess = value,
+            Message::Preprocess(value) => {
+                self.state.preprocess.timestamps = value.timestamps;
+                self.steps.clear();
+                for step in value.steps {
+                    self.add_step(step);
+                }
+            }
             Message::Repair(value) => self.state.preprocess.timestamps.repair = value,
             Message::DropDuplicates(value) => {
                 self.state.preprocess.timestamps.drop_duplicates = value
@@ -130,11 +144,7 @@ impl Parameters {
 
     fn fields(&self) -> Result<ViewerState, String> {
         let mut state = self.state.clone();
-        if self.script_enabled {
-            state.preprocess.steps.push(PreprocessStep::Script {
-                source: self.script.text(),
-            });
-        }
+        state.preprocess.steps = self.steps.iter().map(|row| row.step.clone()).collect();
         let min = self
             .min
             .trim()
@@ -169,9 +179,28 @@ impl Parameters {
             return Err(format!("Histogram bins must be in 1..={MAX_BINS}"));
         }
         for (index, step) in state.preprocess.steps.iter().enumerate() {
-            if let PreprocessStep::Script { source } = step {
-                check_script(source)
-                    .map_err(|error| format!("Luau step {}: {error}", index + 1))?;
+            let number = index + 1;
+            match step {
+                PreprocessStep::Fir {
+                    left: 0,
+                    center: 1..,
+                    right: 0,
+                } => {
+                    return Err(format!(
+                        "FIR step {number}: at least one wing must be nonzero"
+                    ));
+                }
+                PreprocessStep::Baseline(Baseline::Point { min, max, step })
+                    if min >= max || *step <= 0.0 =>
+                {
+                    return Err(format!(
+                        "Baseline step {number}: min < max and step > 0 required"
+                    ));
+                }
+                PreprocessStep::Script { source } => {
+                    check_script(source).map_err(|error| format!("Luau step {number}: {error}"))?
+                }
+                _ => {}
             }
         }
         Ok(state)

@@ -1,14 +1,14 @@
 use iced::{
     Element, Font,
-    widget::{button, checkbox, column, row, text, text_editor},
+    widget::{button, column, row, text, text_editor},
 };
 
-use super::{Message, Parameters};
+use super::{Message, Parameters, StepAction};
 
 fn editor(
     content: &text_editor::Content,
     height: u32,
-    on_action: fn(text_editor::Action) -> Message,
+    on_action: impl Fn(text_editor::Action) -> Message + 'static,
 ) -> Element<'_, Message> {
     text_editor(content)
         .font(Font::MONOSPACE)
@@ -45,19 +45,44 @@ impl Parameters {
         }
         panel.into()
     }
-    pub(super) fn script_view(&self) -> Element<'_, Message> {
-        let enabled = checkbox(self.script_enabled)
-            .label("Append Luau step")
-            .size(16)
-            .text_size(14)
-            .on_toggle(Message::EnableScript);
-        if !self.script_enabled {
-            return enabled.into();
+}
+
+pub(super) struct ScriptEditor {
+    content: text_editor::Content,
+    pub diagnostic: Option<Result<(), String>>,
+}
+
+impl ScriptEditor {
+    pub fn new(source: &str) -> Self {
+        Self {
+            content: text_editor::Content::with_text(source),
+            diagnostic: None,
         }
+    }
+
+    pub fn update(&mut self, source: &mut String, action: StepAction) {
+        match action {
+            StepAction::Script(action) => {
+                let edit = action.is_edit();
+                self.content.perform(action);
+                if edit {
+                    *source = self.content.text();
+                    self.diagnostic = None;
+                }
+            }
+            StepAction::Check => self.diagnostic = Some(super::check_script(source)),
+            _ => {}
+        }
+    }
+
+    pub fn view(&self, id: usize) -> Element<'_, Message> {
         let mut panel = column![
-            enabled,
-            editor(&self.script, 145, Message::Script),
-            button(text("Check Luau").size(13)).on_press(Message::CheckScript),
+            text("Luau: return function(frame, trace) to edit each frame in place.").size(12),
+            editor(&self.content, 160, move |a| Message::Step(
+                id,
+                StepAction::Script(a)
+            )),
+            button(text("Check Luau").size(13)).on_press(Message::Step(id, StepAction::Check)),
         ]
         .spacing(5);
         if let Some(result) = &self.diagnostic {

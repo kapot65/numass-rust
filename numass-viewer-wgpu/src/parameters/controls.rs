@@ -17,7 +17,7 @@ use numass_processing::{
 use super::{Message, Parameters};
 
 #[derive(Clone, PartialEq)]
-struct Choice<T>(&'static str, T);
+pub(super) struct Choice<T>(pub &'static str, pub T);
 
 impl<T> fmt::Display for Choice<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -25,7 +25,7 @@ impl<T> fmt::Display for Choice<T> {
     }
 }
 
-fn select<T: Clone + PartialEq + 'static, const N: usize>(
+pub(super) fn select<T: Clone + PartialEq + 'static, const N: usize>(
     options: [Choice<T>; N],
     selected: impl Fn(&T) -> bool,
     placeholder: &'static str,
@@ -78,7 +78,8 @@ impl Parameters {
                     Choice("FIR only", PreprocessParams::trapezoid_fir()),
                     Choice("None", PreprocessParams::empty()),
                 ],
-                |p| p.steps == pre.steps,
+                |p| p.timestamps == pre.timestamps
+                    && p.steps.iter().eq(self.steps.iter().map(|row| &row.step)),
                 "Custom steps",
                 Message::Preprocess
             ),
@@ -95,7 +96,7 @@ impl Parameters {
         let process = &self.state.process;
         column![
             column![text("Histogram").size(16), histogram].spacing(4),
-            preprocessing.push(self.script_view()),
+            preprocessing.push(self.steps_view()),
             extraction(&process.algorithm).push(toggle(
                 "Convert to keV",
                 process.convert_to_kev,
