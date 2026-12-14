@@ -1,6 +1,7 @@
 use super::*;
 use iced::futures::StreamExt;
 use iced_runtime::{Action, task::into_stream};
+use numass_viewer_core::load;
 
 pub(super) async fn deliver(viewer: &mut Viewer, task: Task<Message>) {
     if let Some(mut stream) = into_stream(task) {
@@ -15,7 +16,7 @@ pub(super) async fn deliver(viewer: &mut Viewer, task: Task<Message>) {
 pub(super) async fn selected_point() -> Viewer {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../numass-processing/resources/test/p1(10s)(HV1=5000)+overflow.df");
-    let (mut viewer, list) = Viewer::new(path);
+    let (mut viewer, list) = Viewer::new(path, Source::default());
     deliver(&mut viewer, list).await;
     let _ = viewer.update(Message::Catalog(0, catalog::Message::SelectVisible));
     assert_eq!(viewer.catalog.selected().len(), 1);

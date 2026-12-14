@@ -1,3 +1,4 @@
+use crate::source::Source;
 use std::path::{Path, PathBuf};
 
 use iced::widget::{button, checkbox, column, row, scrollable, text, text_input};
@@ -21,6 +22,7 @@ enum Entry {
 }
 
 pub struct Catalog {
+    pub source: Source,
     tree: tree::State<usize>,
     filter: String,
     // Stable IDs within one catalog. The parent scopes task messages to that instance.
@@ -38,15 +40,10 @@ fn label(path: &Path) -> String {
 }
 
 impl Catalog {
-    pub fn new(root: PathBuf) -> (Self, Task<Message>) {
-        #[cfg(not(target_arch = "wasm32"))]
-        let root = if root.as_os_str().is_empty() {
-            PathBuf::from(".")
-        } else {
-            root
-        };
+    pub fn new(root: PathBuf, source: Source) -> (Self, Task<Message>) {
         let node = tree::node(0, label(&root)).folder().lazy();
         let mut catalog = Self {
+            source,
             tree: tree::State::new([node]).with_mode(tree::Mode::Checkbox),
             entries: vec![Entry::Folder(root)],
             filter: String::new(),
@@ -66,9 +63,10 @@ impl Catalog {
                         let Entry::Folder(path) = &self.entries[id] else {
                             return None;
                         };
-                        Some(Task::perform(FSRepr::ls(path.clone()), move |result| {
-                            Message::Listed(id, result)
-                        }))
+                        Some(Task::perform(
+                            self.source.clone().list(path.clone()),
+                            move |result| Message::Listed(id, result),
+                        ))
                     }));
                 }
                 Some(tree::Output::Activated(id)) => {
@@ -234,13 +232,13 @@ mod tests {
     #[test]
     fn file_or_failed_root_replaces_the_loading_folder() {
         assert_eq!(label(Path::new("")), "/");
-        let (mut catalog, _) = Catalog::new("point.df".into());
+        let (mut catalog, _) = Catalog::new("point.df".into(), Source::default());
         let _ = catalog.update(Message::Listed(0, Ok(file("point.df"))));
         assert_eq!(catalog.tree.visible(), [0]);
         let _ = catalog.update(Message::SelectVisible);
         assert_eq!(catalog.selected(), [PathBuf::from("point.df")]);
 
-        let (mut catalog, _) = Catalog::new(PathBuf::new());
+        let (mut catalog, _) = Catalog::new(PathBuf::new(), Source::default());
         let _ = catalog.update(Message::Listed(0, Err(NumassError::Data("offline".into()))));
         let root = catalog.tree.node(0).unwrap();
         assert!(root.disabled && root.label.contains("offline"));
@@ -250,7 +248,7 @@ mod tests {
 
     #[test]
     fn select_visible_respects_filter_and_collapsed_branches() {
-        let (mut catalog, _) = Catalog::new("data".into());
+        let (mut catalog, _) = Catalog::new("data".into(), Source::default());
         let _ = catalog.update(Message::Listed(
             0,
             Ok(listing(
@@ -285,7 +283,7 @@ mod tests {
 
     #[test]
     fn checked_folder_inherits_lazy_files_but_not_failed_entries() {
-        let (mut catalog, load) = Catalog::new(PathBuf::new());
+        let (mut catalog, load) = Catalog::new(PathBuf::new(), Source::default());
         assert_eq!(load.units(), 1);
         let _ = catalog.update(Message::Listed(
             0,

@@ -4,7 +4,7 @@ use std::path::Path;
 use numass_processing::{
     debug_trace::{DebugTrace, trace_raw_frame},
     limits,
-    numass::{NumassMeta, Reply},
+    numass::{NumassMeta, protos::rsb_event::Point},
     prepare::prepare_point,
     preprocess::extract_waveforms,
     query::PointHistogramResult,
@@ -32,24 +32,58 @@ pub async fn histogram_if_point(
     path: &Path,
     settings: &ViewerState,
 ) -> Result<Option<PointHistogramResult>, String> {
-    use numass_processing::utils::events_to_histogram;
+    histogram_from(local_file(path), settings).await
+}
 
-    // process_point owns the processing slot and streams the point from disk.
-    let events = storage::process_point(
-        path,
-        &settings.preprocess,
-        &settings.process,
-        Some(&settings.post_process),
-    )
+#[cfg(not(target_arch = "wasm32"))]
+fn local_file(path: &Path) -> impl FnOnce() -> Result<std::fs::File, String> + use<> {
+    let path = path.to_owned();
+    move || {
+        std::fs::File::open(path)
+            .map_err(|e| numass_processing::error::LoadPointError::from(e).to_string())
+    }
+}
+
+/// Open and consume the stream on the blocking pool, including when the UI
+/// cancels its task: the slot must outlive all allocations in the worker.
+#[cfg(not(target_arch = "wasm32"))]
+async fn with_point<R: std::io::Read + Unpin, T: Send + 'static>(
+    open: impl FnOnce() -> Result<R, String> + Send + 'static,
+    process: impl FnOnce(NumassMeta, Point) -> Result<T, String> + Send + 'static,
+) -> Result<Option<T>, String> {
+    let slot = limits::acquire().await;
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        storage::read_acquired_point(open()?)
+            .map_err(|e| e.to_string())?
+            .map(|(meta, point)| process(meta, point))
+            .transpose()
+    })
     .await
-    .map_err(|err| err.to_string())?;
+    .map_err(|e| e.to_string())?
+}
 
-    Ok(events.and_then(|(_, events)| {
-        events.map(|(events, point)| PointHistogramResult {
-            histogram: events_to_histogram(events, settings.histogram.clone()),
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn histogram_from<R: std::io::Read + Unpin>(
+    open: impl FnOnce() -> Result<R, String> + Send + 'static,
+    settings: &ViewerState,
+) -> Result<Option<PointHistogramResult>, String> {
+    let settings = settings.clone();
+    with_point(open, move |meta, point| {
+        let (events, point) = storage::process_loaded_point(
+            Some(meta),
+            point,
+            &settings.preprocess,
+            &settings.process,
+            Some(&settings.post_process),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(PointHistogramResult {
+            histogram: numass_processing::utils::events_to_histogram(events, settings.histogram),
             point,
         })
-    }))
+    })
+    .await
 }
 
 /// The server runs the entire pipeline, including user scripts. JSON null means non-point.
@@ -91,18 +125,49 @@ pub async fn histogram_if_point(
 
 /// Trace one raw multi-channel frame. Only timestamp settings apply; no pipeline
 /// steps or user scripts run on the browser's main thread.
+#[cfg(not(target_arch = "wasm32"))]
 pub async fn sample_frame(path: &Path, settings: &ViewerState) -> Result<DebugTrace, String> {
+    sample_frame_from(local_file(path), path, settings).await
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn sample_frame_from<R: std::io::Read + Unpin>(
+    open: impl FnOnce() -> Result<R, String> + Send + 'static,
+    path: &Path,
+    settings: &ViewerState,
+) -> Result<DebugTrace, String> {
+    let name = path.to_owned();
+    let settings = settings.clone();
+    with_point(open, move |meta, point| {
+        raw_frame(&name, &settings, &meta, point)
+    })
+    .await?
+    .ok_or_else(|| not_a_point(path))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub async fn sample_frame(path: &Path, settings: &ViewerState) -> Result<DebugTrace, String> {
+    use numass_processing::numass::Reply;
     let _slot = limits::acquire().await;
     let meta = storage::load_meta(path)
         .await
         .map_err(|err| err.to_string())?;
-    if !matches!(meta, Some(NumassMeta::Reply(Reply::AcquirePoint { .. }))) {
+    let Some(meta @ NumassMeta::Reply(Reply::AcquirePoint { .. })) = meta else {
         return Err(not_a_point(path));
-    }
+    };
     let point = storage::load_point(path)
         .await
         .map_err(|err| err.to_string())?;
-    let prepared = prepare_point(meta.as_ref(), point, settings.preprocess.timestamps)
+    raw_frame(path, settings, &meta, point)
+}
+
+fn raw_frame(
+    path: &Path,
+    settings: &ViewerState,
+    meta: &NumassMeta,
+    point: Point,
+) -> Result<DebugTrace, String> {
+    let prepared = prepare_point(Some(meta), point, settings.preprocess.timestamps)
         .map_err(|err| err.to_string())?;
     let frame = extract_waveforms(&prepared.point)
         .into_values()

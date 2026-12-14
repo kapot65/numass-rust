@@ -58,7 +58,14 @@ impl Viewer {
     pub fn view(&self) -> Element<'_, Message> {
         let toolbar = row![text(concat!("NUMASS · ", env!("CARGO_PKG_VERSION"))).size(18)];
         #[cfg(not(target_arch = "wasm32"))]
-        let toolbar = toolbar.push(button("Open folder").on_press(Message::Open));
+        let toolbar = toolbar.push(
+            button(if self.catalog.source.is_remote() {
+                "WebDAV → Open local"
+            } else {
+                "Open folder"
+            })
+            .on_press(Message::Open),
+        );
         let toolbar = toolbar
             .push(
                 row![

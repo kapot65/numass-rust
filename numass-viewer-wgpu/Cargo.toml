@@ -22,10 +22,15 @@ rfd = "0.14.1"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 iced = { version = "0.14", features = ["tokio"] }
 clap.workspace = true
+tokio.workspace = true
+opendal = { version = "0.60", default-features = false, features = ["services-webdav", "http-transport-reqwest", "executors-tokio", "blocking"] }
+url = "2.5"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-tokio.workspace = true
 iced_runtime = "0.14"
+tempfile = "3"
+axum = "0.8"
+dav-server = { version = "0.11", default-features = false, features = ["localfs"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 console_error_panic_hook = "0.1"

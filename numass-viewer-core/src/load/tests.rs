@@ -41,6 +41,15 @@ async fn histogram_matches_direct_processing_on_real_points() {
     }
 }
 
+#[test]
+fn truncated_stream_is_not_a_complete_point() {
+    let mut bytes = std::fs::read(fixture(POINTS[0])).unwrap();
+    // A clean protobuf boundary is not necessarily the end of the DF payload.
+    let len = u32::from_be_bytes(bytes[22..26].try_into().unwrap());
+    bytes[22..26].copy_from_slice(&(len + 1).to_be_bytes());
+    assert!(storage::read_acquired_point(bytes.as_slice()).is_err());
+}
+
 #[tokio::test]
 async fn missing_file_is_not_a_non_point() {
     let path = fixture("missing.df");

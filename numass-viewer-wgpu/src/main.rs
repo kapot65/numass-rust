@@ -3,6 +3,7 @@ mod catalog;
 mod charts;
 mod export;
 mod parameters;
+mod source;
 
 use std::path::PathBuf;
 
@@ -12,25 +13,64 @@ use std::path::PathBuf;
 struct Options {
     #[arg(long, default_value = ".")]
     directory: PathBuf,
+    /// Browse a read-only WebDAV directory instead of the local filesystem.
+    #[arg(long, conflicts_with = "directory", value_name = "URL")]
+    webdav: Option<String>,
+    /// Use Basic authentication over HTTPS, reading NUMASS_WEBDAV_PASSWORD.
+    #[arg(long, requires = "webdav")]
+    webdav_user: Option<String>,
     #[arg(long)]
     printmode: bool,
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn webdav_is_an_alternative_to_a_local_directory() {
+    use clap::Parser;
+    let args = ["viewer", "--webdav", "http://localhost/files/"];
+    assert!(Options::try_parse_from(args).is_ok());
+    assert!(Options::try_parse_from(args.into_iter().chain(["--directory", "."])).is_err());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Options {
+    fn source(&self) -> Result<(PathBuf, source::Source), String> {
+        let Some(url) = &self.webdav else {
+            return Ok((self.directory.clone(), source::Source::default()));
+        };
+        let password = self
+            .webdav_user
+            .as_ref()
+            .map(|_| {
+                std::env::var("NUMASS_WEBDAV_PASSWORD")
+                    .map_err(|_| "Set NUMASS_WEBDAV_PASSWORD for --webdav-user")
+            })
+            .transpose()?;
+        let credentials = self.webdav_user.as_deref().zip(password.as_deref());
+        Ok((PathBuf::new(), source::Source::webdav(url, credentials)?))
+    }
+}
+
 fn main() -> iced::Result {
     #[cfg(not(target_arch = "wasm32"))]
-    let (root, print) = {
-        use clap::Parser;
+    let (root, source, print) = {
+        use clap::{CommandFactory, Parser};
         let opts = Options::parse();
-        (opts.directory, opts.printmode)
+        let (root, source) = opts.source().unwrap_or_else(|error| {
+            Options::command()
+                .error(clap::error::ErrorKind::ValueValidation, error)
+                .exit()
+        });
+        (root, source, opts.printmode)
     };
     #[cfg(target_arch = "wasm32")]
-    let (root, print) = {
+    let (root, source, print) = {
         console_error_panic_hook::set_once();
-        (PathBuf::new(), false)
+        (PathBuf::new(), source::Source::default(), false)
     };
     numass_processing::print_mode::set(print);
     iced::application(
-        move || app::Viewer::new(root.clone()),
+        move || app::Viewer::new(root.clone(), source.clone()),
         app::Viewer::update,
         app::Viewer::view,
     )

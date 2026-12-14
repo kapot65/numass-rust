@@ -46,13 +46,8 @@ pub async fn process_point(
             // TODO: remove duplication with wasm32 branch. Maybe use async closures? https://rust-lang.github.io/async-book/07_workarounds/05_async_closures.html
             let point = load_point(filepath).await?;
 
-            let events = match postprocess {
-                Some(postprocess) => crate::postprocess::post_process(
-                    crate::process::extract_events(meta.clone(), point, preprocess, process)?,
-                    postprocess,
-                )?,
-                None => crate::process::extract_events(meta.clone(), point, preprocess, process)?,
-            };
+            let events =
+                process_loaded_point(meta.clone(), point, preprocess, process, postprocess)?;
 
             Ok(Some((meta.unwrap(), Some(events))))
         }
@@ -94,6 +89,22 @@ pub async fn process_point(
         }
     } else {
         Ok(None)
+    }
+}
+
+/// Apply the same pipeline to a decoded point regardless of its storage backend.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn process_loaded_point(
+    meta: Option<NumassMeta>,
+    point: rsb_event::Point,
+    preprocess: &PreprocessParams,
+    process: &ProcessParams,
+    postprocess: Option<&PostProcessParams>,
+) -> Result<(NumassEvents, StaticPointParams), NumassError> {
+    let events = crate::process::extract_events(meta, point, preprocess, process)?;
+    match postprocess {
+        Some(params) => crate::postprocess::post_process(events, params),
+        None => Ok(events),
     }
 }
 
@@ -148,10 +159,17 @@ fn meta_from_parts(
     meta_bytes: Vec<u8>,
 ) -> Result<Option<NumassMeta>, LoadPointError> {
     let header = read_df_header(header_bytes).map_err(LoadPointError::from)?;
+    decode_meta(&header, meta_bytes)
+}
+
+fn decode_meta(
+    header: &dataforge::DFBinaryHeader,
+    meta_bytes: Vec<u8>,
+) -> Result<Option<NumassMeta>, LoadPointError> {
     // parse_meta падает и на валидном JSON, который не влезает в NumassMeta
     // (например, произвольный info-файл): тогда меты как NumassMeta нет,
     // но это не ошибка чтения — возвращаем Ok(None).
-    match dataforge::parse_meta::<NumassMeta>(&header, meta_bytes) {
+    match dataforge::parse_meta::<NumassMeta>(header, meta_bytes) {
         Ok(meta) => Ok(Some(meta)),
         Err(dataforge::DFParseError::MetaError(_)) => Ok(None),
         Err(err) => Err(LoadPointError::from(err)),
@@ -173,6 +191,33 @@ fn point_from_data(data: Vec<u8>) -> Result<rsb_event::Point, protobuf::Error> {
 #[cfg(not(target_arch = "wasm32"))]
 fn point_from_reader(reader: &mut dyn std::io::Read) -> Result<rsb_event::Point, LoadPointError> {
     rsb_event::Point::parse_from_reader(reader).map_err(LoadPointError::from)
+}
+
+/// Read a single DF message without seeking or buffering the entire payload.
+/// Non-point messages are skipped before attempting to parse their payload.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_acquired_point(
+    reader: impl std::io::Read + Unpin,
+) -> Result<Option<(NumassMeta, rsb_event::Point)>, LoadPointError> {
+    use std::io::{BufReader, Read};
+    let mut reader = BufReader::with_capacity(POINT_READ_BUFFER, reader);
+    let (header, bytes) = dataforge::read_df_header_and_rawmeta_sync(&mut reader)?;
+    let Some(meta @ NumassMeta::Reply(numass::Reply::AcquirePoint { .. })) =
+        decode_meta(&header, bytes)?
+    else {
+        return Ok(None);
+    };
+    let (_, len) = region_lengths(&header);
+    let mut payload = reader.take(len as u64);
+    let point = point_from_reader(&mut payload)?;
+    if payload.limit() != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "truncated DF point payload",
+        )
+        .into());
+    }
+    Ok(Some((meta, point)))
 }
 
 /// Read `len` bytes at `start`. Native code seeks in the local file.

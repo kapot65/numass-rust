@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
+use crate::source::Source;
 use iced::{
     Task,
     futures::{StreamExt, stream},
@@ -7,7 +8,6 @@ use iced::{
 };
 use iced_plot::PlotUiMessage;
 use numass_processing::{limits, query::PointHistogramResult, viewer::ViewerState};
-use numass_viewer_core::load;
 
 use crate::{
     catalog::{self, Catalog},
@@ -64,7 +64,12 @@ impl Run {
         self.points.len() + self.errors.len()
     }
 
-    fn start(id: u64, paths: Vec<PathBuf>, settings: ViewerState) -> (Self, Task<Message>) {
+    fn start(
+        id: u64,
+        paths: Vec<PathBuf>,
+        settings: ViewerState,
+        source: Source,
+    ) -> (Self, Task<Message>) {
         let total = paths.len();
         let applied = Arc::new(settings);
         let settings = applied.clone();
@@ -73,8 +78,9 @@ impl Run {
         let loads = stream::iter(paths)
             .map(move |path| {
                 let settings = settings.clone();
+                let source = source.clone();
                 async move {
-                    let result = load::histogram(&path, &settings).await.map(Arc::new);
+                    let result = source.histogram(&path, &settings).await.map(Arc::new);
                     Message::Loaded(id, path, result)
                 }
             })
@@ -109,8 +115,8 @@ pub struct Viewer {
 }
 
 impl Viewer {
-    pub fn new(root: PathBuf) -> (Self, Task<Message>) {
-        let (catalog, list) = Catalog::new(root.clone());
+    pub fn new(root: PathBuf, source: Source) -> (Self, Task<Message>) {
+        let (catalog, list) = Catalog::new(root.clone(), source);
         let viewer = Self {
             root,
             catalog_id: 0,
@@ -194,7 +200,12 @@ impl Viewer {
         if paths.is_empty() {
             return Err("Select at least one file in an expanded folder".into());
         }
-        let (run, task) = Run::start(self.run.id + 1, paths, self.parameters.settings()?);
+        let (run, task) = Run::start(
+            self.run.id + 1,
+            paths,
+            self.parameters.settings()?,
+            self.catalog.source.clone(),
+        );
         self.run = run;
         self.clear_chart();
         Ok(task)
@@ -218,13 +229,14 @@ impl Viewer {
             Message::Folder(folder) => {
                 if let Some(path) = folder {
                     self.root = path;
+                    self.catalog.source = Source::default();
                     return self.update(Message::Reload);
                 }
             }
             Message::Reload => {
                 self.catalog_id += 1;
                 let id = self.catalog_id;
-                let (catalog, list) = Catalog::new(self.root.clone());
+                let (catalog, list) = Catalog::new(self.root.clone(), self.catalog.source.clone());
                 self.catalog = catalog;
                 self.run = Run {
                     id: self.run.id + 1,
@@ -245,9 +257,10 @@ impl Viewer {
                     self.clear_chart();
                     self.preview = Some(path.clone());
                     let settings = self.run.applied.clone();
+                    let source = self.catalog.source.clone();
                     let id = self.chart_id;
                     return Task::perform(
-                        async move { load::sample_frame(&path, &settings).await.map(Box::new) },
+                        async move { source.sample_frame(&path, &settings).await.map(Box::new) },
                         move |result| Message::Sampled(id, result),
                     );
                 }
