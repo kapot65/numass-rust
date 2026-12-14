@@ -31,12 +31,10 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(target_arch = "wasm32")]
-use numass_processing::preprocess::ProcessedFrame;
 use numass_processing::{
     debug_trace::DebugTrace,
     error::NumassError,
-    preprocess::{PreprocessStep, ProcessedPoint, StaticPointParams, apply_frame},
+    preprocess::{PreprocessStep, ProcessedPoint, StaticPointParams},
     types::NumassWaveformsFast,
 };
 
@@ -78,7 +76,7 @@ pub(crate) struct ScriptTask {
     pub(crate) point: Option<StaticPointParams>,
     /// След одного кадра. Пакетный прогон точки след не ведёт.
     #[serde(default)]
-    pub(crate) trace: bool,
+    pub(crate) trace_time: Option<u64>,
 }
 
 /// Envelope ответа воркера: `id` из [`WorkerRequest`] +
@@ -98,8 +96,9 @@ pub(crate) enum WorkerResult {
 /// Ответ на [`WorkerTask::Script`]. `Err` — полнотекстовая ошибка шага.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct ScriptReply {
+    /// Trace requests return no samples: the viewer owns the canonical processed point.
     pub(crate) result: Result<ProcessedPoint, String>,
-    /// Заполнен только при [`ScriptTask::trace`]: след этого одного кадра.
+    /// Заполнен только при [`ScriptTask::trace_time`]: след этого одного кадра.
     #[serde(default)]
     pub(crate) trace: Option<DebugTrace>,
 }
@@ -133,27 +132,31 @@ pub(crate) async fn apply_waveforms_borrowed(
                 waveforms, steps, point,
             );
         }
-        let request = WorkerRequest {
-            id: reserve_id(),
-            task: WorkerTask::Script(ScriptTask {
-                steps: steps.to_vec(),
-                // Копия кадров (в FAST-виде отсчеты заимствованы из точки).
-                frames: waveforms.iter().map(copy_frame).collect(),
-                point: point.cloned(),
-                trace: false,
-            }),
-        };
-        let request_bytes = rmp_serde::to_vec(&request).expect("WorkerRequest serialization");
-        let reply_bytes = await_reply(request.id, &request_bytes).await;
-        let reply: WorkerReply = rmp_serde::from_slice(&reply_bytes).expect("WorkerReply decoding");
-        match reply.result {
-            // Сейчас одна задача — один ответ; новые варианты WorkerTask
-            // добавятся сюда же ветками.
-            Ok(WorkerResult::Script(script_reply)) => {
-                script_reply.result.map_err(NumassError::Data)
-            }
-            Err(err) => Err(NumassError::Data(err)),
-        }
+        send_script(waveforms, steps, point, None)
+            .await?
+            .result
+            .map_err(NumassError::Data)
+    }
+}
+
+/// Explicit full-point replay. Only the selected timestamp's diagnostics come back.
+pub(crate) async fn trace_waveforms_borrowed(
+    waveforms: &NumassWaveformsFast<'_>,
+    steps: &[PreprocessStep],
+    point: &StaticPointParams,
+    time: u64,
+) -> Result<DebugTrace, NumassError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        numass_processing::preprocess::trace_waveforms_borrowed(waveforms, steps, Some(point), time)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let reply = send_script(waveforms, steps, Some(point), Some(time)).await?;
+        reply.result.map_err(NumassError::Data)?;
+        reply
+            .trace
+            .ok_or_else(|| NumassError::data("worker did not return a script trace"))
     }
 }
 
@@ -227,6 +230,31 @@ pub(crate) fn dispatch(request: WorkerRequest) -> WorkerReply {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+async fn send_script(
+    waveforms: &NumassWaveformsFast<'_>,
+    steps: &[PreprocessStep],
+    point: Option<&StaticPointParams>,
+    trace_time: Option<u64>,
+) -> Result<ScriptReply, NumassError> {
+    let id = reserve_id();
+    let request = WorkerRequest {
+        id,
+        task: WorkerTask::Script(ScriptTask {
+            steps: steps.to_vec(),
+            frames: waveforms.iter().map(copy_frame).collect(),
+            point: point.cloned(),
+            trace_time,
+        }),
+    };
+    let bytes = rmp_serde::to_vec(&request).expect("WorkerRequest serialization");
+    drop(request);
+    let bytes = await_reply(id, bytes).await;
+    let reply: WorkerReply = rmp_serde::from_slice(&bytes).expect("WorkerReply decoding");
+    let WorkerResult::Script(reply) = reply.result.map_err(NumassError::Data)?;
+    Ok(reply)
+}
+
 /// Исполнить скриптовую задачу: typecheck-гейт, потом цепочка шагов
 /// (включая скриптовый шаг).
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -259,24 +287,15 @@ fn dispatch_script(task: ScriptTask) -> ScriptReply {
         })
         .collect();
 
-    // След — один кадр. Несколько кадров в один DebugTrace не пишутся.
-    if task.trace {
-        let Some((_, frame)) = waveforms.iter().next() else {
-            return ScriptReply {
-                result: Err("trace requested for an empty point".to_owned()),
-                trace: None,
-            };
-        };
-        if waveforms.len() != 1 {
-            return ScriptReply {
-                result: Err("trace requested for more than one frame".to_owned()),
-                trace: None,
-            };
-        }
-        let mut trace = DebugTrace::default();
-        return match apply_frame(frame, &task.steps, Some(&mut trace)) {
-            Ok(processed) => ScriptReply {
-                result: Ok(ProcessedPoint::from([(0u64, processed)])),
+    if let Some(time) = task.trace_time {
+        return match numass_processing::preprocess::trace_waveforms_borrowed(
+            &waveforms,
+            &task.steps,
+            task.point.as_ref(),
+            time,
+        ) {
+            Ok(trace) => ScriptReply {
+                result: Ok(ProcessedPoint::default()),
                 trace: Some(trace),
             },
             Err(err) => ScriptReply {
@@ -300,59 +319,6 @@ fn dispatch_script(task: ScriptTask) -> ScriptReply {
             trace: None,
         },
     }
-}
-
-/// Один кадр со следом скрипта, в воркере.
-///
-/// Натив вьюер зовёт `apply_frame` напрямую: ждать воркер там нечего.
-/// wasm без скриптового шага тоже считается локально — Lua-throw нечему случиться.
-#[cfg(target_arch = "wasm32")]
-pub(crate) async fn apply_open_frame(
-    frame: &BTreeMap<u8, Vec<i16>>,
-    steps: &[PreprocessStep],
-) -> Result<(ProcessedFrame, DebugTrace), NumassError> {
-    if !steps
-        .iter()
-        .any(|step| matches!(step, PreprocessStep::Script { .. }))
-    {
-        let fast = frame
-            .iter()
-            .map(|(channel, samples)| (*channel, samples.as_slice()))
-            .collect();
-        return Ok((
-            numass_processing::preprocess::apply_frame(&fast, steps, None)?,
-            DebugTrace::default(),
-        ));
-    }
-    let request = WorkerRequest {
-        id: reserve_id(),
-        task: WorkerTask::Script(ScriptTask {
-            steps: steps.to_vec(),
-            frames: BTreeMap::from([(0, frame.clone())]),
-            point: None,
-            trace: true,
-        }),
-    };
-    let request_bytes = rmp_serde::to_vec(&request).expect("WorkerRequest serialization");
-    let reply_bytes = await_reply(request.id, &request_bytes).await;
-    let reply: WorkerReply = rmp_serde::from_slice(&reply_bytes).expect("WorkerReply decoding");
-    let result = match reply.result {
-        Ok(WorkerResult::Script(script_reply)) => script_reply,
-        Err(err) => ScriptReply {
-            result: Err(err),
-            trace: None,
-        },
-    };
-    let processed = result.result.map_err(NumassError::Data)?;
-    let trace = result.trace.unwrap_or_default();
-    Ok((
-        processed
-            .into_iter()
-            .next()
-            .map(|(_, frame)| frame)
-            .unwrap_or_default(),
-        trace,
-    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -509,10 +475,11 @@ fn spawn_worker() -> Worker {
 
 #[cfg(target_arch = "wasm32")]
 /// Отправить задачу и дождаться байт ответа.
-async fn await_reply(id: u64, request: &[u8]) -> Vec<u8> {
+async fn await_reply(id: u64, request: Vec<u8>) -> Vec<u8> {
     // resolve-колбек исполняется тут же, при Promise::new, поэтому borrow
     // конфликтов нет; слот нужен, чтобы достать его наружу из executor'а.
-    let task_bytes = js_sys::Uint8Array::from(request);
+    let task_bytes = js_sys::Uint8Array::from(request.as_slice());
+    drop(request);
     let resolve_slot: std::rc::Rc<RefCell<Option<js_sys::Function>>> = Default::default();
     let slot_for_closure = resolve_slot.clone();
 
@@ -554,6 +521,11 @@ async fn await_reply(id: u64, request: &[u8]) -> Vec<u8> {
         .to_vec()
 }
 
+// Native protocol tests share a process with the viewer's Luau VM. Concurrent
+// builtin registration in ulua-analysis can trap (unknown `integer` type).
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) static SCRIPT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -561,7 +533,7 @@ mod tests {
     fn script_task(
         steps: Vec<PreprocessStep>,
         frames: BTreeMap<u64, BTreeMap<u8, Vec<i16>>>,
-        trace: bool,
+        trace_time: Option<u64>,
     ) -> WorkerRequest {
         WorkerRequest {
             id: 7,
@@ -569,13 +541,19 @@ mod tests {
                 steps,
                 frames,
                 point: None,
-                trace,
+                trace_time,
             }),
         }
     }
 
+    fn dispatch_in_worker(request: WorkerRequest) -> WorkerReply {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _guard = SCRIPT_TEST_LOCK.blocking_lock();
+        dispatch(request)
+    }
+
     fn dispatch_script_task(request: WorkerRequest) -> ScriptReply {
-        let reply = dispatch(request);
+        let reply = dispatch_in_worker(request);
         assert_eq!(reply.id, 7, "reply id mirrors the request id");
         let Ok(WorkerResult::Script(script_reply)) = reply.result else {
             panic!("script task must produce Script reply");
@@ -592,7 +570,7 @@ mod tests {
                 source: "return function(frame) frame[1].samples[1] = 42 end".into(),
             }],
             BTreeMap::from([(0, BTreeMap::from([(1, vec![0i16, 1, 2, 3])]))]),
-            false,
+            None,
         );
 
         let reply = dispatch_script_task(request);
@@ -610,7 +588,7 @@ mod tests {
                 source: "return function(frame) host.lpf(frame[1]) end".into(),
             }],
             BTreeMap::from([(0, BTreeMap::from([(0, vec![0i16, 1, 2, 3])]))]),
-            false,
+            None,
         );
 
         let reply = dispatch_script_task(request);
@@ -620,7 +598,39 @@ mod tests {
         assert!(text.contains("preprocess script:"), "{text}");
     }
 
-    /// След — один кадр: `trace: true` возвращает его рядом с обработанным кадром.
+    #[test]
+    fn worker_trace_sees_the_applied_static_params() {
+        use numass_processing::types::nanoseconds;
+        let mut request = script_task(
+            vec![PreprocessStep::Script {
+                source: r#"
+                return function(frame, trace)
+                    if static_params and static_params.hv == 14000 then
+                        host.log(trace, { message = 'point hv' })
+                    else
+                        host.log(trace, { message = 'missing' })
+                    end
+                end"#
+                    .into(),
+            }],
+            BTreeMap::from([(5, BTreeMap::from([(0, vec![1, 2])]))]),
+            Some(5),
+        );
+        let WorkerTask::Script(task) = &mut request.task;
+        task.point = Some(StaticPointParams {
+            hv: 14000.0,
+            start_time: Default::default(),
+            acquisition_time: nanoseconds(1e9),
+            frame_len: nanoseconds(16.0),
+            bad_blocks: Default::default(),
+        });
+        let bytes = rmp_serde::to_vec(&request).unwrap();
+        let reply = dispatch_script_task(rmp_serde::from_slice(&bytes).unwrap());
+        reply.result.unwrap();
+        assert_eq!(reply.trace.unwrap().stdout.unwrap()[0].message, "point hv");
+    }
+
+    /// След одного кадра не должен возвращать в UI заново обработанные отсчёты.
     #[test]
     fn dispatch_trace_returns_one_frame() {
         let request = script_task(
@@ -629,11 +639,11 @@ mod tests {
                     .into(),
             }],
             BTreeMap::from([(5, BTreeMap::from([(0, vec![1i16, 2])]))]),
-            true,
+            Some(5),
         );
 
         let reply = dispatch_script_task(request);
-        assert!(reply.result.is_ok());
+        assert!(reply.result.unwrap().is_empty());
         let trace = reply.trace.expect("trace of the open frame");
         assert_eq!(trace.stdout.unwrap()[0].message, "open");
     }
@@ -647,10 +657,10 @@ mod tests {
                 source: include_str!("../../numass-processing/src/script/luau/average.luau").into(),
             }],
             BTreeMap::from([(0, BTreeMap::from([(0, vec![100i16; 40])]))]),
-            true,
+            Some(0),
         );
 
-        let reply = dispatch(request);
+        let reply = dispatch_in_worker(request);
         let bytes = rmp_serde::to_vec_named(&reply).expect("reply serializes");
         let decoded: WorkerReply = rmp_serde::from_slice(&bytes).expect("reply decodes");
         assert_eq!(decoded.id, 7);
@@ -660,20 +670,57 @@ mod tests {
         assert_eq!(script_reply.trace.unwrap().hlines.unwrap()[0].y, 100.0);
     }
 
-    /// Несколько кадров в один след не пишутся: это ошибка вызывающего.
     #[test]
-    fn dispatch_trace_rejects_several_frames() {
+    fn worker_replays_whole_point_for_only_the_requested_timestamp() {
+        use numass_processing::preprocess::Baseline;
+        let frame = |value| BTreeMap::from([(0, vec![value; 3])]);
+        let request = script_task(
+            vec![
+                PreprocessStep::Baseline(Baseline::Point {
+                    min: 2.0,
+                    max: 120.0,
+                    step: 0.5,
+                }),
+                PreprocessStep::Script {
+                    source: r#"
+                    local calls = 0
+                    return function(frame, trace)
+                        calls += 1
+                        if trace then
+                            if calls == 2 and frame[0].samples[1] == 9.75 then
+                                host.log(trace, {message = 'second'})
+                            else
+                                host.log(trace, {message = 'wrong'})
+                            end
+                        end
+                    end"#
+                        .into(),
+                },
+            ],
+            BTreeMap::from([(2, frame(10)), (5, frame(20)), (8, frame(10))]),
+            Some(5),
+        );
+        let bytes = rmp_serde::to_vec(&request).unwrap();
+        let reply = dispatch_script_task(rmp_serde::from_slice(&bytes).unwrap());
+        assert!(reply.result.unwrap().is_empty());
+        let logs = reply.trace.unwrap().stdout.unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].message, "second");
+    }
+
+    #[test]
+    fn dispatch_trace_rejects_missing_timestamp() {
         let frame = BTreeMap::from([(0, vec![1i16])]);
         let request = script_task(
             vec![],
             BTreeMap::from([(0, frame.clone()), (1, frame)]),
-            true,
+            Some(4),
         );
 
         let reply = dispatch_script_task(request);
         let Err(text) = reply.result else {
-            panic!("several frames must not share one trace")
+            panic!("missing timestamp must not trace another frame")
         };
-        assert!(text.contains("more than one frame"), "{text}");
+        assert!(text.contains("no frame at 4 ns"), "{text}");
     }
 }

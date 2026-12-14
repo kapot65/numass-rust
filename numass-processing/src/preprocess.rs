@@ -384,11 +384,38 @@ pub fn apply_waveforms_borrowed(
     steps: &[PreprocessStep],
     point: Option<&StaticPointParams>,
 ) -> Result<ProcessedPoint, NumassError> {
+    apply_borrowed(waveforms, steps, point, None)
+}
+
+/// Replay the entire applied point, giving only `time` a script trace.
+/// The scratch samples are discarded: a script may change its behavior when traced.
+pub fn trace_waveforms_borrowed(
+    waveforms: &NumassWaveformsFast<'_>,
+    steps: &[PreprocessStep],
+    point: Option<&StaticPointParams>,
+    time: u64,
+) -> Result<DebugTrace, NumassError> {
+    // Both maps iterate in timestamp order. Steps may remove channels, never frames.
+    let index = waveforms
+        .keys()
+        .position(|&key| key == time)
+        .ok_or_else(|| NumassError::data(format!("trace: no frame at {time} ns")))?;
+    let mut trace = DebugTrace::default();
+    apply_borrowed(waveforms, steps, point, Some((index, &mut trace)))?;
+    Ok(trace)
+}
+
+fn apply_borrowed(
+    waveforms: &NumassWaveformsFast<'_>,
+    steps: &[PreprocessStep],
+    point: Option<&StaticPointParams>,
+    trace: Option<(usize, &mut DebugTrace)>,
+) -> Result<ProcessedPoint, NumassError> {
     let mut buffers = waveforms
         .iter()
         .map(|(time, frame)| (*time, materialize(frame)))
         .collect::<ProcessedPoint>();
-    apply_steps(&mut buffers, steps, point, None)?;
+    apply_steps(&mut buffers, steps, point, trace)?;
     Ok(buffers)
 }
 
@@ -462,13 +489,9 @@ pub fn apply_waveforms_owned(
                         index
                     }
                 };
-                buffers.frame_mut(slot).insert(
-                    id,
-                    ChannelSamples {
-                        samples,
-                        delay: 0,
-                    },
-                );
+                buffers
+                    .frame_mut(slot)
+                    .insert(id, ChannelSamples { samples, delay: 0 });
             }
         }
     }
@@ -485,15 +508,15 @@ pub fn apply_waveforms_owned(
 /// скрипт видит `point == nil`.
 ///
 /// `trace` — след скрипта этого кадра (`None` — тот же проход без записи
-/// геометрии). Несколько кадров в один [`DebugTrace`] не пишутся: для точки —
-/// [`apply_waveforms_owned`].
+/// геометрии). Для следа в контексте всей точки используйте
+/// [`trace_waveforms_borrowed`].
 pub fn apply_frame(
     frame: &NumassFrameFast<'_>,
     steps: &[PreprocessStep],
     trace: Option<&mut DebugTrace>,
 ) -> Result<ProcessedFrame, NumassError> {
     let mut buffers = ProcessedPoint::from([(0u64, materialize(frame))]);
-    apply_steps(&mut buffers, steps, None, trace)?;
+    apply_steps(&mut buffers, steps, None, trace.map(|trace| (0, trace)))?;
     Ok(buffers.remove(&0).expect("single frame buffer"))
 }
 
@@ -516,12 +539,12 @@ fn apply_steps(
     buffers: &mut ProcessedPoint,
     steps: &[PreprocessStep],
     point: Option<&StaticPointParams>,
-    mut trace: Option<&mut DebugTrace>,
+    mut trace: Option<(usize, &mut DebugTrace)>,
 ) -> Result<(), NumassError> {
     // Первый проваленный шаг останавливает цепочку: дальнейшие шаги
     // и кадры не тратятся.
     for step in steps {
-        apply_step(buffers, step, point, trace.as_deref_mut())?;
+        apply_step(buffers, step, point, trace.as_mut())?;
     }
     Ok(())
 }
@@ -530,7 +553,7 @@ fn apply_step(
     buffers: &mut ProcessedPoint,
     step: &PreprocessStep,
     point: Option<&StaticPointParams>,
-    trace: Option<&mut DebugTrace>,
+    trace: Option<&mut (usize, &mut DebugTrace)>,
 ) -> Result<(), NumassError> {
     match step {
         PreprocessStep::Fir {
@@ -610,13 +633,36 @@ fn apply_step(
         // не требуется. Скрипт видит кадр через буфер `f32`: VM расширяет канал
         // по одному и записывает результат обратно в `f16`.
         PreprocessStep::Script { source } => {
+            let gated;
+            let source = if let Some((index, _)) = trace.as_deref()
+                && buffers.len() > 1
+            {
+                gated = selected_trace_script(source, *index);
+                &gated
+            } else {
+                source
+            };
             let runtime = ScriptRuntime::compile(source, &PreprocessHost)?;
-            // След ведёт только однокадровый прогон (открытый кадр графика).
-            // Пакетный прогон передаёт nil: второй аргумент скрипта ничего не пишет.
-            runtime.apply(buffers, point, trace)?;
+            runtime.apply(buffers, point, trace.map(|(_, trace)| &mut **trace))?;
             Ok(())
         }
     }
+}
+
+/// `ScriptRuntime::apply` shares one trace across the call and rebuilds the
+/// `static_params` table on every call. Gate only the callback's second argument
+/// so that the entire step, including its closure and globals, runs in one call.
+/// The original chunk runs once, before the gate's locals enter scope.
+fn selected_trace_script(source: &str, index: usize) -> String {
+    format!(
+        r#"local step = (function(...) {source}
+end)()
+local index = -1
+return function(frame, trace)
+    index += 1
+    return step(frame, if index == {index} then trace else nil)
+end"#
+    )
 }
 
 /// Складывает вейвформы всех каналов кадра в одну, бин за бин.
@@ -1428,6 +1474,65 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].y, 100.0);
         assert_eq!(lines[0].channel, Some(0));
+    }
+
+    #[test]
+    fn selected_trace_keeps_the_same_metadata_table_across_frames() {
+        let params =
+            StaticPointParams::from_prepared_point(Some(acquire_meta()), &point_with_frames())
+                .unwrap();
+        let frame = BTreeMap::from([(0, &[1i16][..])]);
+        let waveforms = BTreeMap::from([(10, frame.clone()), (20, frame)]);
+        let steps = [PreprocessStep::Script {
+            source: r#"
+            local first
+            return function(frame, trace)
+                first = first or static_params
+                assert(first == static_params, 'changed metadata table')
+                host.log(trace, {message = 'same point'})
+            end"#
+                .into(),
+        }];
+        apply_waveforms_borrowed(&waveforms, &steps, Some(&params)).unwrap();
+        let trace = trace_waveforms_borrowed(&waveforms, &steps, Some(&params), 20).unwrap();
+        assert_eq!(trace.stdout.unwrap()[0].message, "same point");
+    }
+
+    #[test]
+    fn selected_trace_uses_point_baseline_and_prior_script_state() {
+        let waveforms = BTreeMap::from([
+            (10, BTreeMap::from([(0, &[10i16, 10, 10][..])])),
+            (20, BTreeMap::from([(0, &[20i16, 20, 20][..])])),
+            (30, BTreeMap::from([(0, &[20i16, 20, 20][..])])),
+            (40, BTreeMap::from([(0, &[10i16, 10, 10, 10][..])])),
+        ]);
+        let steps = [
+            PreprocessStep::Baseline(Baseline::Point {
+                min: 2.0,
+                max: 120.0,
+                step: 0.5,
+            }),
+            PreprocessStep::Script {
+                source: r#"
+                local previous = 0
+                return function(frame, trace)
+                    local value = frame[0].samples[1]
+                    if trace then
+                        if previous == -0.25 and value == 9.75 then
+                            host.log(trace, {message = 'point context'})
+                        else
+                            host.log(trace, {message = 'wrong context'})
+                        end
+                    end
+                    previous = value
+                end"#
+                    .into(),
+            },
+        ];
+        let trace = trace_waveforms_borrowed(&waveforms, &steps, None, 20).unwrap();
+        let logs = trace.stdout.unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].message, "point context");
     }
 
     #[test]

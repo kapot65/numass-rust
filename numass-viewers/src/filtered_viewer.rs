@@ -1,23 +1,21 @@
-use std::{mem, ops::Range, path::PathBuf, sync::Arc};
+mod preview;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests;
 
 use egui::mutex::Mutex;
-
 use numass_processing::{
     debug_egui::draw_egui,
-    debug_trace::{DebugTrace, trace_processed_frame, trace_raw_frame},
-    numass::protos::rsb_event,
-    postprocess::{PostProcessParams, post_process_frame},
-    prepare::prepare_point,
-    preprocess::{
-        PreprocessParams, PreprocessStep, ProcessedFrame, ProcessedPoint, apply_frame,
-        extract_waveforms, frame_at,
-    },
-    process::{ProcessParams, convert_to_kev, detect_frame, extract_frame},
-    storage::{load_meta, load_point},
-    types::{FrameEvent, NumassFrameFast, NumassWaveformsFast, nanoseconds},
+    debug_trace::DebugTrace,
+    error::NumassError,
+    postprocess::PostProcessParams,
+    preprocess::{PreprocessParams, PreprocessStep, extract_waveforms, frame_at},
+    process::ProcessParams,
+    types::nanoseconds,
     utils::{format_time, waveform_hover_label},
     widgets::{HISTOGRAM_MAX, HISTOGRAM_MIN, UserInput},
 };
+use preview::Preview;
+use std::{ops::Range, path::PathBuf, sync::Arc};
 
 use crate::legend::LegendHidden;
 
@@ -25,71 +23,33 @@ use crate::legend::LegendHidden;
 use tokio::spawn;
 
 #[cfg(target_arch = "wasm32")]
-use wasm_bindgen::prelude::*;
-#[cfg(target_arch = "wasm32")]
 use wasm_bindgen_futures::spawn_local as spawn;
 
-#[cfg(target_arch = "wasm32")]
-#[wasm_bindgen]
-extern "C" {
-    fn download(filename: &str, text: &str);
-}
+type Reply<T> = Arc<Mutex<Option<Result<T, NumassError>>>>;
 
 pub struct FilteredViewer {
+    filepath: PathBuf,
     preprocess_params: PreprocessParams,
     process: ProcessParams,
     postprocess: PostProcessParams,
     range: Range<f32>,
-    /// Точка принадлежит вьюеру: вейформы заимствуются из неё на время
-    /// операций (вместо утечки через `Box::leak`). Аc — чтобы задача
-    /// репроцесса (wasm: это worker, выполняющий Lua) читала точку без копии.
-    point: Arc<rsb_event::Point>,
-    /// Результат предобработки; пишется задачей репроцесса, читается ui.
-    processed: Arc<Mutex<ProcessedPoint>>,
-    /// Скрытые в легенде записи: переживают смену кадра, даже если канала
-    /// в новом кадре нет.
+    preview: Option<Preview>,
+    pending: Option<Reply<Preview>>,
+    error: Option<String>,
     legend_hidden: LegendHidden,
-    /// Времена кадров с событиями в `range` (триггеры): стрелки листают по ним.
-    indexes: Arc<Mutex<Option<Vec<u64>>>>,
-    /// Все времена кадров точки, отсортированы: отображаемый список в режиме
-    /// «все кадры». Стрелки при этом всё равно прыгают по `indexes`.
-    all_frames: Vec<u64>,
-    /// Режим отрисовки всех кадров, а не только кадров с событиями.
-    /// Выключен по умолчанию, чтобы не менять привычный UX.
     show_all_frames: bool,
     current: usize,
-    /// Ошибка пайплайна (скрипт/данные): рисуется банером вместо графика,
-    /// снимается успешным reapply.
-    error: Arc<Mutex<Option<String>>>,
-    /// Пока идёт reapply, повторные клики по кнопке игнорируются.
-    reapply_triggers_running: Arc<Mutex<bool>>,
-    /// Строки stdout следа, уже отданные в консоль.
     trace_console: TraceConsole,
-    /// След открытого кадра. Хранится один: смена кадра или шагов сбрасывает его.
-    /// Пока воркер считает кадр, график — индикатор загрузки.
-    /// Натив считает кадр сразу, слот ему не нужен.
-    #[cfg(target_arch = "wasm32")]
-    open: Arc<Mutex<OpenSlot>>,
-}
-
-/// Прогон одного открытого кадра со следом скрипта. Только wasm: там скрипт
-/// считается в воркере, и ответ приходит позже отрисовки.
-#[cfg(target_arch = "wasm32")]
-struct OpenSlot {
-    /// Время кадра и шаги, для которых запущен или уже готов прогон.
-    key: Option<(u64, Vec<PreprocessStep>)>,
-    /// Растёт при каждом новом запросе: ответ на старый запрос отбрасывается.
-    generation: u64,
-    pending: bool,
-    ready: Option<Result<(ProcessedFrame, DebugTrace), String>>,
+    // One explicitly requested replay and one plotted frame, never a history of traces.
+    open: Option<(u64, Reply<DebugTrace>)>,
+    cached_plot: Option<(u64, PlotOf)>,
 }
 
 /// Вывод строк [`DebugTrace::stdout`] в консоль процесса: натив — stdout,
 /// wasm — консоль браузера.
 ///
-/// След открытого кадра пересобирается на каждый кадр отрисовки, поэтому
-/// строки печатаются один раз при смене кадра или шагов: иначе сообщение
-/// скрипта уходило бы в консоль на каждый repaint.
+/// При возврате к кадру график пересобирается из сохранённого следа.
+/// Его строки печатаются один раз на явный запрос.
 struct TraceConsole {
     /// Кадр и шаги, для которых строки уже напечатаны.
     printed_for: Mutex<Option<(u64, Vec<PreprocessStep>)>>,
@@ -132,47 +92,7 @@ impl TraceConsole {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
-impl Default for OpenSlot {
-    fn default() -> Self {
-        Self {
-            key: None,
-            generation: 0,
-            pending: false,
-            ready: None,
-        }
-    }
-}
-
 impl FilteredViewer {
-    /// Вьюер с банером ошибки и пустыми данными: загрузка или подготовка точки не удались.
-    fn with_error(
-        preprocess_params: PreprocessParams,
-        process: ProcessParams,
-        postprocess: PostProcessParams,
-        range: Range<f32>,
-        error: String,
-    ) -> Self {
-        Self {
-            preprocess_params,
-            process,
-            postprocess,
-            range,
-            point: Arc::new(rsb_event::Point::default()),
-            processed: Arc::new(Mutex::new(ProcessedPoint::default())),
-            legend_hidden: raw_channels_hidden(),
-            indexes: Arc::new(Mutex::new(None)),
-            all_frames: Vec::new(),
-            show_all_frames: false,
-            current: 0,
-            error: Arc::new(Mutex::new(Some(error))),
-            reapply_triggers_running: Arc::new(Mutex::new(false)),
-            trace_console: TraceConsole::default(),
-            #[cfg(target_arch = "wasm32")]
-            open: Arc::new(Mutex::new(OpenSlot::default())),
-        }
-    }
-
     pub async fn init_with_point(
         filepath: PathBuf,
         preprocess_params: PreprocessParams,
@@ -180,364 +100,177 @@ impl FilteredViewer {
         postprocess: PostProcessParams,
         range: Range<f32>,
     ) -> Self {
-        // Битый файл — не паника: вьюер открывается с банером ошибки.
-        let point = match load_point(&filepath).await {
-            Ok(point) => point,
-            Err(err) => {
-                return Self::with_error(
-                    preprocess_params,
-                    process,
-                    postprocess,
-                    range,
-                    err.to_string(),
-                );
-            }
-        };
-
-        // Ремонт таймстампов — до waveform extraction; метаданные нужны
-        // для acquisition time, без них режим явно выключается в UI.
-        let meta = match load_meta(&filepath).await {
-            Ok(meta) => meta,
-            Err(err) => {
-                return Self::with_error(
-                    preprocess_params,
-                    process,
-                    postprocess,
-                    range,
-                    err.to_string(),
-                );
-            }
-        };
-        let point = match prepare_point(meta.as_ref(), point, preprocess_params.timestamps) {
-            Ok(prepared) => Arc::new(prepared.point),
-            Err(err) => {
-                return Self::with_error(
-                    preprocess_params,
-                    process,
-                    postprocess,
-                    range,
-                    err.to_string(),
-                );
-            }
-        };
-
-        let all_frames: Vec<u64> = extract_waveforms(&point).keys().copied().collect();
-
-        let viewer = Self {
+        let result = Preview::load(
+            &filepath,
+            None,
+            preprocess_params.clone(),
+            process.clone(),
+            postprocess.clone(),
+            range.clone(),
+        )
+        .await;
+        let mut viewer = Self {
+            filepath,
             preprocess_params,
             process,
             postprocess,
             range,
-            point,
-            processed: Arc::new(Mutex::new(ProcessedPoint::default())),
+            preview: None,
+            pending: None,
+            error: None,
             legend_hidden: raw_channels_hidden(),
-            indexes: Arc::new(Mutex::new(None)),
-            all_frames,
             show_all_frames: false,
             current: 0,
-            error: Arc::new(Mutex::new(None)),
-            reapply_triggers_running: Arc::new(Mutex::new(false)),
             trace_console: TraceConsole::default(),
-            #[cfg(target_arch = "wasm32")]
-            open: Arc::new(Mutex::new(OpenSlot::default())),
+            open: None,
+            cached_plot: None,
         };
-
-        // Первый прогон здесь и синхронизован await'ом: вьюер появится после
-        // полной загрузки, одинаково на обеих платформах.
-        FilteredViewer::reapply_triggers_task(
-            Arc::clone(&viewer.point),
-            viewer.preprocess_params.steps.clone(),
-            viewer.process.clone(),
-            viewer.postprocess.clone(),
-            viewer.range.clone(),
-            Arc::clone(&viewer.processed),
-            Arc::clone(&viewer.indexes),
-            Arc::clone(&viewer.error),
-            Arc::clone(&viewer.reapply_triggers_running),
-            None,
-        )
-        .await;
-
+        viewer.install(result);
         viewer
     }
 
-    /// Кнопка reapply triggers: перезапуск пайплайна в фоне.
-    fn reapply_triggers(&mut self, ctx: eframe::egui::Context) {
-        {
-            let mut running = self.reapply_triggers_running.lock();
-            if *running {
-                return;
-            }
-            *running = true;
-        }
-
-        spawn(Self::reapply_triggers_task(
-            Arc::clone(&self.point),
-            self.preprocess_params.steps.clone(),
-            self.process.clone(),
-            self.postprocess.clone(),
-            self.range.clone(),
-            Arc::clone(&self.processed),
-            Arc::clone(&self.indexes),
-            Arc::clone(&self.error),
-            Arc::clone(&self.reapply_triggers_running),
-            Some(ctx),
-        ));
+    fn install(&mut self, result: Result<Preview, NumassError>) {
+        self.pending = None;
+        self.error = result.as_ref().err().map(ToString::to_string);
+        self.preview = result.ok();
+        self.current = self
+            .current
+            .min(self.displayed_frames().len().saturating_sub(1));
     }
 
-    /// Прогон пайплайна на переданных параметрах со записью в state вьюера.
-    ///
-    /// Одинаковый на обеих платформах: разница только в том, где исполняет
-    /// скриптовый шаг `worker::apply_waveforms_borrowed` (native — локально,
-    /// wasm — отдельный worker-модуль, Lua-throw не убивает интерфейс).
-    #[allow(clippy::too_many_arguments)]
-    async fn reapply_triggers_task(
-        point: Arc<rsb_event::Point>,
-        steps: Vec<PreprocessStep>,
-        process: ProcessParams,
-        postprocess: PostProcessParams,
-        range: Range<f32>,
-        processed_slot: Arc<Mutex<ProcessedPoint>>,
-        indexes_slot: Arc<Mutex<Option<Vec<u64>>>>,
-        error_slot: Arc<Mutex<Option<String>>>,
-        running_slot: Arc<Mutex<bool>>,
-        repaint: Option<eframe::egui::Context>,
-    ) {
-        // Старая копия уходит до нового просчёта. Иначе на wasm пик
-        // (старый ProcessedPoint + новый) навсегда растит кучу: memory.grow
-        // страницы не отдаёт. Индекс сбрасывается вместе с ней, чтобы ui
-        // не рисовал кадр по ключу, которого уже нет.
-        drop(mem::take(&mut *processed_slot.lock()));
-        *indexes_slot.lock() = None;
-
-        let waveforms = extract_waveforms(&point);
-
-        let (processed, indexes, error) =
-            match crate::worker::apply_waveforms_borrowed(&waveforms, &steps, None).await {
-                Ok(processed) => {
-                    match Self::matching_frames(
-                        &processed,
-                        &process,
-                        &postprocess,
-                        &range,
-                        &waveforms,
-                    ) {
-                        Ok(indexes) => (processed, Some(indexes), None),
-                        Err(err) => (processed, None, Some(err)),
-                    }
-                }
-                Err(err) => (ProcessedPoint::default(), None, Some(err.to_string())),
-            };
-
-        *processed_slot.lock() = processed;
-        *indexes_slot.lock() = indexes;
-        *error_slot.lock() = error;
-        *running_slot.lock() = false;
-
-        if let Some(ctx) = repaint {
-            ctx.request_repaint();
-        }
-    }
-
-    /// Времена кадров, в которых есть хотя бы одно событие с амплитудой в `range`.
-    fn matching_frames(
-        processed: &ProcessedPoint,
-        process: &ProcessParams,
-        postprocess: &PostProcessParams,
-        range: &Range<f32>,
-        waveforms: &NumassWaveformsFast<'_>,
-    ) -> Result<Vec<u64>, String> {
-        let mut indexes = vec![];
-
-        for (time, frame) in waveforms {
-            let detection = detect_frame(frame, process.algorithm.reset_detection());
-            let events = extract_frame(&processed[time], &detection, &process.algorithm, None)
-                .and_then(|events| post_process_frame(events, postprocess, None))
-                .map_err(|err| err.to_string())?;
-
-            for (_, event) in events {
-                if let FrameEvent::Event {
-                    channel, amplitude, ..
-                } = event
-                {
-                    let amplitude = if process.convert_to_kev {
-                        convert_to_kev(amplitude, channel, &process.algorithm)
-                            .map_err(|err| err.to_string())?
-                    } else {
-                        amplitude
-                    };
-                    if range.contains(&amplitude) {
-                        indexes.push(*time);
-                        break;
-                    }
-                }
-            }
-        }
-
-        Ok(indexes)
-    }
-
-    /// Сырые вейвформы каналов кадра с данным временем (без копирования).
-    fn frame_at(&self, time: u64) -> NumassFrameFast<'_> {
-        frame_at(&self.point, time).unwrap_or_default()
-    }
-
-    /// Открытый кадр со следом скрипта.
-    ///
-    /// `Ok(None)` — воркер ещё считает, график заменяется индикатором загрузки.
-    /// Натив считает кадр сразу: индикатора нет. wasm без скриптового шага тоже
-    /// считает сразу — Lua-throw там нечему случиться.
-    fn open_frame(
-        &self,
-        time: u64,
-        ctx: &eframe::egui::Context,
-    ) -> Result<Option<(ProcessedFrame, DebugTrace)>, String> {
-        let steps = self.preprocess_params.steps.clone();
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let _ = ctx;
-            let frame = self.frame_at(time);
-            let mut trace = DebugTrace::default();
-            let processed =
-                apply_frame(&frame, &steps, Some(&mut trace)).map_err(|err| err.to_string())?;
-            Ok(Some((processed, trace)))
-        }
-
-        #[cfg(target_arch = "wasm32")]
-        {
-            if !steps
-                .iter()
-                .any(|step| matches!(step, PreprocessStep::Script { .. }))
-            {
-                let frame = self.frame_at(time);
-                let processed = apply_frame(&frame, &steps, None).map_err(|err| err.to_string())?;
-                return Ok(Some((processed, DebugTrace::default())));
-            }
-            let mut slot = self.open.lock();
-            if slot.key.as_ref() == Some(&(time, steps.clone())) {
-                if let Some(ready) = slot.ready.clone() {
-                    return ready.map(Some);
-                }
-                // Ответ на прошлый кадр пришёл после смены: запрос повторяется.
-                if slot.pending {
-                    return Ok(None);
-                }
-            }
-            slot.generation += 1;
-            let generation = slot.generation;
-            slot.key = Some((time, steps.clone()));
-            slot.ready = None;
-            slot.pending = true;
-            drop(slot);
-
-            let frame = self
-                .frame_at(time)
-                .into_iter()
-                .map(|(channel, samples)| (channel, samples.to_vec()))
-                .collect();
-            let open = Arc::clone(&self.open);
-            let ctx = ctx.clone();
-            spawn(async move {
-                let reply = crate::worker::apply_open_frame(&frame, &steps).await;
-                let mut slot = open.lock();
-                slot.pending = false;
-                // Кадр сменился, пока считали: этот ответ уже не нужен.
-                if slot.generation == generation {
-                    slot.ready = Some(reply.map_err(|err| err.to_string()));
-                    ctx.request_repaint();
-                }
-            });
-            Ok(None)
-        }
-    }
-
-    /// Что показать вместо графика открытого кадра.
-    fn plot_of(&self, time: u64, ui: &mut eframe::egui::Ui) -> PlotOf {
-        // След открытого кадра. Loading — воркер считает. Ошибка живёт один
-        // кадр и рисуется на месте графика, не баннером над слайдером.
-        let open = match self.open_frame(time, ui.ctx()) {
-            Ok(open) => open,
-            Err(err) => return PlotOf::Message(err),
-        };
-        let Some((processed, mut trace)) = open else {
-            return PlotOf::Loading;
-        };
-        let traced = self.trace_open_frame(time, &processed, &mut trace);
-        // Строки следа печатаются и при ошибке пайплайна: скрипт уже отработал,
-        // и его сообщения — часть диагностики.
-        self.trace_console
-            .flush(time, &self.preprocess_params.steps, &trace);
-        if let Err(err) = traced {
-            return PlotOf::Message(err);
-        }
-        PlotOf::Ready(trace)
-    }
-
-    /// Собирает след открытого кадра. Ошибка — текст на месте графика,
-    /// не баннер: при ошибке рисовать нечего, а после исправления текст уходит сам.
-    fn trace_open_frame(
-        &self,
-        time: u64,
-        processed: &ProcessedFrame,
-        trace: &mut DebugTrace,
-    ) -> Result<(), String> {
-        let frame = self.frame_at(time);
-
-        trace_raw_frame(&frame, trace);
-        trace_processed_frame(processed, trace);
-
-        let detection = detect_frame(&frame, self.process.algorithm.reset_detection());
-        let mut events = extract_frame(processed, &detection, &self.process.algorithm, Some(trace))
-            .and_then(|events| post_process_frame(events, &self.postprocess, Some(trace)))
-            .map_err(|err| err.to_string())?;
-
-        if self.process.convert_to_kev {
-            for (_, event) in &mut events {
-                if let FrameEvent::Event {
-                    channel: ch_id,
-                    amplitude,
-                    ..
-                } = event
-                {
-                    *amplitude = convert_to_kev(*amplitude, *ch_id, &self.process.algorithm)
-                        .map_err(|err| err.to_string())?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Отображаемый список кадров: все кадры в режиме «все кадры»,
-    /// иначе только кадры с событиями (триггеры).
-    fn displayed_frames(&self) -> Vec<u64> {
-        if self.show_all_frames {
-            self.all_frames.clone()
-        } else {
-            self.indexes.lock().clone().unwrap_or_default()
-        }
-    }
-
-    /// Позицию `current` переставляет на следующий (вперёд) или предыдущий
-    /// (назад) кадр с событием относительно текущего отображаемого кадра.
-    /// В режиме «все кадры» слайдер ходит по всем кадрам, а стрелки —
-    /// только по триггерам.
-    fn step_to_triggers(&mut self, forward: bool) {
-        let indexes = match self.indexes.lock().as_ref() {
-            Some(indexes) if !indexes.is_empty() => indexes.clone(),
-            _ => return,
-        };
-        let displayed = self.displayed_frames();
-        if displayed.is_empty() || self.current >= displayed.len() {
+    fn reapply_triggers(&mut self, ctx: egui::Context) {
+        if self.pending.is_some() || self.tracing() {
             return;
         }
-        let time = displayed[self.current];
+        // Release processed buffers and traces before allocating their replacements.
+        let source = self.preview.take().map(|preview| preview.source);
+        self.open = None;
+        self.cached_plot = None;
+        self.trace_console = TraceConsole::default();
+        self.error = None;
+        let reply = Reply::default();
+        self.pending = Some(Arc::clone(&reply));
+        let path = self.filepath.clone();
+        let preprocess = self.preprocess_params.clone();
+        let process = self.process.clone();
+        let postprocess = self.postprocess.clone();
+        let range = self.range.clone();
+        spawn(async move {
+            let result =
+                Preview::load(&path, source, preprocess, process, postprocess, range).await;
+            *reply.lock() = Some(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn tracing(&self) -> bool {
+        self.open
+            .as_ref()
+            .is_some_and(|(_, reply)| reply.lock().is_none())
+    }
+
+    fn trace_target(&self) -> Option<u64> {
+        let preview = self.preview.as_ref()?;
+        if !preview
+            .preprocess
+            .steps
+            .iter()
+            .any(|s| matches!(s, PreprocessStep::Script { .. }))
+        {
+            return None;
+        }
+        self.displayed_frames().get(self.current).copied()
+    }
+
+    fn request_trace(&mut self, ctx: egui::Context) {
+        if self.tracing() {
+            return;
+        }
+        let (Some(time), Some(preview)) = (self.trace_target(), &self.preview) else {
+            return;
+        };
+        let point = Arc::clone(&preview.source.point);
+        let params = preview.source.params.clone();
+        let steps = preview.preprocess.steps.clone();
+        let reply = Reply::default();
+        self.open = Some((time, Arc::clone(&reply)));
+        self.cached_plot = None;
+        self.trace_console = TraceConsole::default();
+        spawn(async move {
+            let result = crate::worker::trace_waveforms_borrowed(
+                &extract_waveforms(&point),
+                &steps,
+                &params,
+                time,
+            )
+            .await;
+            *reply.lock() = Some(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn plot_of(&mut self, time: u64) -> PlotOf {
+        if let Some((key, plot)) = &self.cached_plot
+            && *key == time
+        {
+            return plot.clone();
+        }
+        let plot = self.build_plot(time);
+        if !matches!(plot, PlotOf::Loading) {
+            self.cached_plot = Some((time, plot.clone()));
+        }
+        plot
+    }
+
+    fn build_plot(&self, time: u64) -> PlotOf {
+        let Some(preview) = &self.preview else {
+            return PlotOf::Loading;
+        };
+        let mut trace = DebugTrace::default();
+        if let Some((key, reply)) = &self.open
+            && *key == time
+        {
+            match reply.lock().as_ref() {
+                None => return PlotOf::Loading,
+                Some(Err(err)) => return PlotOf::Message(err.to_string()),
+                Some(Ok(script)) => trace = script.clone(),
+            }
+            self.trace_console
+                .flush(time, &preview.preprocess.steps, &trace);
+        }
+        let Some(raw) = frame_at(&preview.source.point, time) else {
+            return PlotOf::Message(format!("Missing frame {time}"));
+        };
+        match preview.trace_frame(time, &raw, &mut trace) {
+            Ok(()) => PlotOf::Ready(Arc::new(trace)),
+            Err(err) => PlotOf::Message(err.to_string()),
+        }
+    }
+
+    fn displayed_frames(&self) -> &[u64] {
+        match &self.preview {
+            Some(preview) if self.show_all_frames => &preview.all_frames,
+            Some(preview) => &preview.triggers,
+            None => &[],
+        }
+    }
+
+    fn step_to_triggers(&mut self, forward: bool) {
+        let Some(preview) = &self.preview else {
+            return;
+        };
+        let displayed = self.displayed_frames();
+        let Some(&time) = displayed.get(self.current) else {
+            return;
+        };
+        let triggers = &preview.triggers;
         let target = if forward {
-            indexes.iter().copied().find(|&t| t > time)
+            triggers.get(triggers.partition_point(|&t| t <= time))
         } else {
-            indexes.iter().copied().rev().find(|&t| t < time)
+            triggers[..triggers.partition_point(|&t| t < time)].last()
         };
         if let Some(target) = target
-            && let Some(pos) = displayed.iter().position(|&t| t == target)
+            && let Ok(pos) = displayed.binary_search(target)
         {
             self.current = pos;
         }
@@ -561,13 +294,14 @@ fn raw_channels_hidden() -> LegendHidden {
 }
 
 /// Состояние области графика открытого кадра.
+#[derive(Clone)]
 enum PlotOf {
     /// Воркер ещё считает кадр.
     Loading,
-    /// Ошибка пайплайна. Живёт один кадр: следующий удачный проход её не рисует.
+    /// Ошибка отрисовки или явно запрошенной диагностики этого кадра.
     Message(String),
     /// След готов к отрисовке.
-    Ready(DebugTrace),
+    Ready(Arc<DebugTrace>),
 }
 
 /// Текст ошибки на месте графика. Моноширинный, как диагностика скрипта.
@@ -588,7 +322,10 @@ impl eframe::App for FilteredViewer {
         let ctx = ui.ctx().clone();
         crate::set_theme(&ctx);
 
-        let reapply_running = *self.reapply_triggers_running.lock();
+        if let Some(result) = self.pending.as_ref().and_then(|reply| reply.lock().take()) {
+            self.install(result);
+        }
+        let reapply_running = self.pending.is_some();
         let mut slider_resp: Option<egui::Response> = None;
 
         eframe::egui::Panel::left("parameters").show(ui, |ui| {
@@ -622,14 +359,23 @@ impl eframe::App for FilteredViewer {
             } else {
                 "reapply triggers"
             };
-            if ui.button(apply_label).clicked() {
+            let tracing = self.tracing();
+            if ui.add_enabled(!reapply_running && !tracing, egui::Button::new(apply_label)).clicked() {
                 self.reapply_triggers(ctx.clone());
+            }
+            if self.trace_target().is_some() || tracing {
+                let label = if tracing { "replaying point..." } else { "trace frame (replay point)" };
+                if ui.add_enabled(!tracing, egui::Button::new(label))
+                    .on_hover_text("Rerun applied preprocessing for the entire point. Keep script diagnostics only for this frame.")
+                    .clicked() {
+                    self.request_trace(ctx.clone());
+                }
             }
         });
 
         // Ошибка пайплайна — верхняя панель: видна и в «No data»,
         // и при рисовании графика.
-        if let Some(error) = self.error.lock().as_ref() {
+        if let Some(error) = self.error.as_ref() {
             eframe::egui::Panel::top("pipeline-error").show(ui, |ui| {
                 ui.label(
                     egui::RichText::new(error)
@@ -641,17 +387,11 @@ impl eframe::App for FilteredViewer {
         }
 
         // Отображаемый список кадров: все кадры или только с событиями.
-        // None у indexes — ещё не посчитано; показываем загрузку.
-        let frames_loading = self.indexes.lock().is_none();
-        let displayed = self.displayed_frames();
-        if self.current >= displayed.len() {
-            self.current = displayed.len().saturating_sub(1);
-        }
-
-        if frames_loading || displayed.is_empty() {
+        let len = self.displayed_frames().len();
+        if len == 0 {
             eframe::egui::CentralPanel::default().show(ui, |ui| {
                 ui.centered_and_justified(|ui| {
-                    if reapply_running {
+                    if self.pending.is_some() {
                         ui.spinner();
                     } else {
                         ui.label("No data to display");
@@ -670,7 +410,7 @@ impl eframe::App for FilteredViewer {
 
                     ui.style_mut().spacing.slider_width = width - 450.0;
 
-                    let len = displayed.len();
+                    self.current = self.current.min(len - 1);
                     slider_resp = Some(ui.add(
                         eframe::egui::Slider::new(&mut self.current, 0..=len - 1).step_by(1.0),
                     ));
@@ -681,17 +421,17 @@ impl eframe::App for FilteredViewer {
                         self.inc();
                     }
 
-                    ui.label(format_time(nanoseconds(displayed[self.current] as f64)));
+                    ui.label(format_time(nanoseconds(
+                        self.displayed_frames()[self.current] as f64,
+                    )));
                 })
             });
 
             eframe::egui::CentralPanel::default().show(ui, |ui| {
                 let plot_response = {
-                    let position = displayed[self.current];
-                    // След открытого кадра. None — воркер считает, график
-                    // заменяется индикатором загрузки. Ошибка живёт один кадр:
-                    // на его месте, не в баннере над слайдером.
-                    match self.plot_of(position, ui) {
+                    let position = self.displayed_frames()[self.current];
+
+                    match self.plot_of(position) {
                         PlotOf::Loading => {
                             ui.spinner();
                             None
@@ -732,103 +472,5 @@ impl eframe::App for FilteredViewer {
                 }
             });
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use numass_processing::preprocess::TimestampParams;
-
-    /// След открытого кадра пересобирается на каждый кадр отрисовки: строки
-    /// stdout печатаются один раз на кадр и шаги, а не на каждый repaint.
-    #[test]
-    fn trace_console_prints_once_per_frame_and_steps() {
-        let console = TraceConsole::default();
-        let steps = vec![PreprocessStep::Invert {}];
-        let mut trace = DebugTrace::default();
-        trace.log("overflow ch 2", Some("120".to_owned()));
-
-        let mut printed = Vec::new();
-
-        console.flush_to(5, &steps, &trace, |line| printed.push(line.to_owned()));
-        console.flush_to(5, &steps, &trace, |line| printed.push(line.to_owned()));
-        assert_eq!(printed, ["[120] overflow ch 2"]);
-
-        // Смена кадра печатает строки заново: они относятся к другому кадру.
-        console.flush_to(6, &steps, &trace, |line| printed.push(line.to_owned()));
-        assert_eq!(printed.len(), 2);
-
-        // Смена шагов — тоже новый прогон скрипта.
-        console.flush_to(6, &[], &trace, |line| printed.push(line.to_owned()));
-        assert_eq!(printed.len(), 3);
-    }
-
-    /// Конструктор вьюера без загрузки файла: только поля, нужные навигации.
-    fn viewer_for_navigation(all_frames: Vec<u64>, triggers: Vec<u64>) -> FilteredViewer {
-        FilteredViewer {
-            preprocess_params: PreprocessParams {
-                timestamps: TimestampParams::empty(),
-                steps: vec![],
-            },
-            process: ProcessParams::default(),
-            postprocess: PostProcessParams::default(),
-            range: 0.0..1.0,
-            point: Arc::new(rsb_event::Point::default()),
-            processed: Arc::new(Mutex::new(ProcessedPoint::default())),
-            legend_hidden: raw_channels_hidden(),
-            indexes: Arc::new(Mutex::new(Some(triggers))),
-            all_frames,
-            show_all_frames: true,
-            current: 0,
-            error: Arc::new(Mutex::new(None)),
-            reapply_triggers_running: Arc::new(Mutex::new(false)),
-            trace_console: TraceConsole::default(),
-            #[cfg(target_arch = "wasm32")]
-            open: Arc::new(Mutex::new(OpenSlot::default())),
-        }
-    }
-
-    /// В режиме «все кадры» слайдер показывает все кадры, а стрелки прыгают
-    /// только на кадры с событиями (триггеры).
-    #[test]
-    fn arrows_step_over_all_frames_to_next_trigger() {
-        // Триггеры: 20 и 50; все кадры: 10, 20, 30, 40, 50.
-        let mut viewer = viewer_for_navigation(vec![10, 20, 30, 40, 50], vec![20, 50]);
-
-        // На кадре 10 (без события) вперёд — прыжок на 20, а не на 30.
-        viewer.inc();
-        assert_eq!(viewer.displayed_frames()[viewer.current], 20);
-
-        // Со следующего триггера 20 вперёд — на 50.
-        viewer.inc();
-        assert_eq!(viewer.displayed_frames()[viewer.current], 50);
-
-        // Дальше триггеров нет: позиция не меняется.
-        viewer.inc();
-        assert_eq!(viewer.displayed_frames()[viewer.current], 50);
-
-        // Назад с 50 — на 20.
-        viewer.dec();
-        assert_eq!(viewer.displayed_frames()[viewer.current], 20);
-
-        // Назад с первого триггера — некуда: остаёмся.
-        viewer.dec();
-        viewer.dec();
-        assert_eq!(viewer.displayed_frames()[viewer.current], 20);
-    }
-
-    /// В обычном режиме (только триггеры) стрелки листают соседние триггеры.
-    #[test]
-    fn arrows_step_between_triggers_in_trigger_mode() {
-        let mut viewer = viewer_for_navigation(vec![10, 20, 30], vec![10, 30]);
-        viewer.show_all_frames = false;
-
-        viewer.inc();
-        assert_eq!(viewer.current, 1);
-        viewer.dec();
-        assert_eq!(viewer.current, 0);
-        viewer.dec();
-        assert_eq!(viewer.current, 0);
     }
 }
