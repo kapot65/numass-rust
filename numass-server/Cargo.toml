@@ -17,6 +17,7 @@ protobuf = "3.7.1"
 # native:
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 axum = "0.8"
+numass-viewer-api = { path = "../numass-viewer-api", features = ["server"] }
 
 tokio = { version = "1.21.2", features = ["full"] }
 dataforge = { workspace = true, features = ["tokio"] }

@@ -2,6 +2,7 @@ use numass_processing::{
     debug_trace::DebugTrace, error::NumassError, query::PointHistogramResult, storage::FSRepr,
     viewer::ViewerState,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use numass_viewer_core::load;
 use std::path::{Path, PathBuf};
 
@@ -52,7 +53,7 @@ impl Source {
         if let Some(remote) = self.remote {
             return webdav_list(remote, path).await;
         }
-        FSRepr::ls(path).await
+        numass_viewer_api::list(path).await
     }
 
     pub async fn histogram(
@@ -68,7 +69,7 @@ impl Source {
                     format!("{} is not a point (expected AcquirePoint)", path.display())
                 });
         }
-        load::histogram(path, settings).await
+        numass_viewer_api::histogram(path, settings).await
     }
 
     pub async fn sample_frame(
@@ -85,7 +86,7 @@ impl Source {
             )
             .await;
         }
-        load::sample_frame(path, settings).await
+        numass_viewer_api::sample_frame(path, settings).await
     }
 }
 

@@ -59,7 +59,7 @@ async fn main() {
         .hide_symlinks(true)
         .build_handler();
 
-    // build our application with a single route
+    let viewer_api = numass_viewer_api::router(args.directory.clone());
     // Ответы-ошибки handlers — HTTP-статус + текст: веб-вьювер читает текст и
     // показывает ошибку пользователю, не паника сервера (соединение не
     // умирает, как раньше).
@@ -270,7 +270,8 @@ async fn main() {
         .route("/files/", any(handle_dav))
         .route("/files/{*path}", any(handle_dav))
         .layer(Extension(dav))
-        .with_state(args);
+        .with_state(args)
+        .merge(viewer_api);
 
     #[cfg(not(debug_assertions))]
     let app = app

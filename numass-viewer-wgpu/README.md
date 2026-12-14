@@ -43,12 +43,13 @@ trunk serve --config numass-viewer-wgpu/Trunk.toml --address 127.0.0.1 --port 18
 3. **Histogram** показывает каналы одной точки или сумму каналов каждого файла. **PPT** (время UTC) и **PPV** (напряжение) показывают скорость счёта без повторной обработки. Клик по маркеру выбирает точку. **Sample frame** показывает один сырой многоканальный кадр для единственной или выбранной точки, без запуска скрипта. Вернуться можно любой вкладкой графика.
 4. **Export TSV** сохраняет последнюю применённую выборку, а не черновик. Для нескольких совместимых гистограмм это суммарная гистограмма, для PPT/PPV — строки по точкам. Скорость учитывает исключённые блоки, если применён `DropBadBlocks`.
 
-В браузере пока используется существующий HTTP API. Отдельные просмотрщики не входят в прототип. Встроенная проверка Luau не является LSP.
+Браузерной версии нужен обновлённый `data-viewer-web`: дерево, гистограмма и кадр загружаются через Leptos `server_fn` (JSON POST `/api/viewer/list`, `/api/viewer/histogram`, `/api/viewer/sample_frame`). Путь относителен корню сервера. При **Apply** на сервер передаются параметры, включая исходники Luau; обработка выполняется там. Для локального native тот же `numass-viewer-api` вызывает Rust-функции напрямую, без HTTP. Старый `data-viewer` продолжает использовать прежние маршруты. Отдельные просмотрщики не входят в прототип.
 
 ## Проверки без окна
 
 ```sh
 cargo test -p numass-viewer-core -p numass-viewer-wgpu -- --test-threads=1
+cargo test -p numass-viewer-api --features server
 cargo test -p numass-viewer-wgpu render_real_point_with_wgpu -- --ignored
 cargo test -p numass-viewer-wgpu stress_construction -- --ignored --nocapture
 trunk build --config numass-viewer-wgpu/Trunk.toml

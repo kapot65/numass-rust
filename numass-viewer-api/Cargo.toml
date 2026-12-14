@@ -1,0 +1,35 @@
+[package]
+name = "numass-viewer-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+server = ["dep:axum", "dep:rustix", "dep:server_fn", "dep:server_fn_macro_default", "dep:tokio"]
+
+[dependencies]
+numass_processing.workspace = true
+serde.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# Preserve f64 trace coordinates when decoding server_fn's JSON response.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+server_fn = { version = "0.8.13", features = ["browser"] }
+server_fn_macro_default = "0.8.6"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+numass-viewer-core = { path = "../numass-viewer-core" }
+axum = { version = "0.8", optional = true }
+server_fn = { version = "0.8.13", features = ["axum-no-default", "browser"], optional = true }
+server_fn_macro_default = { version = "0.8.6", features = ["axum", "ssr"], optional = true }
+tokio = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"], optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+tempfile = "3"
+tokio.workspace = true
+tower = { version = "0.5", features = ["util"] }
