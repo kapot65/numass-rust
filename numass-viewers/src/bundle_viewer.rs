@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use crate::ChunkedData;
-use crate::legend::LegendHidden;
+use crate::legend::{ChannelLabels, LegendHidden};
 use egui::mutex::Mutex;
 use egui_plot::Points;
 use numass_processing::{
@@ -195,18 +195,9 @@ impl BundleViewer {
 
         // Guard не Send; клон (как и раньше) делаем до await'а.
         let point = point.lock().clone();
-        if let Some(point) = &point {
+        if let Some(point) = point {
             let meta = meta.lock().clone();
-            match point_to_chunks(
-                meta,
-                point.clone(),
-                preprocess,
-                process,
-                post_process,
-                limit,
-            )
-            .await
-            {
+            match point_to_chunks(meta, point, preprocess, process, post_process, limit).await {
                 Ok(chunked) => *data.lock() = Some(chunked),
                 // Скриптовый шаг и т.п. — банер в UI, программа не падает.
                 Err(err) => *error.lock() = Some(err.to_string()),
@@ -320,13 +311,7 @@ impl eframe::App for BundleViewer {
                 };
 
                 let plot_id = crate::legend::plot_id("waveforms");
-                // Имена записей текущего кадра: скрытость легенды хранится
-                // во вьюере, а не в памяти плота (та забывает записи,
-                // которых нет в кадре).
-                let present = chunks[self.current_chunk]
-                    .iter()
-                    .map(|(ch_num, ..)| format!("ch #{}", ch_num + 1))
-                    .collect::<Vec<_>>();
+                let mut labels = ChannelLabels::default();
 
                 let plot_response = egui_plot::Plot::new("waveforms")
                     .id(plot_id)
@@ -336,26 +321,25 @@ impl eframe::App for BundleViewer {
                     .x_axis_formatter(|mark, _| format_time(nanoseconds(mark.value)))
                     .label_formatter(waveform_hover_label)
                     .show(ui, |plot_ui| {
-                        let mut channel_points = BTreeMap::new();
+                        let mut channel_points = BTreeMap::<_, Vec<_>>::new();
 
-                        for (ch_num, offset, amp) in chunks[self.current_chunk].clone() {
+                        for &(ch_num, offset, amp) in &chunks[self.current_chunk] {
                             channel_points
                                 .entry(ch_num)
-                                .or_insert(vec![])
-                                .push([offset.get::<nanosecond>(), amp as f64]);
+                                .or_default()
+                                .push([offset.get::<nanosecond>(), f64::from(amp)]);
                         }
 
                         for (ch_num, points) in channel_points {
                             plot_ui.points(
-                                Points::new(format!("ch #{}", ch_num + 1), points)
-                                    .color(color_for_index((ch_num) as usize))
+                                Points::new(labels.label(ch_num), points)
+                                    .color(color_for_index(ch_num.into()))
                                     .radius(numass_processing::print_mode::radius(3.0)),
                             )
                         }
                     });
 
-                self.legend_hidden
-                    .update(ui.ctx(), plot_id, present.iter().map(String::as_str));
+                self.legend_hidden.update(ui.ctx(), plot_id, labels.names());
 
                 // Стрелки листания — только при наведении на график или слайдер
                 // позиции (см. crate::arrow_nav_on_hover).

@@ -4,7 +4,7 @@ use std::{
 };
 
 use crate::ChunkedData;
-use crate::legend::LegendHidden;
+use crate::legend::{ChannelLabels, LegendHidden};
 use egui::mutex::Mutex;
 use egui_plot::GridMark;
 use numass_processing::{
@@ -13,7 +13,7 @@ use numass_processing::{
     prepare::{PreparedPoint, chunk_index, prepare_point},
     preprocess::{PreprocessParams, TimestampParams},
     storage::{load_meta, load_point},
-    types::{ProcessedWaveform, RawWaveform, Time, millisecond, nanoseconds, time_ns},
+    types::{RawWaveform, Time, millisecond, nanoseconds, time_ns},
     utils::{EguiLine, color_for_index, format_time, timeline_bound, waveform_hover_label},
 };
 
@@ -30,7 +30,7 @@ enum AppState {
     Interactive,
 }
 
-type Chunk = Vec<(u8, Time, ProcessedWaveform)>;
+type Chunk = Vec<(u8, Time, RawWaveform)>;
 
 pub struct PointViewer {
     filepath: PathBuf,
@@ -83,7 +83,7 @@ fn point_to_chunks(
                 chunks[chunk_num].push((
                     channel.id as u8,
                     nanoseconds((frame.time % limit_ns) as f64),
-                    ProcessedWaveform::from(&RawWaveform::from(frame)),
+                    RawWaveform::from(frame),
                 ));
             }
         }
@@ -258,13 +258,7 @@ impl eframe::App for PointViewer {
                         }
 
                         let plot_id = crate::legend::plot_id("waveforms");
-                        // Имена записей текущего кадра: скрытость легенды
-                        // хранится во вьюере, а не в памяти плота (та
-                        // забывает записи, которых нет в кадре).
-                        let present = chunks[self.current_chunk]
-                            .iter()
-                            .map(|(ch_num, ..)| format!("ch #{}", ch_num + 1))
-                            .collect::<Vec<_>>();
+                        let mut labels = ChannelLabels::default();
 
                         let plot_response = egui_plot::Plot::new("waveforms")
                             .id(plot_id)
@@ -276,23 +270,18 @@ impl eframe::App for PointViewer {
                             })
                             .label_formatter(waveform_hover_label)
                             .show(ui, |plot_ui| {
-                                for (ch_num, offset, waveform) in chunks[self.current_chunk].clone()
-                                {
-                                    waveform.draw_egui(
+                                for (ch_num, offset, waveform) in &chunks[self.current_chunk] {
+                                    waveform.to_egui_line(*offset).draw_egui(
                                         plot_ui,
-                                        Some(&format!("ch #{}", ch_num + 1)),
-                                        Some(color_for_index((ch_num) as usize)),
+                                        Some(labels.label(*ch_num)),
+                                        Some(color_for_index((*ch_num).into())),
                                         None,
-                                        Some(offset),
+                                        None,
                                     );
                                 }
                             });
 
-                        self.legend_hidden.update(
-                            ui.ctx(),
-                            plot_id,
-                            present.iter().map(String::as_str),
-                        );
+                        self.legend_hidden.update(ui.ctx(), plot_id, labels.names());
 
                         // Стрелки листания — только при наведении на график или
                         // слайдер позиции; прыжок — к ближайшему непустому чанку.
@@ -488,6 +477,25 @@ mod tests {
     }
 
     #[test]
+    fn waveform_points_preserve_signed_samples_and_chunk_offset() {
+        let mut point = point_with_times(&[1_000_016]);
+        point.channels[0].blocks[0].frames[0].data = vec![0xff, 0xff, 2, 0];
+        let data = point_to_chunks(
+            None,
+            point,
+            Time::new::<millisecond>(1.0),
+            TimestampParams::empty(),
+        )
+        .unwrap();
+        let (_, offset, waveform) = &data.chunks[1][0];
+        let points = waveform.to_egui_line(*offset);
+        assert_eq!(points.len(), 2);
+        assert!((points[0][0] - 16.0).abs() < 1e-9);
+        assert!((points[1][0] - 24.0).abs() < 1e-9);
+        assert_eq!([points[0][1], points[1][1]], [-1.0, 2.0]);
+    }
+
+    #[test]
     fn empty_point_yields_single_empty_chunk() {
         let data = point_to_chunks(
             meta().as_ref(),
@@ -555,7 +563,7 @@ mod tests {
         mask.iter()
             .map(|&non_empty| {
                 if non_empty {
-                    vec![(0, nanoseconds(0.0), ProcessedWaveform(vec![0.0]))]
+                    vec![(0, nanoseconds(0.0), RawWaveform(vec![0]))]
                 } else {
                     vec![]
                 }

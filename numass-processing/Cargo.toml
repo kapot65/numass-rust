@@ -24,7 +24,7 @@ egui_plot = { version = "0.37", optional = true }
 egui_extras = { version = "0.36", features = ["image", "svg"], optional = true }
 egui_code_editor = { version = "0.4.2", optional = true }
 plotly = { version = "0.8.3", optional = true }
-rgb_hsv = { version = "1.0.1", optional = true }
+
 clap = { version = "4", features = ["derive"], optional = true }
 polars = { version = "0.55.2", optional = true }
 pyo3 = { version = "0.29.3", optional = true }
@@ -79,7 +79,7 @@ egui = ["dep:egui", "dep:egui_plot", "dep:egui_extras", "dep:egui_code_editor"]
 # Снять ограничение параллельной обработки точек (см. `limits`): замеры и
 # отладка. По умолчанию ограничение включено и равно числу потоков.
 nolimit = []
-plotly = ["dep:plotly", "dep:rgb_hsv"]
+plotly = ["dep:plotly"]
 polars = ["dep:polars"]
 # Весь Python-binding код, включая to_polars. Maturin включает только эту фичу.
 python = ["dep:pyo3", "polars", "dep:pyo3-polars", "dep:pyo3-stub-gen-derive"]

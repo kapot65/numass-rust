@@ -7,7 +7,7 @@
 //! (`Id::new(имя)` — так `egui_plot` строит id элемента и группирует легенду
 //! по имени) и переносится на кадры, где записи нет.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use egui::Id;
 use egui_plot::{Legend, PlotMemory};
@@ -19,6 +19,22 @@ use egui_plot::{Legend, PlotMemory};
 /// прочитать по тому же id.
 pub fn plot_id(name: &str) -> Id {
     Id::new(name)
+}
+
+/// One label per channel drawn in this frame, shared with legend sync.
+#[derive(Default)]
+pub(crate) struct ChannelLabels(BTreeMap<u8, String>);
+
+impl ChannelLabels {
+    pub(crate) fn label(&mut self, channel: u8) -> &str {
+        self.0
+            .entry(channel)
+            .or_insert_with(|| format!("ch #{}", usize::from(channel) + 1))
+    }
+
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.0.values().map(String::as_str)
+    }
 }
 
 /// Скрытые записи легенды одного плота.
@@ -74,6 +90,16 @@ impl LegendHidden {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn channel_labels_list_each_drawn_channel_once() {
+        let mut labels = ChannelLabels::default();
+        assert_eq!(labels.names().count(), 0);
+        assert_eq!(labels.label(0), "ch #1");
+        assert_eq!(labels.label(u8::MAX), "ch #256");
+        assert_eq!(labels.label(0), "ch #1");
+        assert_eq!(labels.names().collect::<Vec<_>>(), ["ch #1", "ch #256"]);
+    }
 
     fn ids(names: &[&str]) -> HashSet<Id> {
         names.iter().map(|name| Id::new(*name)).collect()

@@ -8,7 +8,7 @@ use plotly::color::Color;
 #[cfg(feature = "egui")]
 use {
     crate::types::{ProcessedWaveform, RawWaveform, nanoseconds},
-    egui::{Color32, epaint::Hsva},
+    egui::Color32,
     egui_plot::{HoverPosition, Line, PlotPoint, PlotUi},
 };
 
@@ -365,26 +365,28 @@ pub fn correct_amp(y0: f32, y1: f32, y2: f32) -> (f32, f32) {
 }
 
 #[cfg(feature = "egui")]
-/// Returns color for channel index
-/// Color will be same as [color_for_index_str](color_for_index_str)
-///
-/// Параметры HSV берутся из палитры текущего режима: в print mode каналы
-/// насыщеннее и темнее — контрастнее на светлом фоне.
+/// Channel color from the active trace palette.
 pub fn color_for_index(idx: usize) -> Color32 {
-    let golden_ratio = (5.0_f32.sqrt() - 1.0) / 2.0; // 0.61803398875
-    let h = idx as f32 * golden_ratio;
-    let crate::palette::ChannelColors { saturation, value } = crate::palette::palette().channels;
-    Hsva::new(h, saturation, value, 1.0).into()
+    crate::debug_trace::channel_color(idx).to_color32()
 }
 
 #[cfg(feature = "plotly")]
-/// Returns color for channel index
-/// Color will be same as [color_for_index](color_for_index)
+/// Plotly expects sRGB bytes, not the trace palette's linear components.
 pub fn color_for_index_str(idx: usize) -> impl Color {
-    let golden_ratio = (5.0_f32.sqrt() - 1.0) / 2.0; // 0.61803398875
-    let h = idx as f32 * golden_ratio;
-
-    let (r, g, b) = rgb_hsv::hsv_to_rgb((h, 0.85, 0.66));
+    #[cfg(feature = "egui")]
+    let [r, g, b, _] = color_for_index(idx).to_array();
+    #[cfg(not(feature = "egui"))]
+    let [r, g, b] = {
+        // Match debug_plotly::gamma_u8 when Color32 is unavailable.
+        let color = crate::debug_trace::channel_color(idx);
+        [color.r, color.g, color.b].map(|linear| {
+            if linear <= 0.0031308 {
+                (3294.6 * linear + 0.5) as u8
+            } else {
+                (269.025 * linear.powf(1.0 / 2.4) - 14.025 + 0.5) as u8
+            }
+        })
+    };
     format!("rgb({r}, {g}, {b})")
 }
 
@@ -420,6 +422,9 @@ pub trait EguiLine: Into<Vec<[f64; 2]>> {
 }
 
 #[cfg(feature = "egui")]
+impl EguiLine for Vec<[f64; 2]> {}
+
+#[cfg(feature = "egui")]
 impl EguiLine for RawWaveform {}
 
 #[cfg(feature = "egui")]
@@ -429,6 +434,36 @@ impl EguiLine for ProcessedWaveform {}
 mod tests {
     use super::{format_time, repair_frame_times};
     use crate::types::{TICK_NS, Time, bin_time, nanoseconds, second, time_ns};
+
+    #[cfg(feature = "egui")]
+    #[test]
+    fn egui_channel_colors_match_debug_traces() {
+        for idx in [0, 1, 6, 19] {
+            assert_eq!(
+                super::color_for_index(idx),
+                crate::debug_trace::channel_color(idx).to_color32()
+            );
+        }
+    }
+
+    #[cfg(feature = "plotly")]
+    #[test]
+    fn plotly_channel_colors_match_debug_traces() {
+        use crate::debug_trace::{DebugTrace, TraceCurve};
+
+        for channel in [0, 1, 6, 19] {
+            let mut trace = DebugTrace::default();
+            trace.curve(TraceCurve::new(vec![[0.0, 1.0]]).channel(channel));
+            let mut plot = plotly::Plot::new();
+            crate::debug_plotly::draw_plotly(&trace, &mut plot);
+            let plot: serde_json::Value = serde_json::from_str(&plot.to_json()).unwrap();
+
+            let line =
+                plotly::common::Line::new().color(super::color_for_index_str(channel.into()));
+            let line = serde_json::to_value(line).unwrap();
+            assert_eq!(line["color"], plot["data"][0]["line"]["color"]);
+        }
+    }
 
     #[test]
     fn format_time_picks_si_prefix() {

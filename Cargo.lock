@@ -4444,7 +4444,6 @@ dependencies = [
  "pyo3-polars",
  "pyo3-stub-gen",
  "pyo3-stub-gen-derive",
- "rgb_hsv",
  "rmp-serde",
  "serde",
  "serde_json",
@@ -6817,12 +6816,6 @@ checksum = "47b34b781b31e5d73e9fbc8689c70551fd1ade9a19e3e28cfec8580a79290cc4"
 dependencies = [
  "bytemuck",
 ]
-
-[[package]]
-name = "rgb_hsv"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fec0123e8720dcbc31a22f3ecb7dc5cb41f4b73e361eca37d4acf0b04f572589"
 
 [[package]]
 name = "ring"
