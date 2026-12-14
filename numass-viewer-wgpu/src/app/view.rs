@@ -1,11 +1,11 @@
-use super::{Message, Mode, Viewer};
+use super::{Message, Mode, Viewer, panels::Panel};
 use iced::{
     Element, Fill,
-    widget::{button, column, container, row, scrollable, text},
+    widget::{PaneGrid, button, column, container, pane_grid, row, scrollable, text},
 };
 
 impl Viewer {
-    pub fn view(&self) -> Element<'_, Message> {
+    fn chart_panel(&self) -> Element<'_, Message> {
         let tabs = row([
             ("Histogram", Mode::Histogram),
             ("PPT · time", Mode::Ppt),
@@ -52,6 +52,10 @@ impl Viewer {
                 .height(80),
             );
         }
+        center.into()
+    }
+
+    pub fn view(&self) -> Element<'_, Message> {
         let toolbar = row![text(concat!("NUMASS · ", env!("CARGO_PKG_VERSION"))).size(18)];
         #[cfg(not(target_arch = "wasm32"))]
         let toolbar = toolbar.push(button("Open folder").on_press(Message::Open));
@@ -79,21 +83,23 @@ impl Viewer {
             )
             .spacing(12)
             .align_y(iced::Center);
-        let body = row![
-            container(
-                self.catalog
+        let body = PaneGrid::new(&self.panes, |_, panel, _| {
+            let content = match panel {
+                Panel::Catalog => self
+                    .catalog
                     .view()
-                    .map(|m| Message::Catalog(self.catalog_id, m))
-            )
-            .width(275)
-            .height(Fill),
-            center,
-            scrollable(self.parameters.view().map(Message::Parameters))
-                .width(300)
-                .height(Fill),
-        ]
-        .spacing(14)
-        .height(Fill);
+                    .map(|m| Message::Catalog(self.catalog_id, m)),
+                Panel::Chart => self.chart_panel(),
+                Panel::Parameters => scrollable(self.parameters.view().map(Message::Parameters))
+                    .width(Fill)
+                    .height(Fill)
+                    .into(),
+            };
+            pane_grid::Content::new(content)
+        })
+        .spacing(10)
+        .min_size(160)
+        .on_resize(4, Message::Resize);
         let detail = if !self.notice.is_empty() {
             self.notice.clone()
         } else if let Some(path) = &self.preview {

@@ -17,6 +17,7 @@ use crate::{
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod headless;
+mod panels;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 mod view;
@@ -25,6 +26,7 @@ type Loaded = Result<Arc<PointHistogramResult>, String>;
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    Resize(iced::widget::pane_grid::ResizeEvent),
     Catalog(u64, catalog::Message),
     Parameters(parameters::Message),
     Apply,
@@ -93,6 +95,7 @@ pub struct Viewer {
     root: PathBuf,
     catalog_id: u64,
     catalog: Catalog,
+    panes: iced::widget::pane_grid::State<panels::Panel>,
     parameters: Parameters,
     run: Run,
     mode: Mode,
@@ -112,6 +115,7 @@ impl Viewer {
             root,
             catalog_id: 0,
             catalog,
+            panes: panels::initial(),
             parameters: Parameters::default(),
             run: Run::default(),
             mode: Mode::Histogram,
@@ -198,6 +202,7 @@ impl Viewer {
 
     pub fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
+            Message::Resize(event) => panels::resize(&mut self.panes, event),
             Message::Catalog(id, m) => {
                 if id == self.catalog_id {
                     return self.catalog.update(m).map(move |m| Message::Catalog(id, m));
