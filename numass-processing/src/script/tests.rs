@@ -1,8 +1,4 @@
-use std::{
-    cell::Cell,
-    collections::BTreeSet,
-    rc::Rc,
-};
+use std::{cell::Cell, collections::BTreeSet, rc::Rc};
 
 use ulua::rt::LuaSerdeExt;
 use ulua::{Buffer, Function, Lua, Table};
@@ -804,7 +800,6 @@ fn average_script_typechecks() {
 
 /// [`typecheck_script`] (гейт worker'а): корректные скрипты
 /// проходят; битый синтаксис — `Err` с текстом, без исполнения.
-#[cfg(feature = "egui")]
 #[test]
 fn typecheck_script_reports_errors() {
     use super::typecheck_script;

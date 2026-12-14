@@ -19,7 +19,6 @@
 //! VM создаётся для каждого вызова шага в потоке, выполнившем этот вызов.
 
 mod buffer;
-#[cfg(any(feature = "egui", test))]
 mod defs;
 mod fields;
 mod host;
@@ -64,13 +63,6 @@ pub fn prime_lua_exception_silencer() {
     ulua::vm::functions::install_lua_exception_panic_hook::install_lua_exception_panic_hook();
 }
 
-#[cfg(any(feature = "egui", test))]
-pub(crate) use defs::check_script;
-#[cfg(feature = "egui")]
-pub(crate) use defs::completion_words;
-#[cfg(any(feature = "egui", test))]
-pub use defs::typecheck_script;
-#[cfg(any(feature = "egui", test))]
-pub(crate) use host::host_hover_lines;
-pub use host::{PreprocessHost, ScriptHost};
+pub use defs::{check_script, completion_words, typecheck_script};
+pub use host::{PreprocessHost, ScriptHost, host_hover_lines};
 pub use runtime::ScriptRuntime;

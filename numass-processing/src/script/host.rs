@@ -38,7 +38,6 @@ trait ChannelOp {
     /// Имя в таблице `host`.
     const NAME: &'static str;
     /// Hover-подсказка редактора: сигнатура и назначение.
-    #[cfg(any(feature = "egui", test))]
     const HOVER: &'static str;
     /// Параметры после канала: кортеж `u16` (конвенция `host.fir`).
     type Args: FromLuaMulti;
@@ -72,7 +71,6 @@ fn register_channel_op<Op: ChannelOp + 'static>(
 struct FirOp;
 impl ChannelOp for FirOp {
     const NAME: &'static str = "fir";
-    #[cfg(any(feature = "egui", test))]
     const HOVER: &'static str =
         "host.fir(channel, left, center, right) — FIR, аналог PreprocessStep::Fir";
     type Args = (u16, u16, u16);
@@ -95,7 +93,6 @@ impl ChannelOp for FirOp {
 struct LpfOp;
 impl ChannelOp for LpfOp {
     const NAME: &'static str = "lpf";
-    #[cfg(any(feature = "egui", test))]
     const HOVER: &'static str = "host.lpf(channel, width) — скользящее среднее (низкие частоты)";
     type Args = (u16,);
     fn run(samples: &[f32], &(width,): &Self::Args) -> Result<Vec<f32>, String> {
@@ -112,7 +109,6 @@ impl ChannelOp for LpfOp {
 struct HpfOp;
 impl ChannelOp for HpfOp {
     const NAME: &'static str = "hpf";
-    #[cfg(any(feature = "egui", test))]
     const HOVER: &'static str =
         "host.hpf(channel, width) — вычитает локальное среднее (высокие частоты, width >= 3)";
     type Args = (u16,);
@@ -162,8 +158,7 @@ macro_rules! preprocess_host_ops {
         }
 
         /// Hover-строки host-функций для подсказки редактора (widgets.rs).
-        #[cfg(any(feature = "egui", test))]
-        pub(crate) fn host_hover_lines() -> &'static [&'static str] {
+        pub fn host_hover_lines() -> &'static [&'static str] {
             &[
                 $($op::HOVER,)*
                 "host.remove(frame, id) — убрать канал из кадра (то же, что frame[id] = nil)",

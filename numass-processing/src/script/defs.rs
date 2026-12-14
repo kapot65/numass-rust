@@ -1,14 +1,12 @@
 //! Definitions API скриптов preprocess-шага: тайпчек и автодополнение
 //! редактора собираются из одного definitions-файла.
 
-#[cfg(any(feature = "egui", test))]
 use ulua::TypeDiagnostic;
 
 /// Definitions API скриптов preprocess-шага: типы `static_params`, `host`,
 /// кадра и канала. Единственный источник истины для тайпчека ([`check_script`]) и
 /// автодополнения ([`completion_words`]); подробности — в шапке
 /// `luau/defs.d.luau`.
-#[cfg(any(feature = "egui", test))]
 pub(crate) const SCRIPT_DEFS: &str = include_str!("luau/defs.d.luau");
 
 /// Разобранный [`SCRIPT_DEFS`]: глобалы с членами и объявленные типы.
@@ -17,7 +15,6 @@ pub(crate) const SCRIPT_DEFS: &str = include_str!("luau/defs.d.luau");
 /// `declare NAME: { ... }` без вложенных блоков), поэтому хватает
 /// построчного сканера; корректность синтаксиса дополнительно проверяет
 /// тайпчекер в `defs_typecheck_diagnostics_shapes`.
-#[cfg(any(feature = "egui", test))]
 #[derive(Debug, Default)]
 pub(crate) struct DefsApi {
     /// Глобалы `declare NAME: { ... }` и члены `export type NAME = {`.
@@ -26,7 +23,6 @@ pub(crate) struct DefsApi {
     pub(crate) types: Vec<String>,
 }
 
-#[cfg(any(feature = "egui", test))]
 impl DefsApi {
     /// Члены глобала по имени (`host`, `static_params`, `Channel`).
     #[cfg(test)]
@@ -40,7 +36,6 @@ impl DefsApi {
 }
 
 /// Построчный разбор [`SCRIPT_DEFS`] по контролируемому формату.
-#[cfg(any(feature = "egui", test))]
 pub(super) fn parse_defs(defs: &str) -> DefsApi {
     let mut api = DefsApi::default();
     let mut block: Option<(String, Vec<String>)> = None;
@@ -75,8 +70,7 @@ pub(super) fn parse_defs(defs: &str) -> DefsApi {
 /// extern-типов и сами имена. Bare-имена, а не
 /// `host.fir`: Completer egui_code_editor достраивает слово по префиксу от
 /// последнего не-словесного символа, так что после `host.` вводится `f`.
-#[cfg(feature = "egui")]
-pub(crate) fn completion_words() -> &'static [String] {
+pub fn completion_words() -> &'static [String] {
     static WORDS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     WORDS.get_or_init(|| {
         let api = parse_defs(SCRIPT_DEFS);
@@ -99,8 +93,7 @@ pub(crate) fn completion_words() -> &'static [String] {
 /// подсказки по сигнатурам host-функций (рендер всей таблицы при опечатке,
 /// arity при незавершённом вызове) — см. тест
 /// `defs_typecheck_diagnostics_shapes`.
-#[cfg(any(feature = "egui", test))]
-pub(crate) fn check_script(source: &str) -> Vec<TypeDiagnostic> {
+pub fn check_script(source: &str) -> Vec<TypeDiagnostic> {
     ulua::check_with_definitions(&format!("--!strict\n{source}"), SCRIPT_DEFS)
         .err()
         .unwrap_or_default()
@@ -116,7 +109,6 @@ pub(crate) fn check_script(source: &str) -> Vec<TypeDiagnostic> {
 ///
 /// Worker `worker` прогоняет это до исполнения: ошибки типов/аргументов
 /// (не-выражающиеся в синтаксисе) возвращаются текстом, а не trap'ом worker'а.
-#[cfg(any(feature = "egui", test))]
 pub fn typecheck_script(source: &str) -> Result<(), String> {
     let diagnostics = check_script(source);
     if diagnostics.is_empty() {
