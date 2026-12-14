@@ -1,11 +1,11 @@
+mod cache;
+mod subview;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::{collections::BTreeMap, path::Path};
 
-use eframe::{
-    egui::{self, Ui, mutex::Mutex},
-    epaint::Color32,
-};
+use eframe::egui::{self, Ui, mutex::Mutex};
 use egui_plot::{HLine, Legend, Plot, PlotPoint, Points, VLine};
 
 use numass_processing::{
@@ -15,24 +15,17 @@ use numass_processing::{
     preprocess::StaticPointParams,
     storage::{FSRepr, LoadState},
     types::time_ns,
-    viewer::{EMPTY_POINT, ViewerState},
+    viewer::{PointState, ViewerState},
     widgets::UserInput,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
-use {
-    crate::process_point, home::home_dir, numass_processing::utils::construct_filename,
-    numass_processing::viewer::PointState, tokio::spawn, which::which,
-};
+use {home::home_dir, numass_processing::utils::construct_filename, tokio::spawn};
 
 #[cfg(target_arch = "wasm32")]
 use {
-    crate::process_point,
     eframe::web_sys::window,
-    numass_processing::{
-        storage::api_url,
-        viewer::{PointState, ToROOTOptions, ViewerMode},
-    },
+    numass_processing::{storage::api_url, viewer::ToROOTOptions},
     wasm_bindgen_futures::spawn_local as spawn,
 };
 
@@ -43,7 +36,7 @@ pub enum PlotMode {
     PPV,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct ProcessingStatus {
     pub running: bool,
     pub total: usize,
@@ -63,6 +56,7 @@ pub struct DataViewerApp {
     #[cfg(target_arch = "wasm32")]
     pub root: Arc<std::sync::Mutex<Option<Result<FSRepr, NumassError>>>>,
 
+    opening: Arc<Mutex<Option<Result<FSRepr, NumassError>>>>,
     select_single: bool,
 
     /// Фильтр по имени файла (прячет файлы, не содержащие подстроки в имени в виджете файлового дерева)
@@ -72,8 +66,7 @@ pub struct DataViewerApp {
     processing_params: ViewerState,
     current_path: Option<String>,
 
-    processing_status: Arc<Mutex<ProcessingStatus>>,
-    state: Arc<Mutex<BTreeMap<String, PointState>>>,
+    state: Arc<Mutex<cache::PointCache>>,
 }
 
 /// Легенда точки: путь файла относительно корня открытого хранилища, как в
@@ -119,51 +112,47 @@ impl DataViewerApp {
     ///
     /// Updated values will be written to [processing_params](DataViewerApp::processing_params) immediately.
     fn params_editor(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        let preprocess = self.processing_params.preprocess.input(ui, ctx);
-
+        let params = &mut self.processing_params;
+        params.preprocess = params.preprocess.input(ui, ctx);
         ui.separator();
-
-        let process = self.processing_params.process.input(ui, ctx);
-
+        params.process = params.process.input(ui, ctx);
         ui.separator();
-
-        let post_process = self.processing_params.post_process.input(ui, ctx);
-
+        params.post_process = params.post_process.input(ui, ctx);
         ui.separator();
+        params.histogram = params.histogram.input(ui, ctx);
+    }
 
-        let histogram = self.processing_params.histogram.input(ui, ctx);
+    fn clear_points(&mut self) {
+        *self.state.lock() = Default::default();
+        self.current_path = None;
+    }
 
-        let changed = self.processing_params.changed
-            || (process != self.processing_params.process
-                || preprocess != self.processing_params.preprocess
-                || post_process != self.processing_params.post_process
-                || histogram != self.processing_params.histogram);
-
-        self.processing_params = ViewerState {
-            preprocess,
-            process,
-            post_process,
-            histogram,
-            changed,
+    fn apply_open(&mut self) {
+        let Some(root) = self.opening.lock().take() else {
+            return;
         };
+        // Reload/expand tasks still hold the previous tree, even for the same path.
+        self.root = Arc::new(Some(root).into());
+        self.clear_points();
     }
 
     /// files open button with logic embedded
     fn files_open_button(&mut self, ui: &mut Ui) {
         if ui.button("open").clicked() {
-            let root = Arc::clone(&self.root);
+            self.opening = Default::default();
+            let root = Arc::clone(&self.opening);
 
             spawn(async move {
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(root_path) = rfd::FileDialog::new().pick_folder() {
-                    root.lock().await.replace(Ok(FSRepr::new(root_path)));
+                    root.lock().replace(Ok(FSRepr::new(root_path)));
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
                     // Ошибка листинга корня (нет соединения, 404 и т.п.) —
                     // показываем в дереве вместо паники: корень-Err.
                     let root_local = FSRepr::ls(PathBuf::new()).await;
-                    root.lock().unwrap().replace(root_local);
+                    root.lock().replace(root_local);
                 }
             });
         }
@@ -200,7 +189,7 @@ impl DataViewerApp {
             running,
             total,
             processed,
-        } = *self.processing_status.lock();
+        } = *self.state.lock().status.lock();
 
         if running {
             ui.horizontal(|ui| {
@@ -214,7 +203,7 @@ impl DataViewerApp {
 
     fn files_save_button(&mut self, ui: &mut Ui) {
         if ui.button("save").clicked() {
-            let state = self.state.lock().clone();
+            let state = self.state.lock().snapshot();
             let plot_mode = self.plot_mode;
             let processing_params = self.processing_params.clone();
 
@@ -265,7 +254,7 @@ impl DataViewerApp {
             )
             .clicked()
         {
-            let state = self.state.lock().clone();
+            let state = self.state.lock().snapshot();
 
             #[cfg(target_arch = "wasm32")]
             {
@@ -344,6 +333,7 @@ impl DataViewerApp {
 
     /// Draws file editor and handles user inputs.
     fn files_editor(&mut self, ui: &mut Ui) {
+        self.apply_open();
         let mut root_copy = {
             if let Ok(root) = self.root.try_lock() {
                 root.clone()
@@ -377,7 +367,7 @@ impl DataViewerApp {
             self.files_process_button(ui);
 
             if ui.button("clear").clicked() {
-                self.state.lock().clear()
+                self.clear_points();
             }
 
             self.files_save_button(ui);
@@ -398,7 +388,7 @@ impl DataViewerApp {
                     &self.select_single,
                     &self.name_contains,
                     needs_to_be_marked,
-                    &mut self.state.lock(),
+                    &mut self.state.lock().entries,
                     &mut state_after,
                 );
 
@@ -439,7 +429,7 @@ impl DataViewerApp {
         select_single: &bool,
         name_contains: &str,
         needs_to_be_marked: bool,
-        opened_files: &mut BTreeMap<String, PointState>,
+        opened_files: &mut BTreeMap<String, cache::CachedPoint>,
         state_after: &mut FileTreeState,
     ) {
         match entry {
@@ -447,22 +437,24 @@ impl DataViewerApp {
             Ok(FSRepr::File { path, .. }) => {
                 let key = path.to_str().unwrap().to_string();
                 if name_contains.is_empty() || key.contains(name_contains) {
-                    let cache = opened_files.entry(key.clone()).or_insert(EMPTY_POINT);
+                    let cache = opened_files.entry(key.clone()).or_default();
                     let mut change_set = None;
                     let mut exclusive_point = None;
 
                     ui.horizontal(|ui| {
                         if needs_to_be_marked {
-                            cache.opened = true;
+                            cache.set_opened(true);
                         }
 
-                        if ui.checkbox(&mut cache.opened, "").changed() {
-                            if cache.opened && *select_single {
+                        let mut opened = cache.point.opened;
+                        if ui.checkbox(&mut opened, "").changed() {
+                            cache.set_opened(opened);
+                            if opened && *select_single {
                                 exclusive_point = Some(key)
                             }
 
                             if path.ends_with("meta") || path.ends_with("meta.df") {
-                                change_set = Some(cache.opened)
+                                change_set = Some(opened)
                             };
                         }
 
@@ -486,14 +478,14 @@ impl DataViewerApp {
 
                     // Ошибка загрузки/обработки этой точки: не падаем, показываем
                     // кратко (первая строка), полный текст — в свернутом collapsible.
-                    if let Some(error) = &cache.error {
+                    if let Some(error) = &cache.point.error {
                         crate::error_label(ui, error);
                     }
 
                     if let Some(point) = exclusive_point {
                         for (key, cache) in opened_files.iter_mut() {
                             if key != &point {
-                                cache.opened = false;
+                                cache.set_opened(false);
                             }
                         }
                         state_after.need_process = true;
@@ -505,7 +497,7 @@ impl DataViewerApp {
                             .cloned()
                             .collect::<Vec<_>>();
                         for key in filtered_keys {
-                            opened_files.get_mut(&key).unwrap().opened = opened;
+                            opened_files.get_mut(&key).unwrap().set_opened(opened);
                         }
                         state_after.need_process = true;
                     }
@@ -701,103 +693,20 @@ impl DataViewerApp {
         let merged_data = merged_hist.to_csv('\t');
         crate::save_text_file(save_folder, "merged", Some("tsv"), &merged_data);
     }
-
-    fn process(&mut self) {
-        let changed = self.processing_params.changed;
-        self.processing_params.changed = false;
-
-        let params = self.processing_params.clone();
-        let state = Arc::clone(&self.state);
-        let status = Arc::clone(&self.processing_status);
-
-        let files_to_processed = {
-            state
-                .lock()
-                .iter()
-                .filter_map(|(filepath, cache)| {
-                    if cache.opened {
-                        Some(filepath.clone())
-                    } else {
-                        None
-                    }
-                })
-                .collect::<Vec<_>>()
-        };
-
-        if files_to_processed.is_empty() {
-            return;
-        }
-
-        // TODO: move to crate::reset_status
-        {
-            let mut status = status.lock();
-            status.total = files_to_processed.len();
-            status.processed = 0;
-            status.running = true
-        }
-
-        for filepath in files_to_processed {
-            let configuration_local = state.clone();
-            let status = Arc::clone(&status);
-
-            let processing = params.clone();
-            spawn(async move {
-                let modified =
-                    numass_processing::storage::load_modified_time(filepath.clone().into()).await;
-                if let Some(modified) = modified {
-                    let conf: egui::mutex::MutexGuard<'_, BTreeMap<String, PointState>> =
-                        configuration_local.lock();
-                    if let Some(&PointState {
-                        modified: Some(modified_2),
-                        ..
-                    }) = conf.get(&filepath)
-                        && !changed
-                        && modified <= modified_2
-                    {
-                        crate::inc_status(status);
-                        return;
-                    }
-                }
-
-                let point_state = process_point(
-                    filepath.clone().into(),
-                    processing.preprocess,
-                    processing.process,
-                    processing.post_process,
-                    processing.histogram,
-                )
-                .await;
-
-                let point_state = point_state.unwrap_or(EMPTY_POINT);
-
-                let mut conf: egui::mutex::MutexGuard<'_, BTreeMap<String, PointState>> =
-                    configuration_local.lock();
-                conf.insert(filepath.to_owned(), point_state);
-                crate::inc_status(status);
-            });
-        }
-    }
 }
 
 impl Default for DataViewerApp {
     fn default() -> Self {
-        let state = Arc::new(Mutex::new(BTreeMap::new()));
-        let processing_status = Arc::new(Mutex::new(ProcessingStatus {
-            running: false,
-            total: 0,
-            processed: 0,
-        }));
-
         Self {
             #[cfg(not(target_arch = "wasm32"))]
             root: Arc::new(tokio::sync::Mutex::new(None)),
             #[cfg(target_arch = "wasm32")]
             root: Arc::new(std::sync::Mutex::new(None)),
+            opening: Default::default(),
             select_single: false,
             name_contains: "".to_string(),
-            state,
+            state: Default::default(),
             current_path: None,
-            processing_status,
             processing_params: ViewerState::default(),
             plot_mode: PlotMode::Histogram,
         }
@@ -840,7 +749,9 @@ impl eframe::App for DataViewerApp {
             let mut right_border = 0.0;
 
             let opened_files = state
+                .entries
                 .iter()
+                .map(|(name, entry)| (name, &entry.point))
                 .filter(|(_, cache)| cache.opened)
                 .collect::<Vec<_>>();
 
@@ -1050,7 +961,7 @@ impl eframe::App for DataViewerApp {
                                         ..
                                     }),
                                 ..
-                            } = state[current]
+                            } = state.entries[current].point
                         {
                             // Цвет отметки берётся из палитры: в print mode фон
                             // светлый, и белая линия на нём не видна.
@@ -1083,221 +994,13 @@ impl eframe::App for DataViewerApp {
                     None
                 };
 
-                #[cfg(not(target_arch = "wasm32"))]
-                let filtered_viewer_in_path = which("filtered-viewer").is_ok();
-                #[cfg(target_arch = "wasm32")]
-                let filtered_viewer_in_path = true;
-
-                let filtered_viewer_button = ui
-                    .add_enabled(
-                        marked_point.is_some() && filtered_viewer_in_path,
-                        egui::Button::new("waveforms (in window)"),
-                    )
-                    .on_disabled_hover_ui(|ui| {
-                        if !filtered_viewer_in_path {
-                            ui.colored_label(Color32::RED, "filtered-viewer must be in PATH");
-                        }
-                        if marked_point.is_some() {
-                            ui.colored_label(Color32::RED, "exact one file must be opened/marked");
-                        }
-                    });
-
-                if filtered_viewer_button.clicked() {
-                    let filepath = marked_point.unwrap();
-
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        let mut command = tokio::process::Command::new("filtered-viewer");
-
-                        command
-                            .arg(filepath)
-                            .arg("--preprocess")
-                            .arg(serde_json::to_string(&self.processing_params.preprocess).unwrap())
-                            .arg("--process")
-                            .arg(serde_json::to_string(&self.processing_params.process).unwrap())
-                            .arg("--postprocess")
-                            .arg(
-                                serde_json::to_string(&self.processing_params.post_process)
-                                    .unwrap(),
-                            );
-
-                        if self.plot_mode == PlotMode::Histogram {
-                            command
-                                .arg(format!("--min={}", left_border))
-                                .arg(format!("--max={}", right_border));
-                        };
-
-                        if numass_processing::print_mode::enabled() {
-                            command.arg("--printmode");
-                        }
-
-                        command.spawn().unwrap();
-                    }
-                    #[cfg(target_arch = "wasm32")]
-                    {
-                        let search = ViewerMode::FilteredEvents {
-                            filepath: PathBuf::from(filepath),
-                            preprocess: self.processing_params.preprocess.clone(),
-                            process: self.processing_params.process.clone(),
-                            postprocess: self.processing_params.post_process.clone(),
-                            range: left_border..right_border,
-                        }
-                        .to_query_string();
-                        window()
-                            .unwrap()
-                            .open_with_url(&format!("/?{search}"))
-                            .unwrap();
-                    }
-                }
-
-                #[cfg(not(target_arch = "wasm32"))]
-                let point_viewer_in_path = which("point-viewer").is_ok();
-                #[cfg(target_arch = "wasm32")]
-                let point_viewer_in_path = true;
-
-                let point_viewer_button = ui
-                    .add_enabled(
-                        marked_point.is_some() && point_viewer_in_path,
-                        egui::Button::new("waveforms (all)"),
-                    )
-                    .on_disabled_hover_ui(|ui| {
-                        if !point_viewer_in_path {
-                            ui.colored_label(Color32::RED, "point-viewer must be in PATH");
-                        }
-                        if marked_point.is_some() {
-                            ui.colored_label(Color32::RED, "exact one file must be opened/marked");
-                        }
-                    });
-
-                if point_viewer_button.clicked() {
-                    let filepath = marked_point.unwrap();
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        let mut command = tokio::process::Command::new("trigger-viewer");
-                        command.arg(filepath).arg("--preprocess").arg(
-                            serde_json::to_string(&self.processing_params.preprocess).unwrap(),
-                        );
-                        if numass_processing::print_mode::enabled() {
-                            command.arg("--printmode");
-                        }
-                        command.spawn().unwrap();
-                    }
-                    #[cfg(target_arch = "wasm32")]
-                    {
-                        let search = ViewerMode::Waveforms {
-                            filepath: PathBuf::from(filepath),
-                            preprocess: self.processing_params.preprocess.clone(),
-                        }
-                        .to_query_string();
-                        window()
-                            .unwrap()
-                            .open_with_url(&format!("/?{search}"))
-                            .unwrap();
-                    }
-                }
-
-                #[cfg(not(target_arch = "wasm32"))]
-                let trigger_viewer_in_path = which("trigger-viewer").is_ok();
-                #[cfg(target_arch = "wasm32")]
-                let trigger_viewer_in_path = true;
-
-                let trigger_viewer_button = ui
-                    .add_enabled(
-                        marked_point.is_some() && trigger_viewer_in_path,
-                        egui::Button::new("triggers"),
-                    )
-                    .on_disabled_hover_ui(|ui| {
-                        if !trigger_viewer_in_path {
-                            ui.colored_label(Color32::RED, "trigger-viewer must be in PATH");
-                        }
-                        if marked_point.is_some() {
-                            ui.colored_label(Color32::RED, "exact one file must be opened/marked");
-                        }
-                    });
-
-                if trigger_viewer_button.clicked() {
-                    let filepath = marked_point.unwrap();
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        let mut command = tokio::process::Command::new("trigger-viewer");
-                        command.arg(filepath).arg("--preprocess").arg(
-                            serde_json::to_string(&self.processing_params.preprocess).unwrap(),
-                        );
-                        if numass_processing::print_mode::enabled() {
-                            command.arg("--printmode");
-                        }
-                        command.spawn().unwrap();
-                    }
-                    #[cfg(target_arch = "wasm32")]
-                    {
-                        let search = ViewerMode::Triggers {
-                            filepath: PathBuf::from(filepath),
-                            preprocess: self.processing_params.preprocess.clone(),
-                        }
-                        .to_query_string();
-                        window()
-                            .unwrap()
-                            .open_with_url(&format!("/?{search}"))
-                            .unwrap();
-                    }
-                }
-
-                #[cfg(not(target_arch = "wasm32"))]
-                let bundle_viewer_in_path = which("bundle-viewer").is_ok();
-                #[cfg(target_arch = "wasm32")]
-                let bundle_viewer_in_path = true;
-
-                let bundle_viewer_button = ui
-                    .add_enabled(
-                        marked_point.is_some() && bundle_viewer_in_path,
-                        egui::Button::new("bundles"),
-                    )
-                    .on_disabled_hover_ui(|ui| {
-                        if !bundle_viewer_in_path {
-                            ui.colored_label(Color32::RED, "bundle-viewer must be in PATH");
-                        }
-                        if marked_point.is_some() {
-                            ui.colored_label(Color32::RED, "exact one file must be opened/marked");
-                        }
-                    });
-
-                if bundle_viewer_button.clicked() {
-                    let filepath = marked_point.unwrap();
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        let mut command = tokio::process::Command::new("bundle-viewer");
-                        command
-                            .arg(filepath)
-                            .arg("--preprocess")
-                            .arg(serde_json::to_string(&self.processing_params.preprocess).unwrap())
-                            .arg("--process")
-                            .arg(serde_json::to_string(&self.processing_params.process).unwrap())
-                            .arg("--postprocess")
-                            .arg(
-                                serde_json::to_string(&self.processing_params.post_process)
-                                    .unwrap(),
-                            );
-                        if numass_processing::print_mode::enabled() {
-                            command.arg("--printmode");
-                        }
-                        command.spawn().unwrap();
-                    }
-                    #[cfg(target_arch = "wasm32")]
-                    {
-                        let search = ViewerMode::Bundles {
-                            filepath: PathBuf::from(filepath),
-                            preprocess: self.processing_params.preprocess.clone(),
-                            process: self.processing_params.process.clone(),
-                            postprocess: self.processing_params.post_process.clone(),
-                        }
-                        .to_query_string();
-                        window()
-                            .unwrap()
-                            .open_with_url(&format!("/?{search}"))
-                            .unwrap();
-                    }
-                }
-
+                subview::buttons(
+                    ui,
+                    marked_point.map(String::as_str),
+                    &self.processing_params,
+                    self.plot_mode,
+                    left_border..right_border,
+                );
                 ui.radio_value(&mut self.plot_mode, PlotMode::Histogram, "Hist");
                 ui.radio_value(&mut self.plot_mode, PlotMode::PPT, "PPT");
                 ui.radio_value(&mut self.plot_mode, PlotMode::PPV, "PPV");
