@@ -59,7 +59,7 @@ pub async fn process_point(
 
         #[cfg(target_arch = "wasm32")]
         {
-            let query = crate::process::HistParams {
+            let query = crate::query::HistParams {
                 preprocess: preprocess.clone(),
                 process: process.clone(),
                 postprocess: postprocess.cloned(),

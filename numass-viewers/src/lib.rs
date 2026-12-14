@@ -19,7 +19,7 @@ use numass_processing::{
 
 #[cfg(target_arch = "wasm32")]
 use numass_processing::{
-    process::{PointHistogramQuery, PointHistogramResult},
+    query::{PointHistogramQuery, PointHistogramResult},
     storage::api_url,
 };
 

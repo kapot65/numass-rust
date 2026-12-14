@@ -18,7 +18,8 @@ use pyo3_polars::PyDataFrame;
 use crate::error::{LoadPointError, NumassError};
 use crate::postprocess::{MergeChannelRule, PostProcessParams, PostProcessStep};
 use crate::preprocess::{PreprocessParams, TimestampParams};
-use crate::process::{Algorithm, HWResetParams, HistParams, ProcessParams};
+use crate::process::{Algorithm, HWResetParams, ProcessParams};
+use crate::query::HistParams;
 
 /// Ошибка пайплайна/загрузки → исключение Python (не паника, не BaseException).
 ///

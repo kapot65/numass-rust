@@ -4,12 +4,12 @@ pub extern crate polars;
 pub mod histogram;
 pub mod viewer; // TODO: move to numass-processing with viewer feature
 
+pub mod buffer;
 #[cfg(feature = "egui")]
 pub mod debug_egui;
 #[cfg(feature = "plotly")]
 pub mod debug_plotly;
 pub mod debug_trace;
-pub mod buffer;
 pub mod error;
 pub mod limits;
 pub mod palette;
@@ -37,4 +37,4 @@ mod web_copy;
 pub use python::stub_info;
 
 mod constants;
-mod query;
+pub mod query;
