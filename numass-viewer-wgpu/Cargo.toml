@@ -1,0 +1,31 @@
+[package]
+name = "numass-viewer-wgpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "data-viewer-wgpu"
+path = "src/main.rs"
+
+[dependencies]
+iced = { version = "0.14", features = ["wgpu", "fira-sans"] }
+iced_plot = { version = "0.6", features = ["canvas"] }
+iced-cube = { version = "=0.0.27", default-features = false, features = ["tree"] }
+numass_processing.workspace = true
+numass-viewer-core = { path = "../numass-viewer-core" }
+chrono = "0.4"
+serde_json.workspace = true
+rfd = "0.14.1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+iced = { version = "0.14", features = ["tokio"] }
+clap.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio.workspace = true
+iced_runtime = "0.14"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+console_error_panic_hook = "0.1"
