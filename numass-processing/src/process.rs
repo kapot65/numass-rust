@@ -398,13 +398,10 @@ fn position_ns(bin: usize) -> u64 {
 /// в `f32`, как раньше: канал расширяется одним проходом, буфер потока
 /// переиспользуется между кадрами (аллокаций на кадр нет).
 fn for_each_channel(input: &FrameIn<'_>, mut f: impl FnMut(u8, &[f32], usize)) {
-    for (channel, samples) in input.processed.iter() {
-        WIDE.with(|wide| {
-            let mut wide = wide.borrow_mut();
-            samples.samples.to_f32_into(&mut wide);
-            f(*channel, &wide, samples.delay);
-        });
-    }
+    let Ok(()) = try_for_each_channel(input, |channel, samples, delay| {
+        f(channel, samples, delay);
+        Ok::<_, std::convert::Infallible>(())
+    });
 }
 
 /// То же, но канал может вернуть ошибку: обход останавливается на первой.
