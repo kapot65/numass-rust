@@ -7,7 +7,7 @@ use numass_processing::{
     viewer::ViewerState,
 };
 
-use super::{Chart, Points, color};
+use super::{BatchLine, Chart, color};
 
 fn line(points: Vec<[f64; 2]>, label: String, tint: TraceColor, style: LineStyle) -> Series {
     let series = if points.len() == 1 {
@@ -96,58 +96,111 @@ impl Chart {
         Self::build(builder, Default::default(), 72.0)
     }
 
-    pub(super) fn histogram(points: &Points, applied: &ViewerState) -> Result<Self, String> {
+    fn histogram(applied: &ViewerState) -> PlotWidgetBuilder {
         let x_label = if applied.process.convert_to_kev {
             "Energy (keV)"
         } else {
             "Amplitude (ADC)"
         };
-        let mut builder = lines(x_label, "Count")
+        lines(x_label, "Count")
             .with_y_tick_formatter(|tick| format!("{:.0}", tick.value))
             .with_y_tick_producer(|min, max, height| {
                 default_tick_producer(min, max, height * 0.6)
                     .into_iter()
                     .filter(|tick| (tick.value - tick.value.round()).abs() < 1e-8)
                     .collect()
-            });
-        let mut peak = 0.0_f32;
-        let mut any = false;
-        for (index, (path, result)) in points.iter().enumerate() {
-            let hist = &result.histogram;
-            if hist.x.is_empty() {
-                continue;
-            }
-            let mut add = |label: String, tint: usize, counts: &[f32]| {
-                any = true;
-                peak = counts.iter().copied().fold(peak, f32::max);
-                line(
-                    steps(hist, counts),
-                    label,
-                    palette().channels.color(tint),
-                    LineStyle::solid(),
-                )
-            };
-            if points.len() == 1 {
-                for (&channel, counts) in &hist.channels {
-                    let id = usize::from(channel);
-                    builder = builder.add_series(add(format!("ch #{}", id + 1), id, counts));
-                }
-            } else {
-                let name = path
-                    .file_name()
-                    .unwrap_or(path.as_os_str())
-                    .to_string_lossy();
-                let label = format!("{} · {name}", index + 1);
-                builder = builder.add_series(add(label, index, &hist.merge_channels()));
-            }
-        }
-        if !any {
+            })
+    }
+
+    pub fn channels(hist: &PointHistogram, applied: &ViewerState) -> Result<Self, String> {
+        if hist.x.is_empty() || hist.channels.is_empty() {
             return Err("No histogram bins to plot".into());
         }
+        let mut builder = Self::histogram(applied);
+        let mut peak = 1.0_f32;
+        for (&channel, counts) in &hist.channels {
+            let id = usize::from(channel);
+            peak = counts.iter().copied().fold(peak, f32::max);
+            builder = builder.add_series(line(
+                steps(hist, counts),
+                format!("ch #{}", id + 1),
+                palette().channels.color(id),
+                LineStyle::solid(),
+            ));
+        }
         Self::build(
-            builder.with_y_lim(0.0, f64::from(peak.max(1.0))),
+            builder.with_y_lim(0.0, f64::from(peak)),
             Default::default(),
             64.0,
         )
+    }
+
+    pub fn batch(applied: &ViewerState) -> Result<Self, String> {
+        // iced_plot's built-in legend is an unscrollable column. Use the file
+        // checkboxes as its single source of visibility for multi-file plots.
+        Self::build(
+            Self::histogram(applied).disable_legend(),
+            Default::default(),
+            64.0,
+        )
+    }
+
+    pub fn add_file(
+        &mut self,
+        index: usize,
+        path: &std::path::Path,
+        hist: &PointHistogram,
+        visible: bool,
+    ) -> Result<(), String> {
+        let counts = hist.merge_channels();
+        let name = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy();
+        let label = format!("{} · {name}", index + 1);
+        let series = line(
+            steps(hist, &counts),
+            label.clone(),
+            palette().channels.color(index),
+            LineStyle::solid(),
+        );
+        let entry = BatchLine {
+            shape: series.id,
+            color: series.color,
+            label,
+            visible: true,
+        };
+        self.plot.autoscale_on_updates(true);
+        self.plot
+            .add_series(series)
+            .map_err(|e| format!("Cannot add {name}: {e:?}"))?;
+        self.peak = counts.into_iter().fold(self.peak, f32::max);
+        self.plot.set_y_lim(0.0, self.peak.into());
+        self.batch_lines.insert(index, entry);
+        self.set_visible(index, visible);
+        Ok(())
+    }
+
+    pub fn remove_file(&mut self, index: usize) {
+        if let Some(line) = self.batch_lines.remove(&index) {
+            self.plot.autoscale_on_updates(false);
+            self.plot
+                .remove_series(&line.shape)
+                .expect("registered batch series");
+        }
+    }
+
+    pub fn set_visible(&mut self, index: usize, visible: bool) {
+        if let Some(line) = self.batch_lines.get_mut(&index)
+            && line.visible != visible
+        {
+            self.plot
+                .update(iced_plot::PlotUiMessage::ToggleSeriesVisibility(line.shape));
+            line.visible = visible;
+            if !visible {
+                self.plot.clear_hover();
+                self.plot.clear_pick();
+            }
+        }
     }
 }

@@ -10,9 +10,9 @@ use iced_plot::{
     AxisLink, HoverPickEvent, PlotUiMessage, PlotWidget, PlotWidgetBuilder, PointId,
     default_tick_producer,
 };
-use numass_processing::{
-    debug_trace::TraceColor, query::PointHistogramResult, viewer::ViewerState,
-};
+#[cfg(test)]
+use numass_processing::viewer::ViewerState;
+use numass_processing::{debug_trace::TraceColor, query::PointHistogramResult};
 
 mod lines;
 mod scatter;
@@ -27,13 +27,23 @@ pub enum Mode {
     Ppv,
 }
 
-type Points = BTreeMap<PathBuf, Arc<PointHistogramResult>>;
+pub type Points = BTreeMap<PathBuf, Arc<PointHistogramResult>>;
 type Paths = Arc<HashMap<PointId, PathBuf>>;
 
+pub struct BatchLine {
+    shape: iced_plot::ShapeId,
+    pub label: String,
+    pub color: Color,
+    pub visible: bool,
+}
+
 pub struct Chart {
+    pub batch_lines: BTreeMap<usize, BatchLine>,
+    peak: f32,
     plot: PlotWidget,
     x: AxisLink,
     paths: Paths,
+    time_origin: Option<chrono::NaiveDateTime>,
     picked: Option<PointId>,
 }
 
@@ -42,13 +52,6 @@ fn color(c: TraceColor) -> Color {
 }
 
 impl Chart {
-    pub fn new(mode: Mode, points: &Points, applied: &ViewerState) -> Result<Self, String> {
-        match mode {
-            Mode::Histogram => Self::histogram(points, applied),
-            Mode::Ppt | Mode::Ppv => Self::scatter(mode, points, applied),
-        }
-    }
-
     fn build(builder: PlotWidgetBuilder, paths: Paths, spacing: f64) -> Result<Self, String> {
         let x = AxisLink::new();
         let viewport = x.clone();
@@ -67,9 +70,12 @@ impl Chart {
             .build()
             .map_err(|err| format!("Cannot build plot: {err:?}"))?;
         Ok(Self {
+            batch_lines: BTreeMap::new(),
+            peak: 1.0,
             plot,
             x,
             paths,
+            time_origin: None,
             picked: None,
         })
     }
@@ -114,7 +120,7 @@ impl Chart {
         self.paths.get(&self.picked?).map(PathBuf::as_path)
     }
 
-    /// Visible data coordinates after layout. PPT uses seconds from its earliest plotted point.
+    /// PPT keeps its original time origin when a reload removes the earliest point.
     pub fn x_range(&self) -> Option<Range<f64>> {
         let (center, half, _) = self.x.get();
         let range = center - half..center + half;

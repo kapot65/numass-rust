@@ -21,11 +21,7 @@ fn utc_label(origin: NaiveDateTime, seconds: f64) -> String {
 }
 
 impl Chart {
-    pub(super) fn scatter(
-        mode: Mode,
-        points: &Points,
-        applied: &ViewerState,
-    ) -> Result<Self, String> {
+    pub fn scatter(mode: Mode, points: &Points, applied: &ViewerState) -> Result<Self, String> {
         let mut rows: Vec<_> = points
             .iter()
             .filter_map(|(path, result)| {
@@ -90,7 +86,67 @@ impl Chart {
                 })
                 .collect(),
         );
-        let files = paths.clone();
+        let mut chart = Self::build(
+            builder.add_series(series),
+            paths,
+            if origin.is_some() { 190.0 } else { 72.0 },
+        )?;
+        chart.time_origin = origin;
+        chart.scatter_tooltips();
+        Ok(chart)
+    }
+
+    /// Keep the camera and UTC origin; only the surviving marker indices can change.
+    pub fn retain_points(&mut self, points: &Points) -> bool {
+        if self.paths.values().all(|path| points.contains_key(path)) {
+            return true;
+        }
+        let series_id = self.plot.series_ids()[0];
+        let mut positions = Vec::new();
+        let mut paths = std::collections::HashMap::new();
+        let mut picked = None;
+        for point_index in 0..self.paths.len() {
+            let old = PointId {
+                series_id,
+                point_index,
+            };
+            let path = &self.paths[&old];
+            if !points.contains_key(path) {
+                continue;
+            }
+            let new = PointId {
+                series_id,
+                point_index: positions.len(),
+            };
+            positions.push(
+                self.plot
+                    .point_position(old)
+                    .expect("registered scatter point"),
+            );
+            paths.insert(new, path.clone());
+            if self.picked == Some(old) {
+                picked = Some(new);
+            }
+        }
+        if positions.is_empty() {
+            return false;
+        }
+        self.plot.clear_hover();
+        self.plot.clear_pick();
+        self.plot.autoscale_on_updates(false);
+        self.plot.set_series_positions(&series_id, &positions);
+        self.paths = Arc::new(paths);
+        self.scatter_tooltips();
+        self.picked = picked;
+        if let Some(id) = picked {
+            self.plot.add_pick_point(id);
+        }
+        true
+    }
+
+    fn scatter_tooltips(&mut self) {
+        let files = self.paths.clone();
+        let origin = self.time_origin;
         let tooltip = move |ctx: TooltipContext<'_>, point: &mut HighlightPoint| {
             let path = files.get(&PointId {
                 series_id: ctx.series_id,
@@ -103,14 +159,13 @@ impl Chart {
             point.resize_marker(1.5);
             Some(format!("{}\n{x} · {:.5} s⁻¹", path.display(), point.y))
         };
-        let builder = builder
-            .with_hover_highlight_provider(tooltip.clone())
-            .with_pick_highlight_provider(move |ctx, point| {
+        self.plot
+            .set_hover_highlight_provider(Arc::new(tooltip.clone()));
+        self.plot
+            .set_pick_highlight_provider(Arc::new(move |ctx, point| {
                 point.color = color(palette().selection);
                 tooltip(ctx, point)
-            })
-            .add_series(series);
-        Self::build(builder, paths, if origin.is_some() { 190.0 } else { 72.0 })
+            }));
     }
 }
 

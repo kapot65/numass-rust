@@ -5459,6 +5459,8 @@ dependencies = [
  "iced-cube",
  "iced_plot",
  "iced_runtime",
+ "iced_wgpu",
+ "natord",
  "numass-processing",
  "numass-viewer-api",
  "numass-viewer-core",

@@ -45,6 +45,104 @@ fn render(viewer: &mut Viewer, renderer: &mut Renderer, cache: &mut Cache) -> Ve
 
 #[tokio::test]
 #[ignore = "Requires a wgpu adapter (hardware or software)"]
+async fn replacing_batch_releases_gpu_resources() {
+    use iced::wgpu;
+    use iced_wgpu::graphics::{Antialiasing, Shell};
+
+    // Keep the instance to count live handles, not driver allocator reservations.
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
+    let adapter = instance.request_adapter(&Default::default()).await.unwrap();
+    let (device, queue) = adapter.request_device(&Default::default()).await.unwrap();
+    let engine = iced_wgpu::Engine::new(
+        &adapter,
+        device,
+        queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        Some(Antialiasing::MSAAx4),
+        Shell::headless(),
+    );
+    let mut renderer =
+        Renderer::Primary(iced_wgpu::Renderer::new(engine, Font::DEFAULT, Pixels(16.)));
+    let mut viewer = super::tests::cached_batch(4).await;
+    let mut cache = Cache::default();
+    let mut sample = |viewer: &mut Viewer| {
+        render(viewer, &mut renderer, &mut cache);
+        let hub = instance.generate_report().unwrap().hub;
+        (
+            hub.textures.num_kept_from_user,
+            hub.render_pipelines.num_kept_from_user,
+        )
+    };
+    let initial = sample(&mut viewer);
+    let counts = (0..4)
+        .map(|_| {
+            viewer.redraw();
+            sample(&mut viewer)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(counts, [initial; 4]);
+    viewer.clear_chart();
+    assert!(sample(&mut viewer).1 < initial.1);
+}
+
+#[tokio::test]
+#[ignore = "Requires a wgpu adapter (hardware or software)"]
+async fn scroll_to_last_legend_checkbox_with_wgpu() {
+    let mut renderer = Renderer::new(Font::DEFAULT, Pixels(16.), Some("wgpu"))
+        .await
+        .unwrap();
+    let mut viewer = super::tests::cached_batch(177).await;
+    let mut cache = Cache::default();
+    let pixels = render(&mut viewer, &mut renderer, &mut cache);
+    // At 1280x800 the bottom of the chart pane contains the scrollable list.
+    // Exercise Iced's actual hit testing, not just the list of legend labels.
+    let send = |viewer: &mut Viewer, renderer: &mut Renderer, cache: &mut Cache, event, y| {
+        let mut ui = UserInterface::build(
+            viewer.view(),
+            Size::new(1280., 800.),
+            std::mem::take(cache),
+            renderer,
+        );
+        let mut messages = vec![];
+        let _ = ui.update(
+            &[Event::Mouse(event)],
+            mouse::Cursor::Available(iced::Point::new(377., y)),
+            renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        *cache = ui.into_cache();
+        for message in messages {
+            let _ = viewer.update(message);
+        }
+    };
+    send(
+        &mut viewer,
+        &mut renderer,
+        &mut cache,
+        mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels { x: 0., y: -10000. },
+        },
+        700.,
+    );
+    let scrolled = render(&mut viewer, &mut renderer, &mut cache);
+    assert!(
+        pixels[640 * 1280 * 4..750 * 1280 * 4] != scrolled[640 * 1280 * 4..750 * 1280 * 4],
+        "legend did not scroll"
+    );
+    send(
+        &mut viewer,
+        &mut renderer,
+        &mut cache,
+        mouse::Event::ButtonPressed(mouse::Button::Left),
+        747.,
+    );
+    assert!(!viewer.catalog.is_checked(viewer.run.files[&176].node));
+    assert_eq!(viewer.run.points(&viewer.catalog).len(), 176);
+}
+
+#[tokio::test]
+#[ignore = "Requires a wgpu adapter (hardware or software)"]
 async fn render_real_point_with_wgpu() {
     let mut renderer = Renderer::new(Font::DEFAULT, Pixels(16.), Some("wgpu"))
         .await

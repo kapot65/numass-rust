@@ -1,5 +1,8 @@
 use crate::source::Source;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use iced::widget::{button, checkbox, column, row, scrollable, text, text_input};
 use iced::{Element, Fill, Task};
@@ -15,18 +18,47 @@ pub enum Message {
     Listed(usize, Result<FSRepr, NumassError>),
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum Entry {
     Folder(PathBuf),
     File(PathBuf),
-    Failed,
+    Failed(String),
+}
+
+impl Entry {
+    fn from_listing(item: Result<FSRepr, NumassError>) -> Self {
+        match item {
+            Ok(FSRepr::Directory { path, .. }) => Self::Folder(path),
+            Ok(FSRepr::File { path, .. }) => Self::File(path),
+            Err(err) => Self::Failed(err.to_string()),
+        }
+    }
+
+    fn node(&self, id: usize) -> tree::Node<usize> {
+        match self {
+            Self::Folder(path) => tree::node(id, label(path)).folder().lazy(),
+            Self::File(path) => tree::node(id, label(path)).file(),
+            Self::Failed(err) => tree::node(id, format!("Error: {err}")).disabled(true),
+        }
+    }
+}
+
+#[derive(Default)]
+struct BranchState {
+    expanded: Vec<usize>,
+    loading: Vec<usize>,
+    checked: Vec<usize>,
 }
 
 pub struct Catalog {
     pub source: Source,
     tree: tree::State<usize>,
     filter: String,
+    pub selection_revision: u64,
     // Stable IDs within one catalog. The parent scopes task messages to that instance.
-    entries: Vec<Entry>,
+    entries: HashMap<usize, Entry>,
+    next_id: usize,
+    warning: Option<String>,
 }
 
 fn label(path: &Path) -> String {
@@ -45,82 +77,177 @@ impl Catalog {
         let mut catalog = Self {
             source,
             tree: tree::State::new([node]).with_mode(tree::Mode::Checkbox),
-            entries: vec![Entry::Folder(root)],
+            entries: HashMap::from([(0, Entry::Folder(root))]),
+            next_id: 1,
+            warning: None,
             filter: String::new(),
+            selection_revision: 0,
         };
         let load = catalog.update(Message::Tree(Event::Expand(0)));
         (catalog, load)
     }
 
+    fn list(&self, id: usize, path: &Path) -> Task<Message> {
+        Task::perform(self.source.clone().list(path.to_owned()), move |result| {
+            Message::Listed(id, result)
+        })
+    }
+
+    pub fn reload(&mut self, root: &Path) -> Task<Message> {
+        self.warning = None;
+        Task::batch(self.entries.iter().filter_map(|(&id, entry)| match entry {
+            _ if id == 0 => Some(self.list(id, root)),
+            Entry::Folder(path) if self.tree.is_loaded(id) || self.tree.is_loading(id) => {
+                Some(self.list(id, path))
+            }
+            _ => None,
+        }))
+    }
+
     pub fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
             Message::Filter(filter) => self.filter = filter,
-            Message::Deselect => self.clear(),
-            Message::SelectVisible => self.select_visible(),
+            Message::Deselect => {
+                self.clear();
+                self.selection_revision += 1;
+            }
+            Message::SelectVisible => {
+                self.select_visible();
+                self.selection_revision += 1;
+            }
             Message::Tree(event) => match self.tree.update(event) {
                 Some(tree::Output::Load(ids)) => {
                     return Task::batch(ids.into_iter().filter_map(|id| {
-                        let Entry::Folder(path) = &self.entries[id] else {
+                        let Entry::Folder(path) = &self.entries[&id] else {
                             return None;
                         };
-                        Some(Task::perform(
-                            self.source.clone().list(path.clone()),
-                            move |result| Message::Listed(id, result),
-                        ))
+                        Some(self.list(id, path))
                     }));
                 }
+                Some(tree::Output::Checked(_)) => self.selection_revision += 1,
                 Some(tree::Output::Activated(id)) => {
                     return self.update(Message::Tree(Event::Toggle(id)));
                 }
                 _ => {}
             },
             Message::Listed(id, result) => {
-                if !self.tree.is_loading(id) {
-                    return Task::none();
+                if !self.entries.contains_key(&id) {
+                    return Task::none(); // Parent refresh already removed this branch.
                 }
-                let children = match result {
-                    Ok(FSRepr::Directory { children, .. }) => children,
-                    other if id == 0 => {
-                        let checked = self.tree.check_state(id).is_checked();
-                        self.entries.clear();
-                        self.tree =
-                            tree::State::new([self.add(other)]).with_mode(tree::Mode::Checkbox);
-                        self.tree.update(Event::Check(id, checked));
-                        return Task::none();
+                match result {
+                    Err(NumassError::Load(numass_processing::error::LoadPointError::Io(error)))
+                        if id == 0 && error.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        self.replace_root(Entry::Failed(error.to_string()));
                     }
-                    other => vec![other],
-                };
-                let mut nodes: Vec<_> = children.into_iter().map(|child| self.add(child)).collect();
-                nodes.sort_by(|a, b| a.label.cmp(&b.label));
-                self.tree
-                    .update(Event::Received(vec![tree::loaded(id, nodes)]));
+                    Err(error) if self.tree.is_loaded(id) => {
+                        self.warning = Some(format!("Cannot refresh: {error}"));
+                    }
+                    Ok(FSRepr::Directory { path, children, .. }) => {
+                        if id == 0 && !matches!(self.entries[&0], Entry::Folder(_)) {
+                            self.replace_root(Entry::Folder(path));
+                            self.tree.update(Event::Expand(0));
+                        }
+                        self.receive(id, children);
+                    }
+                    other if id == 0 => self.replace_root(Entry::from_listing(other)),
+                    other => self.receive(id, vec![other]),
+                }
             }
         }
         Task::none()
     }
 
-    fn add(&mut self, child: Result<FSRepr, NumassError>) -> tree::Node<usize> {
-        let id = self.entries.len();
-        match child {
-            Ok(FSRepr::File { path, .. }) => {
-                let node = tree::node(id, label(&path)).file();
-                self.entries.push(Entry::File(path));
-                node
-            }
-            Ok(FSRepr::Directory { path, .. }) => {
-                let node = tree::node(id, label(&path)).folder().lazy();
-                self.entries.push(Entry::Folder(path));
-                node
-            }
-            Err(err) => {
-                self.entries.push(Entry::Failed);
-                tree::node(id, format!("Error: {err}")).disabled(true)
+    fn replace_root(&mut self, entry: Entry) {
+        if self.entries[&0] == entry {
+            return;
+        }
+        let checked = self.tree.is_loading(0) && self.is_checked(0);
+        self.tree = tree::State::new([entry.node(0)]).with_mode(tree::Mode::Checkbox);
+        self.entries = HashMap::from([(0, entry)]);
+        self.tree.update(Event::Check(0, checked));
+    }
+
+    fn receive(&mut self, id: usize, children: Vec<Result<FSRepr, NumassError>>) {
+        let refresh = self.tree.is_loaded(id);
+        if refresh && let Some(error) = children.iter().find_map(|item| item.as_ref().err()) {
+            // An incomplete listing is not evidence that a file disappeared.
+            self.warning = Some(format!("Incomplete listing: {error}"));
+            return;
+        }
+        let mut old: HashMap<_, _> = self
+            .tree
+            .children(id)
+            .iter()
+            .map(|&child| (self.entries[&child].clone(), child))
+            .collect();
+        let mut ids = Vec::with_capacity(children.len());
+        let mut changed = !refresh;
+        for entry in children.into_iter().map(Entry::from_listing) {
+            ids.push(old.remove(&entry).unwrap_or_else(|| {
+                changed = true;
+                let next = self.next_id;
+                self.next_id += 1;
+                self.entries.insert(next, entry);
+                next
+            }));
+        }
+        if !changed && old.is_empty() {
+            return;
+        }
+        // Received replaces the full subtree in iced-cube, even for unchanged folders.
+        let mut state = BranchState::default();
+        let mut nodes: Vec<_> = ids
+            .into_iter()
+            .map(|child| self.branch(child, &mut state))
+            .collect();
+        nodes.sort_by(|a, b| natord::compare(&a.label, &b.label));
+        if refresh {
+            self.tree.update(Event::Check(id, false));
+        }
+        self.tree
+            .update(Event::Received(vec![tree::loaded(id, nodes)]));
+        if !old.is_empty() {
+            self.entries.retain(|key, _| self.tree.node(*key).is_some());
+        }
+        for child in state.loading {
+            self.tree.set_loading(child);
+        }
+        for child in state.expanded {
+            self.tree.update(Event::Expand(child));
+        }
+        for child in state.checked {
+            if !self.is_checked(child) {
+                self.tree.update(Event::Check(child, true));
             }
         }
     }
 
+    fn branch(&self, id: usize, state: &mut BranchState) -> tree::Node<usize> {
+        let node = self.entries[&id].node(id);
+        if self.is_checked(id) {
+            state.checked.push(id);
+        }
+        if self.tree.is_expanded(id) {
+            state.expanded.push(id);
+        }
+        if self.tree.is_loading(id) {
+            state.loading.push(id);
+        }
+        if matches!(self.entries[&id], Entry::Folder(_)) && self.tree.is_loaded(id) {
+            node.children(
+                self.tree
+                    .children(id)
+                    .iter()
+                    .map(|&child| self.branch(child, state)),
+            )
+        } else {
+            node
+        }
+    }
+
     fn matching_file(&self, id: usize) -> Option<&Path> {
-        match &self.entries[id] {
+        match &self.entries[&id] {
             Entry::File(path)
                 if self.filter.is_empty() || path.to_string_lossy().contains(&self.filter) =>
             {
@@ -179,6 +306,9 @@ impl Catalog {
             }
         };
         column![
+            self.warning
+                .as_deref()
+                .map(|warning| text(warning).size(13)),
             text_input("Filter visible paths", &self.filter).on_input(Message::Filter),
             row![
                 button("Select visible").on_press(Message::SelectVisible),
@@ -191,19 +321,35 @@ impl Catalog {
         .into()
     }
 
+    pub fn contains_file(&self, id: usize, path: &Path) -> bool {
+        matches!(self.entries.get(&id), Some(Entry::File(current)) if current == path)
+    }
+
+    pub fn is_checked(&self, id: usize) -> bool {
+        self.tree.check_state(id).is_checked()
+    }
+
+    #[cfg(test)]
     pub fn selected(&self) -> Vec<PathBuf> {
+        self.selected_files()
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect()
+    }
+
+    pub fn selected_files(&self) -> Vec<(usize, PathBuf)> {
         self.tree
             .checked()
             .into_iter()
-            .filter_map(|id| match &self.entries[id] {
-                Entry::File(path) => Some(path.clone()),
+            .filter_map(|id| match &self.entries[&id] {
+                Entry::File(path) => Some((id, path.clone())),
                 _ => None,
             })
             .collect()
     }
 
     /// Clear checks, including collapsed folders, without discarding loaded listings.
-    pub fn clear(&mut self) {
+    fn clear(&mut self) {
         self.tree.update(Event::Check(0, false));
     }
 }
@@ -227,6 +373,21 @@ mod tests {
             modified: SystemTime::UNIX_EPOCH,
             load_state: Default::default(),
         }
+    }
+
+    #[test]
+    fn points_are_checked_in_natural_tree_order() {
+        let (mut catalog, _) = Catalog::new(PathBuf::new(), Source::default());
+        let files = ["p100(30s)", "p10(30s)", "p2(30s)", "p1(30s)"];
+        let _ = catalog.update(Message::Listed(
+            0,
+            Ok(listing("", files.map(|s| Ok(file(s))).into())),
+        ));
+        let _ = catalog.update(Message::SelectVisible);
+        assert_eq!(
+            catalog.selected(),
+            ["p1(30s)", "p2(30s)", "p10(30s)", "p100(30s)"].map(PathBuf::from)
+        );
     }
 
     #[test]
@@ -279,6 +440,52 @@ mod tests {
         let _ = catalog.update(Message::Tree(Event::Collapse(1)));
         let _ = catalog.update(Message::Deselect);
         assert!(catalog.selected().is_empty());
+    }
+
+    #[test]
+    fn reload_reconciles_loaded_branches_by_path_even_when_collapsed() {
+        let (mut catalog, _) = Catalog::new("data".into(), Source::default());
+        let folder = || Ok(FSRepr::new("data/set".into()));
+        let _ = catalog.update(Message::Listed(0, Ok(listing("data", vec![folder()]))));
+        let _ = catalog.update(Message::Tree(Event::Expand(1)));
+        let _ = catalog.update(Message::Listed(
+            1,
+            Ok(listing(
+                "data/set",
+                vec![Ok(file("data/set/p2")), Ok(file("data/set/p3"))],
+            )),
+        ));
+        let _ = catalog.update(Message::SelectVisible);
+        let _ = catalog.update(Message::Filter("p2".into()));
+        let _ = catalog.update(Message::Listed(
+            0,
+            Ok(listing("data", vec![Ok(file("data/new")), folder()])),
+        ));
+        assert_eq!(catalog.tree.visible().len(), 5);
+        assert!(catalog.tree.is_expanded(1));
+        assert_eq!(catalog.selected().len(), 2);
+        let _ = catalog.update(Message::Tree(Event::Collapse(1)));
+        assert_eq!(catalog.reload(Path::new("data")).units(), 2);
+        let _ = catalog.update(Message::Listed(
+            1,
+            Ok(listing(
+                "data/set",
+                vec![Ok(file("data/set/p10")), Ok(file("data/set/p2"))],
+            )),
+        ));
+        assert!(!catalog.tree.is_expanded(1));
+        assert_eq!(catalog.filter, "p2");
+        assert_eq!(
+            catalog.selected_files(),
+            [(2, PathBuf::from("data/set/p2"))]
+        );
+        let _ = catalog.update(Message::Filter(String::new()));
+        let _ = catalog.update(Message::Tree(Event::Expand(1)));
+        let _ = catalog.update(Message::SelectVisible);
+        assert_eq!(
+            catalog.selected(),
+            ["data/new", "data/set/p2", "data/set/p10"].map(PathBuf::from)
+        );
     }
 
     #[test]

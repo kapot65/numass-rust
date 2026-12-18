@@ -1,13 +1,11 @@
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 
 use crate::source::Source;
-use iced::{
-    Task,
-    futures::{StreamExt, stream},
-    task::Handle,
-};
+use iced::Task;
 use iced_plot::PlotUiMessage;
-use numass_processing::{limits, query::PointHistogramResult, viewer::ViewerState};
+use numass_processing::query::PointHistogramResult;
+#[cfg(test)]
+use numass_processing::viewer::ViewerState;
 
 use crate::{
     catalog::{self, Catalog},
@@ -18,6 +16,8 @@ use crate::{
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod headless;
 mod panels;
+mod run;
+use run::Run;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 mod view;
@@ -44,57 +44,10 @@ pub enum Message {
     Open,
     #[cfg(not(target_arch = "wasm32"))]
     Folder(Option<PathBuf>),
-    Loaded(u64, PathBuf, Loaded),
+    Loaded(u64, usize, Loaded),
+    ToggleLegend,
     Mode(Mode),
     Plot(u64, Box<PlotUiMessage>),
-}
-
-#[derive(Default)]
-struct Run {
-    id: u64,
-    applied: Arc<ViewerState>,
-    points: BTreeMap<PathBuf, Arc<PointHistogramResult>>,
-    errors: Vec<String>,
-    total: usize,
-    loading: Option<Handle>,
-}
-
-impl Run {
-    fn finished(&self) -> usize {
-        self.points.len() + self.errors.len()
-    }
-
-    fn start(
-        id: u64,
-        paths: Vec<PathBuf>,
-        settings: ViewerState,
-        source: Source,
-    ) -> (Self, Task<Message>) {
-        let total = paths.len();
-        let applied = Arc::new(settings);
-        let settings = applied.clone();
-        // On the web the processing semaphore lives on the server. Don't enqueue
-        // the entire directory as concurrent HTTP requests in the browser.
-        let loads = stream::iter(paths)
-            .map(move |path| {
-                let settings = settings.clone();
-                let source = source.clone();
-                async move {
-                    let result = source.histogram(&path, &settings).await.map(Arc::new);
-                    Message::Loaded(id, path, result)
-                }
-            })
-            .buffer_unordered(limits::limit().unwrap_or(6));
-        let (task, handle) = Task::run(loads, std::convert::identity).abortable();
-        let run = Self {
-            id,
-            applied,
-            total,
-            loading: Some(handle.abort_on_drop()),
-            ..Self::default()
-        };
-        (run, task)
-    }
 }
 
 pub struct Viewer {
@@ -106,11 +59,15 @@ pub struct Viewer {
     run: Run,
     mode: Mode,
     chart: Option<Chart>,
+    // Keep the file legend and camera while inspecting one point's channels.
+    saved_batch: Option<Chart>,
     chart_id: u64,
     preview: Option<PathBuf>,
     exporting: bool,
     canvas: bool,
     first_frame: bool,
+    scatter_dirty: bool,
+    legend_open: bool,
     notice: String,
 }
 
@@ -126,11 +83,14 @@ impl Viewer {
             run: Run::default(),
             mode: Mode::Histogram,
             chart: None,
+            saved_batch: None,
             chart_id: 0,
             preview: None,
             exporting: false,
             canvas: false,
             first_frame: false,
+            scatter_dirty: false,
+            legend_open: true,
             notice: String::new(),
         };
         let startup = list.map(|m| Message::Catalog(0, m));
@@ -147,17 +107,22 @@ impl Viewer {
     }
 
     fn can_export(&self) -> bool {
-        self.chart.is_some() && self.preview.is_none() && !self.exporting
+        self.chart.is_some()
+            && self.preview.is_none()
+            && !self.exporting
+            && self.run.loading.is_none()
+            && self.run.visible(&self.catalog).next().is_some()
     }
 
     fn sample_path(&self) -> Option<&std::path::Path> {
         let chart = self.chart.as_ref()?;
-        if self.preview.is_some() {
+        if self.preview.is_some() || self.run.loading.is_some() {
             return None;
         }
         chart.selected().or_else(|| {
-            (self.run.points.len() == 1)
-                .then(|| self.run.points.first_key_value().unwrap().0.as_path())
+            let mut points = self.run.visible(&self.catalog);
+            let (path, _) = points.next()?;
+            points.next().is_none().then_some(path)
         })
     }
 
@@ -165,7 +130,9 @@ impl Viewer {
         self.chart_id += 1;
         self.preview = None;
         self.first_frame = false;
+        self.scatter_dirty = false;
         self.chart = None;
+        self.saved_batch = None;
         self.notice.clear();
     }
 
@@ -178,37 +145,11 @@ impl Viewer {
     pub fn subscription(&self) -> iced::Subscription<Message> {
         // iced_plot 0.6 resolves the theme during draw, but constructs tick labels
         // in view. Rebuild once after the first draw, even if the cursor is idle.
-        if self.first_frame {
+        if self.first_frame || self.scatter_dirty {
             iced::window::frames().map(|_| Message::FirstFrame)
         } else {
             iced::Subscription::none()
         }
-    }
-
-    fn redraw(&mut self) {
-        self.clear_chart();
-        if self.run.loading.is_none() && !self.run.points.is_empty() {
-            match Chart::new(self.mode, &self.run.points, &self.run.applied) {
-                Ok(chart) => self.show(chart),
-                Err(error) => self.notice = error,
-            }
-        }
-    }
-
-    fn apply(&mut self) -> Result<Task<Message>, String> {
-        let paths = self.catalog.selected();
-        if paths.is_empty() {
-            return Err("Select at least one file in an expanded folder".into());
-        }
-        let (run, task) = Run::start(
-            self.run.id + 1,
-            paths,
-            self.parameters.settings()?,
-            self.catalog.source.clone(),
-        );
-        self.run = run;
-        self.clear_chart();
-        Ok(task)
     }
 
     pub fn update(&mut self, msg: Message) -> Task<Message> {
@@ -216,7 +157,16 @@ impl Viewer {
             Message::Resize(event) => panels::resize(&mut self.panes, event),
             Message::Catalog(id, m) => {
                 if id == self.catalog_id {
-                    return self.catalog.update(m).map(move |m| Message::Catalog(id, m));
+                    let before = self.catalog.selection_revision;
+                    let listed = matches!(m, catalog::Message::Listed(..));
+                    let task = self.catalog.update(m);
+                    if listed {
+                        self.prune_missing();
+                    }
+                    if before != self.catalog.selection_revision && self.run.finished() > 0 {
+                        self.selection_changed();
+                    }
+                    return task.map(move |m| Message::Catalog(id, m));
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -229,26 +179,36 @@ impl Viewer {
             Message::Folder(folder) => {
                 if let Some(path) = folder {
                     self.root = path;
-                    self.catalog.source = Source::default();
-                    return self.update(Message::Reload);
+                    self.catalog_id += 1;
+                    let id = self.catalog_id;
+                    let (catalog, list) = Catalog::new(self.root.clone(), Source::default());
+                    self.catalog = catalog;
+                    self.run = Run {
+                        id: self.run.id + 1,
+                        ..Run::default()
+                    };
+                    self.clear_chart();
+                    return list.map(move |m| Message::Catalog(id, m));
                 }
             }
             Message::Reload => {
                 self.catalog_id += 1;
                 let id = self.catalog_id;
-                let (catalog, list) = Catalog::new(self.root.clone(), self.catalog.source.clone());
-                self.catalog = catalog;
-                self.run = Run {
-                    id: self.run.id + 1,
-                    ..Run::default()
-                };
-                self.clear_chart();
-                return list.map(move |m| Message::Catalog(id, m));
+                return self
+                    .catalog
+                    .reload(&self.root)
+                    .map(move |m| Message::Catalog(id, m));
             }
-            Message::FirstFrame => self.first_frame = false,
+            Message::ToggleLegend => self.legend_open = !self.legend_open,
+            Message::FirstFrame => {
+                self.first_frame = false;
+                if self.scatter_dirty {
+                    self.redraw();
+                }
+            }
             Message::Canvas(enabled) => {
                 self.canvas = enabled;
-                if let Some(chart) = &mut self.chart {
+                for chart in self.chart.iter_mut().chain(&mut self.saved_batch) {
                     chart.set_canvas(enabled);
                 }
             }
@@ -283,7 +243,7 @@ impl Viewer {
                     return Task::perform(
                         crate::export::save(
                             self.mode,
-                            self.run.points.clone(),
+                            self.run.points(&self.catalog),
                             self.run.applied.clone(),
                         ),
                         move |result| Message::Exported(id, result),
@@ -301,19 +261,21 @@ impl Viewer {
                 Ok(task) => return task,
                 Err(error) => self.notice = error,
             },
-            Message::Loaded(id, path, result) => {
+            Message::Loaded(id, index, result) => {
                 if id != self.run.id || self.run.loading.is_none() {
                     return Task::none();
                 }
-                match result {
-                    Ok(point) => {
-                        self.run.points.insert(path, point);
-                    }
-                    Err(error) => self.run.errors.push(format!("{}: {error}", path.display())),
+                if !self.run.record(index, result) {
+                    return Task::none();
                 }
-                if self.run.finished() == self.run.total {
-                    self.run.loading = None;
+                if self.mode == Mode::Histogram && self.run.files.len() > 1 {
+                    self.append_histogram(index);
+                    self.sync_channels();
+                } else if self.run.loading.is_none() || self.chart.is_none() {
                     self.redraw();
+                } else {
+                    // Scatter uses one series ordered by time; coalesce arrivals per frame.
+                    self.scatter_dirty = true;
                 }
             }
             Message::Mode(mode) => {

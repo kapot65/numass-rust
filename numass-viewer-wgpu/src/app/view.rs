@@ -1,8 +1,20 @@
-use super::{Message, Mode, Viewer, panels::Panel};
+use super::{Message, Mode, Viewer, catalog, panels::Panel};
 use iced::{
     Element, Fill,
-    widget::{PaneGrid, button, column, container, pane_grid, row, scrollable, text},
+    widget::{
+        PaneGrid, button, checkbox, column, container, pane_grid, row, rule, scrollable, text,
+    },
 };
+use iced_cube::tree::Event;
+
+fn divider() -> Element<'static, Message> {
+    rule::vertical(2)
+        .style(|theme: &iced::Theme| rule::Style {
+            color: theme.palette().text.scale_alpha(0.42),
+            ..rule::default(theme)
+        })
+        .into()
+}
 
 impl Viewer {
     fn chart_panel(&self) -> Element<'_, Message> {
@@ -24,6 +36,12 @@ impl Viewer {
         }))
         .spacing(6);
         let plot = match &self.chart {
+            Some(chart)
+                if !chart.batch_lines.is_empty()
+                    && chart.batch_lines.values().all(|line| !line.visible) =>
+            {
+                container(text("All curves hidden")).center(Fill).into()
+            }
             Some(chart) => chart
                 .view()
                 .map(|m| Message::Plot(self.chart_id, Box::new(m))),
@@ -32,7 +50,7 @@ impl Viewer {
             }
             None => container(text(if self.run.loading.is_some() {
                 "Processing…"
-            } else if self.run.total > 0 {
+            } else if !self.run.files.is_empty() {
                 "No plot available"
             } else {
                 "Select points, then press Apply"
@@ -44,10 +62,48 @@ impl Viewer {
             .spacing(8)
             .width(Fill)
             .height(Fill);
+        if let Some(chart) = self.saved_batch.as_ref().or(self.chart.as_ref())
+            && !chart.batch_lines.is_empty()
+        {
+            let lines = &chart.batch_lines;
+            let shown = lines.values().filter(|line| line.visible).count();
+            let arrow = if self.legend_open { "▼" } else { "▶" };
+            center = center.push(
+                button(text(format!("{arrow} Legend · {shown} / {}", lines.len())).size(13))
+                    .style(button::secondary)
+                    .on_press(Message::ToggleLegend),
+            );
+            if self.legend_open {
+                let entries = column(lines.iter().map(|(&index, line)| {
+                    let node = self.run.files[&index].node;
+                    let catalog_id = self.catalog_id;
+                    let color = line.color;
+                    let swatch = container("")
+                        .width(12)
+                        .height(12)
+                        .style(move |_| color.into());
+                    let toggle = checkbox(line.visible)
+                        .label(line.label.as_str())
+                        .text_size(13)
+                        .size(14)
+                        .on_toggle(move |checked| {
+                            Message::Catalog(
+                                catalog_id,
+                                catalog::Message::Tree(Event::Check(node, checked)),
+                            )
+                        });
+                    row![swatch, toggle].align_y(iced::Center).spacing(6).into()
+                }))
+                .spacing(4)
+                .padding(2)
+                .width(Fill);
+                center = center.push(container(scrollable(entries)).max_height(144).width(Fill));
+            }
+        }
         if !self.run.errors.is_empty() {
             center = center.push(
                 scrollable(column(
-                    self.run.errors.iter().map(|e| text(e).size(13).into()),
+                    self.run.errors.values().map(|e| text(e).size(13).into()),
                 ))
                 .height(80),
             );
@@ -78,7 +134,7 @@ impl Viewer {
                     text(format!(
                         "{} / {} · {} failed",
                         self.run.finished(),
-                        self.run.total,
+                        self.run.files.len(),
                         self.run.errors.len()
                     )),
                     iced::widget::checkbox(self.canvas)
@@ -96,7 +152,10 @@ impl Viewer {
                     .catalog
                     .view()
                     .map(|m| Message::Catalog(self.catalog_id, m)),
-                Panel::Chart => self.chart_panel(),
+                Panel::Chart => row![divider(), self.chart_panel(), divider()]
+                    .spacing(5)
+                    .height(Fill)
+                    .into(),
                 Panel::Parameters => scrollable(self.parameters.view().map(Message::Parameters))
                     .width(Fill)
                     .height(Fill)
@@ -106,7 +165,7 @@ impl Viewer {
         })
         .spacing(10)
         .min_size(160)
-        .on_resize(4, Message::Resize);
+        .on_resize(6, Message::Resize);
         let detail = if !self.notice.is_empty() {
             self.notice.clone()
         } else if let Some(path) = &self.preview {
@@ -121,7 +180,7 @@ impl Viewer {
                 Mode::Histogram => "ADC",
             };
             format!(
-                "X: {:.3} – {:.3} {axis} · Export uses the last applied selection",
+                "X: {:.3} – {:.3} {axis} · Export uses checked results",
                 range.start, range.end
             )
         } else {

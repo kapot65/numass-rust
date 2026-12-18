@@ -53,6 +53,19 @@ impl Source {
         if let Some(remote) = self.remote {
             return webdav_list(remote, path).await;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // FSRepr::ls flattens I/O errors to text. Confirm absence before
+            // treating a failed refresh as deletion of the local root.
+            let result = numass_viewer_api::list(path.clone()).await;
+            if result.is_err()
+                && let Err(error) = tokio::fs::metadata(path).await
+            {
+                return Err(numass_processing::error::LoadPointError::Io(error.into()).into());
+            }
+            result
+        }
+        #[cfg(target_arch = "wasm32")]
         numass_viewer_api::list(path).await
     }
 

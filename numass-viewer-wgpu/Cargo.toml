@@ -18,6 +18,7 @@ numass-viewer-core = { path = "../numass-viewer-core" }
 numass-viewer-api = { path = "../numass-viewer-api" }
 chrono = "0.4"
 serde_json.workspace = true
+natord = "1.0.9"
 rfd = "0.14.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -32,6 +33,7 @@ url = "2.5"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 iced_runtime = "0.14"
+iced_wgpu = "0.14"
 axum = "0.8"
 dav-server = { version = "0.11", default-features = false, features = ["localfs"] }
 

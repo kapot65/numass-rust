@@ -28,12 +28,13 @@ fn point(hv: f32, millis: i64, seconds: f64) -> Arc<PointHistogramResult> {
 #[test]
 fn empty_inputs_do_not_build_empty_series() {
     let state = ViewerState::default();
-    for mode in [Mode::Histogram, Mode::Ppt, Mode::Ppv] {
-        assert!(Chart::new(mode, &Points::new(), &state).is_err());
+    assert!(Chart::channels(&PointHistogram::new(0.0..2.0, 2), &state).is_err());
+    for mode in [Mode::Ppt, Mode::Ppv] {
+        assert!(Chart::scatter(mode, &Points::new(), &state).is_err());
     }
     let skipped = BTreeMap::from([("skipped".into(), point(100.0, 0, 0.0))]);
     for mode in [Mode::Ppt, Mode::Ppv] {
-        assert!(Chart::new(mode, &skipped, &state).is_err());
+        assert!(Chart::scatter(mode, &skipped, &state).is_err());
     }
     assert!(Chart::curves(DebugTrace::default()).is_err());
     assert!(Chart::stress(0).is_err());
@@ -76,10 +77,9 @@ fn raw_trace_uses_original_nanosecond_coordinates() {
 
 #[test]
 fn histogram_steps_follow_bin_edges_and_merge_only_within_each_file() {
-    let mut points = BTreeMap::from([("a/file".into(), point(10.0, 0, 0.0))]);
-    let build =
-        |points: &Points| Chart::new(Mode::Histogram, points, &ViewerState::default()).unwrap();
-    let by_channel = build(&points);
+    let mut points = Points::from([("a/file".into(), point(10.0, 0, 0.0))]);
+    let state = ViewerState::default();
+    let by_channel = Chart::channels(&points.values().next().unwrap().histogram, &state).unwrap();
     assert_eq!(by_channel.plot.series_ids().len(), 2);
     for series_id in by_channel.plot.series_ids() {
         for (point_index, expected) in [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [2.0, 0.0]]
@@ -96,7 +96,12 @@ fn histogram_steps_follow_bin_edges_and_merge_only_within_each_file() {
         }
     }
     points.insert("b/file".into(), point(20.0, 0, 1.0));
-    let mut by_file = build(&points);
+    let mut by_file = Chart::batch(&state).unwrap();
+    for (index, (path, result)) in points.iter().enumerate() {
+        by_file
+            .add_file(index, path, &result.histogram, true)
+            .unwrap();
+    }
     assert_eq!(by_file.plot.series_ids().len(), 2);
     for series_id in by_file.plot.series_ids() {
         let id = PointId {
@@ -117,7 +122,7 @@ fn widget_events_publish_initial_range_pick_and_pan() {
         ("a/skipped".into(), point(0.0, 0, 0.0)),
         ("b/actual".into(), point(15_000.0, 0, 1.0)),
     ]);
-    let mut chart = Chart::new(Mode::Ppv, &points, &ViewerState::default()).unwrap();
+    let mut chart = Chart::scatter(Mode::Ppv, &points, &ViewerState::default()).unwrap();
     let bounds = Rectangle::with_size(Size::new(800.0, 500.0));
     let position = bounds.center();
     let mut state = Default::default();
@@ -154,7 +159,11 @@ fn widget_events_publish_initial_range_pick_and_pan() {
     assert!(panned.start < range.start && panned.end < range.end);
 
     // Iced retains the shader state when replacing a chart in the same widget slot.
-    let mut replacement = Chart::new(Mode::Histogram, &points, &ViewerState::default()).unwrap();
+    let mut replacement = Chart::channels(
+        &points.values().next().unwrap().histogram,
+        &ViewerState::default(),
+    )
+    .unwrap();
     send(&mut replacement, mouse::Event::CursorMoved { position });
     assert!(replacement.x_range().is_some_and(|r| r.contains(&1.0)));
 }
@@ -167,7 +176,7 @@ fn ppt_orders_real_paths_and_preserves_milliseconds_at_large_epochs() {
         ("b/skipped".into(), point(20.0, 0, 0.0)),
         ("c/earlier".into(), point(f32::NAN, midnight - 1, 2.0)),
     ]);
-    let mut chart = Chart::new(Mode::Ppt, &points, &ViewerState::default()).unwrap();
+    let mut chart = Chart::scatter(Mode::Ppt, &points, &ViewerState::default()).unwrap();
     let first = PointId {
         series_id: chart.plot.series_ids()[0],
         point_index: 0,
@@ -187,6 +196,63 @@ fn ppt_orders_real_paths_and_preserves_milliseconds_at_large_epochs() {
 }
 
 #[test]
+fn reload_preserves_panned_time_axis_and_remaps_the_picked_file() {
+    use iced::{Event, Rectangle, Size, mouse, widget::shader::Program};
+    let mut points = Points::from([
+        ("early".into(), point(10.0, 1000, 1.0)),
+        ("picked".into(), point(20.0, 3000, 1.0)),
+        ("late".into(), point(30.0, 5000, 1.0)),
+    ]);
+    let mut chart = Chart::scatter(Mode::Ppt, &points, &ViewerState::default()).unwrap();
+    let bounds = Rectangle::with_size(Size::new(800.0, 500.0));
+    let mut state = Default::default();
+    let mut send = |chart: &mut Chart, event| {
+        if let Some(msg) = Program::update(
+            &chart.plot,
+            &mut state,
+            &Event::Mouse(event),
+            bounds,
+            mouse::Cursor::Available(bounds.center()),
+        )
+        .and_then(|action| action.into_inner().0)
+        {
+            chart.update(msg);
+        }
+    };
+    let motion = mouse::Event::CursorMoved {
+        position: bounds.center(),
+    };
+    send(&mut chart, motion);
+    send(
+        &mut chart,
+        mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels { x: 80.0, y: 0.0 },
+        },
+    );
+    let range = chart.x_range().unwrap();
+    let series_id = chart.plot.series_ids()[0];
+    chart.on_pick(HoverPickEvent::Pick(PointId {
+        series_id,
+        point_index: 1,
+    }));
+    points.remove(Path::new("early"));
+    assert!(chart.retain_points(&points));
+    send(&mut chart, motion);
+    assert_eq!(chart.x_range().unwrap(), range);
+    assert_eq!(chart.selected(), Some(Path::new("picked")));
+    assert_eq!(
+        chart.plot.point_position(PointId {
+            series_id,
+            point_index: 0
+        }),
+        Some([2.0, 2.0])
+    );
+    points.remove(Path::new("picked"));
+    assert!(chart.retain_points(&points));
+    assert_eq!(chart.selected(), None);
+}
+
+#[test]
 fn ppv_pick_uses_plotted_rows_not_input_indices() {
     let points = BTreeMap::from([
         ("a/skipped".into(), point(0.0, 0, 0.0)),
@@ -194,7 +260,7 @@ fn ppv_pick_uses_plotted_rows_not_input_indices() {
         ("c/skipped".into(), point(f32::NAN, 0, 1.0)),
         ("d/point".into(), point(2.0, 0, 4.0)),
     ]);
-    let mut chart = Chart::new(Mode::Ppv, &points, &ViewerState::default()).unwrap();
+    let mut chart = Chart::scatter(Mode::Ppv, &points, &ViewerState::default()).unwrap();
     let id = PointId {
         series_id: chart.plot.series_ids()[0],
         point_index: 1,
