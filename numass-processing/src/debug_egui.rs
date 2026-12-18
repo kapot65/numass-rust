@@ -9,13 +9,11 @@ use egui_plot::{HLine, Line, LineStyle, MarkerShape, PlotUi, Points, VLine};
 
 use crate::debug_trace::{
     DebugTrace, TraceColor, TraceCurve, TraceHLine, TraceLog, TraceMarker, TraceMarkers,
-    TraceStyle, TraceVLine, channel_color,
+    TraceStyle, TraceVLine, resolve_color,
 };
 
 fn resolved(color: Option<TraceColor>, channel: Option<u8>) -> Option<Color32> {
-    color
-        .or_else(|| channel.map(|channel| channel_color(channel as usize)))
-        .map(TraceColor::to_color32)
+    resolve_color(color, channel, None, crate::palette::palette()).map(TraceColor::to_color32)
 }
 
 fn line_style(style: Option<TraceStyle>) -> Option<LineStyle> {
@@ -69,14 +67,16 @@ pub fn draw_egui(trace: &DebugTrace, ui: &mut PlotUi) {
     for line in hlines.iter().flatten() {
         let TraceHLine {
             name,
-            channel,
             style,
-            color,
             y,
+            color,
+            channel,
+            color_role,
         } = line;
         let mut hline = HLine::new(name.clone().unwrap_or_default(), *y);
-        if let Some(color) = resolved(*color, *channel) {
-            hline = hline.color(color);
+        if let Some(color) = resolve_color(*color, *channel, *color_role, crate::palette::palette())
+        {
+            hline = hline.color(color.to_color32());
         }
         if let Some(style) = line_style(*style) {
             hline = hline.style(style);

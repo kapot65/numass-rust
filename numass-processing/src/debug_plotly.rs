@@ -14,7 +14,7 @@ use plotly::{
 
 use crate::debug_trace::{
     DebugTrace, TraceColor, TraceCurve, TraceHLine, TraceLog, TraceMarker, TraceMarkers,
-    TraceStyle, TraceVLine, channel_color,
+    TraceStyle, TraceVLine, resolve_color,
 };
 
 /// Линейный RGB следа в sRGB-строку plotly. Та же гамма, что у `Color32`,
@@ -37,9 +37,7 @@ fn gamma_u8(l: f32) -> u8 {
 }
 
 fn resolved(color: Option<TraceColor>, channel: Option<u8>) -> Option<String> {
-    color
-        .or_else(|| channel.map(|channel| channel_color(channel as usize)))
-        .map(color_str)
+    resolve_color(color, channel, None, crate::palette::palette()).map(color_str)
 }
 
 fn dash(style: Option<TraceStyle>) -> Option<DashType> {
@@ -124,14 +122,17 @@ pub fn draw_plotly(trace: &DebugTrace, plot: &mut Plot) {
     for line in hlines.iter().flatten() {
         let TraceHLine {
             name,
-            channel,
             style,
-            color,
             y,
+            color,
+            channel,
+            color_role,
         } = line;
+        let color =
+            resolve_color(*color, *channel, *color_role, crate::palette::palette()).map(color_str);
         let scatter = Scatter::new(vec![x_min, x_max], vec![*y, *y])
             .mode(Mode::Lines)
-            .line(line_of(*style, resolved(*color, *channel)));
+            .line(line_of(*style, color));
         named(plot, name.as_deref(), scatter);
     }
     for line in vlines.iter().flatten() {
@@ -249,7 +250,8 @@ mod tests {
                 .named("pre ch #1")
                 .style(TraceStyle::Dashed),
         );
-        trace.hline(TraceHLine::new(10.0).named("TRIGGER"));
+        trace.hline(TraceHLine::trigger(10.0));
+        trace.hline(TraceHLine::new(11.0).named("TRIGGER"));
 
         let mut plot = plotly::Plot::new();
         draw_plotly(&trace, &mut plot);
@@ -258,5 +260,11 @@ mod tests {
         assert!(json.contains("pre ch #1"), "{json}");
         assert!(json.contains("TRIGGER"), "{json}");
         assert!(json.contains("dash"), "{json}");
+        let plot: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            plot["data"][1]["line"]["color"],
+            super::color_str(crate::palette::palette().trigger)
+        );
+        assert!(plot["data"][2]["line"].get("color").is_none());
     }
 }

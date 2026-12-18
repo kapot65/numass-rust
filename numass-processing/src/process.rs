@@ -13,9 +13,7 @@ use crate::{
         KEV_COEFF_AVERAGE, KEV_COEFF_FIRST_PEAK, KEV_COEFF_LIKHOVID, KEV_COEFF_LONGDIFF,
         KEV_COEFF_MAX, KEV_COEFF_TRAPEZIOD,
     },
-    debug_trace::{
-        DebugTrace, TraceCurve, TraceHLine, TraceStyle, channel_color, trace_process_events,
-    },
+    debug_trace::{DebugTrace, TraceCurve, TraceHLine, TraceStyle, trace_process_events},
     error::NumassError,
     preprocess::{
         PreprocessParams, ProcessedFrame, ProcessedPoint, StaticPointParams, apply_waveforms_owned,
@@ -516,11 +514,7 @@ fn extract_trapezoid(
     let mut bad_frame = reset.is_some();
 
     if let Some(trace) = trace {
-        trace.hline(
-            TraceHLine::new(treshold as f64)
-                .named("TRIGGER")
-                .color(crate::palette::palette().trigger),
-        );
+        trace.hline(TraceHLine::trigger(treshold as f64));
     }
 
     let mut events = Vec::new();
@@ -634,20 +628,18 @@ fn extract_long_diff(
             if let Some(trace) = trace.as_deref_mut() {
                 let x_end = bin_time(last_idx).get::<nanosecond>();
                 let name = format!("range ch #{}", channel + 1);
-                let color = channel_color(channel as usize);
+
                 trace.curve(
                     TraceCurve::new(vec![[0.0, head as f64], [x_end, head as f64]])
                         .named(name.clone())
                         .channel(channel)
-                        .style(TraceStyle::Dashed)
-                        .color(color),
+                        .style(TraceStyle::Dashed),
                 );
                 trace.curve(
                     TraceCurve::new(vec![[0.0, tail as f64], [x_end, tail as f64]])
                         .named(name)
                         .channel(channel)
-                        .style(TraceStyle::Dashed)
-                        .color(color),
+                        .style(TraceStyle::Dashed),
                 );
             }
 
@@ -1253,6 +1245,9 @@ mod tests {
                 .flatten()
                 .any(|line| line.name.as_deref() == Some("TRIGGER") && line.y == 10.0)
         );
+        let json = serde_json::to_value(&trace).unwrap();
+        assert_eq!(json["hlines"][0]["color_role"], "trigger");
+        assert!(json["hlines"][0].get("color").is_none());
         assert!(trace.vlines.is_some());
     }
 
@@ -1287,6 +1282,7 @@ mod tests {
             curve.name.as_deref() == Some("range ch #1")
                 && curve.style == Some(TraceStyle::Dashed)
                 && curve.channel == Some(0)
+                && curve.color.is_none()
         }));
     }
 }

@@ -117,6 +117,25 @@ impl TraceCurve {
     }
 }
 
+/// Built-in accents are independent of user-supplied legend names and RGB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceColorRole {
+    Trigger,
+}
+
+pub fn resolve_color(
+    color: Option<TraceColor>,
+    channel: Option<u8>,
+    role: Option<TraceColorRole>,
+    palette: &crate::palette::Palette,
+) -> Option<TraceColor> {
+    color.or_else(|| match role {
+        Some(TraceColorRole::Trigger) => Some(palette.trigger),
+        None => channel.map(|id| palette.channels.color(id as usize)),
+    })
+}
+
 /// Горизонталь: порог, уровень базы.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TraceHLine {
@@ -128,6 +147,8 @@ pub struct TraceHLine {
     pub style: Option<TraceStyle>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<TraceColor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_role: Option<TraceColorRole>,
     pub y: f64,
 }
 
@@ -138,7 +159,15 @@ impl TraceHLine {
             channel: None,
             style: None,
             color: None,
+            color_role: None,
             y,
+        }
+    }
+
+    pub(crate) fn trigger(y: f64) -> Self {
+        Self {
+            color_role: Some(TraceColorRole::Trigger),
+            ..Self::new(y).named("TRIGGER")
         }
     }
 
@@ -381,26 +410,22 @@ pub fn trace_process_events(events: &[NumassEvent], trace: &mut DebugTrace) {
                 // Имя по каналу: записи легенды одного канала сливаются в один
                 // переключатель.
                 let name = format!("ev ch #{}", channel + 1);
-                let color = channel_color(*channel as usize);
                 trace.vline(
                     TraceVLine::new(*pos as f64)
                         .named(name.clone())
-                        .channel(*channel)
-                        .color(color),
+                        .channel(*channel),
                 );
                 trace.vline(
                     TraceVLine::new(event_end(*pos, *size))
                         .named(name.clone())
-                        .channel(*channel)
-                        .color(color),
+                        .channel(*channel),
                 );
                 trace.markers(
                     TraceMarkers::new(vec![[*pos as f64, *amplitude as f64]])
                         .named(name)
                         .channel(*channel)
                         .shape(TraceMarker::Diamond)
-                        .filled(false)
-                        .color(color),
+                        .filled(false),
                 );
             }
             FrameEvent::Reset { size } => {
@@ -417,20 +442,17 @@ pub fn trace_process_events(events: &[NumassEvent], trace: &mut DebugTrace) {
             }
             FrameEvent::Overflow { channel, size } => {
                 let name = format!("overflow ch #{}", channel + 1);
-                let color = channel_color(*channel as usize);
                 trace.vline(
                     TraceVLine::new(*pos as f64)
                         .named(name.clone())
                         .channel(*channel)
-                        .style(TraceStyle::Dashed)
-                        .color(color),
+                        .style(TraceStyle::Dashed),
                 );
                 trace.vline(
                     TraceVLine::new(event_end(*pos, *size))
                         .named(name)
                         .channel(*channel)
-                        .style(TraceStyle::Dashed)
-                        .color(color),
+                        .style(TraceStyle::Dashed),
                 );
             }
             FrameEvent::Frame { .. } => {}
@@ -446,8 +468,7 @@ pub fn trace_raw_frame(frame: &crate::types::NumassFrameFast<'_>, trace: &mut De
             TraceCurve::new(points)
                 .named(format!("ch #{}", channel + 1))
                 .channel(*channel)
-                .style(TraceStyle::Dashed)
-                .color(channel_color(*channel as usize)),
+                .style(TraceStyle::Dashed),
         );
     }
 }
@@ -466,8 +487,7 @@ pub fn trace_processed_frame(frame: &crate::preprocess::ProcessedFrame, trace: &
         trace.curve(
             TraceCurve::new(points)
                 .named(format!("pre ch #{}", channel + 1))
-                .channel(*channel)
-                .color(channel_color(*channel as usize)),
+                .channel(*channel),
         );
     }
 }
@@ -500,8 +520,7 @@ pub fn trace_postprocess_events(events: &[NumassEvent], trace: &mut DebugTrace) 
                     .named(format!("post #{idx} ch #{}", channel + 1))
                     .channel(*channel)
                     .shape(TraceMarker::Square)
-                    .filled(true)
-                    .color(channel_color(*channel as usize)),
+                    .filled(true),
             );
         }
     }
@@ -528,6 +547,67 @@ mod tests {
             serde_json::from_str::<DebugTrace>("{}").unwrap(),
             DebugTrace::default()
         );
+    }
+
+    #[test]
+    fn trigger_uses_render_palette_without_reinterpreting_user_lines() {
+        use crate::palette::{DARK, PRINT};
+        let resolve = |line: &TraceHLine, palette| {
+            super::resolve_color(line.color, line.channel, line.color_role, palette)
+        };
+
+        let json = serde_json::to_value(TraceHLine::trigger(10.0)).unwrap();
+        let trigger: TraceHLine = serde_json::from_value(json).unwrap();
+        assert_eq!(resolve(&trigger, &DARK), Some(TraceColor::WHITE));
+        assert_eq!(resolve(&trigger, &PRINT), Some(TraceColor::BLACK));
+
+        let user = TraceHLine::new(10.0).named("TRIGGER");
+        assert_eq!(resolve(&user, &PRINT), None);
+        let user = user.channel(2);
+        assert_eq!(resolve(&user, &DARK), Some(DARK.channels.color(2)));
+        assert_eq!(resolve(&user, &PRINT), Some(PRINT.channels.color(2)));
+        let red = TraceColor::new(1.0, 0.0, 0.0);
+        assert_eq!(resolve(&user.color(red), &PRINT), Some(red));
+        assert_eq!(resolve(&trigger.color(red), &DARK), Some(red));
+    }
+
+    #[test]
+    fn native_channel_traces_leave_rgb_to_the_renderer() {
+        use crate::types::FrameEvent;
+        use std::collections::BTreeMap;
+
+        let waveform = [0i16, 1];
+        let frame = BTreeMap::from([(3u8, waveform.as_slice())]);
+        let processed = crate::preprocess::apply_frame(&frame, &[], None).unwrap();
+        let events = [
+            (
+                0,
+                FrameEvent::Event {
+                    channel: 3,
+                    amplitude: 1.0,
+                    size: 1,
+                },
+            ),
+            (
+                1,
+                FrameEvent::Overflow {
+                    channel: 3,
+                    size: 1,
+                },
+            ),
+        ];
+        let mut trace = DebugTrace::default();
+        super::trace_raw_frame(&frame, &mut trace);
+        super::trace_processed_frame(&processed, &mut trace);
+        super::trace_process_events(&events, &mut trace);
+        super::trace_postprocess_events(&events, &mut trace);
+        let json = serde_json::to_value(trace).unwrap();
+        for key in ["curves", "vlines", "markers"] {
+            for item in json[key].as_array().unwrap() {
+                assert_eq!(item["channel"], 3);
+                assert!(item.get("color").is_none(), "{item}");
+            }
+        }
     }
 
     #[test]
