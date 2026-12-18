@@ -52,7 +52,10 @@ pub(super) fn set_channel_samples(
 /// (окно FIR); `read_back` вернёт `delay` в кадр.
 pub(super) fn add_delay(body: &Table, shift: i64) -> Result<(), ScriptError> {
     let delay: i64 = body.raw_get("delay")?;
-    body.raw_set("delay", delay + shift)
+    let delay = delay
+        .checked_add(shift)
+        .ok_or_else(|| ScriptError::RuntimeError("channel delay overflow".into()))?;
+    body.raw_set("delay", delay)
 }
 
 /// Распаковывает f32 LE из байтов буфера.

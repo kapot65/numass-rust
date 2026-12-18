@@ -75,6 +75,9 @@ impl ChannelOp for FirOp {
         "host.fir(channel, left, center, right) — FIR, аналог PreprocessStep::Fir";
     type Args = (u16, u16, u16);
     fn run(samples: &[f32], &(left, center, right): &Self::Args) -> Result<Vec<f32>, String> {
+        if left == 0 && right == 0 {
+            return Err("host.fir: at least one wing must be nonzero".into());
+        }
         Ok(emulate_fir(
             samples,
             usize::from(right),
@@ -83,7 +86,7 @@ impl ChannelOp for FirOp {
         ))
     }
     fn delay_shift(&(left, center, right): &Self::Args) -> i64 {
-        i64::from(left + center + right)
+        i64::from(left) + i64::from(center) + i64::from(right)
     }
 }
 

@@ -174,6 +174,63 @@ fn host_fir_refreshes_snapshot() {
     assert_eq!(channel.delay, 2);
 }
 
+#[test]
+fn host_fir_delay_can_exceed_u16() {
+    let channel = run_script(
+        "return function(frame) host.fir(frame[0], 40000, 0, 40000) end",
+        &PreprocessHost,
+        vec![1.0; 80_000],
+        3,
+    )
+    .unwrap();
+    assert_eq!(channel.delay, 80_003);
+    assert_eq!(channel.samples.to_f32(), vec![0.0]);
+}
+
+#[test]
+fn host_fir_rejects_two_empty_wings() {
+    let result = run_script(
+        "return function(frame) host.fir(frame[0], 0, 3, 0) end",
+        &PreprocessHost,
+        vec![1.0; 4],
+        0,
+    );
+    assert!(matches!(result, Err(e) if e.to_string().contains("host.fir")));
+}
+
+#[test]
+#[ignore = "release timing: run alone with --nocapture"]
+fn benchmark_host_fir() {
+    let runtime = ScriptRuntime::compile(
+        "return function(frame) host.fir(frame[0], 6, 15, 6) end",
+        &PreprocessHost,
+    )
+    .unwrap();
+    let input = ProcessedFrame::from([(
+        0,
+        ChannelSamples {
+            samples: (0..1024)
+                .map(|i| (i % 23) as f32)
+                .collect::<Vec<_>>()
+                .into(),
+            delay: 0,
+        },
+    )]);
+    let mut timings = Vec::new();
+    for batch in 0..12 {
+        let mut frames: ProcessedPoint = (0..1000).map(|id| (id, input.clone())).collect();
+        let start = std::time::Instant::now();
+        runtime.apply(&mut frames, None, None).unwrap();
+        let elapsed = start.elapsed().as_nanos() / frames.len() as u128;
+        assert_eq!(frames[&999][&0].delay, 27);
+        if batch != 0 {
+            timings.push(elapsed);
+        }
+    }
+    timings.sort_unstable();
+    eprintln!("host.fir ns/frame: {timings:?}; median {}", timings[5]);
+}
+
 /// `host.fir` без последующих правок даёт те же числа, что нативный FIR.
 #[test]
 fn host_fir_matches_native_fir() {
