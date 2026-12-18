@@ -5423,6 +5423,7 @@ dependencies = [
 name = "numass-viewer-api"
 version = "3.3.0"
 dependencies = [
+ "async-lsp",
  "axum",
  "numass-processing",
  "numass-viewer-core",
@@ -5433,7 +5434,9 @@ dependencies = [
  "server_fn_macro_default",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tower",
+ "ulua-ast",
 ]
 
 [[package]]

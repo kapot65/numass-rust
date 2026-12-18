@@ -6,10 +6,12 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-server = ["dep:axum", "dep:rustix", "dep:server_fn", "dep:server_fn_macro_default", "dep:tokio"]
+lsp = ["dep:async-lsp", "dep:tempfile", "dep:tokio", "dep:tokio-util", "dep:serde_json"]
+server = ["lsp", "dep:axum", "dep:rustix", "dep:server_fn", "dep:server_fn_macro_default"]
 
 [dependencies]
 numass_processing.workspace = true
+ulua-ast = "0.1.7"
 serde.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -24,6 +26,10 @@ axum = { version = "0.8", optional = true }
 server_fn = { version = "0.8.13", features = ["axum-no-default", "browser"], optional = true }
 server_fn_macro_default = { version = "0.8.6", features = ["axum", "ssr"], optional = true }
 tokio = { workspace = true, optional = true }
+async-lsp = { version = "0.2.4", default-features = false, optional = true }
+tokio-util = { version = "0.7", features = ["compat"], optional = true }
+tempfile = { version = "3", optional = true }
+serde_json = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["fs"], optional = true }

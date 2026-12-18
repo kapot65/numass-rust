@@ -22,6 +22,61 @@ async fn post(app: &Router, endpoint: &str, input: Value) -> (StatusCode, String
     (status, String::from_utf8(bytes.to_vec()).unwrap())
 }
 
+#[tokio::test]
+async fn luau_rejects_oversized_buffers_before_starting_a_process() {
+    let app = router(fixtures());
+    let (status, body) = post(
+        &app,
+        "luau",
+        json!({
+            "query":"Diagnostics", "text":"x".repeat(256 * 1024 + 1), "at":{"line":0,"column":0}
+        }),
+    )
+    .await;
+    assert!(status.is_server_error(), "{status}: {body}");
+    assert!(body.contains("256 KiB"), "{body}");
+}
+
+#[tokio::test]
+#[ignore = "requires NUMASS_WEB_LUAU_LSP and Linux bubblewrap"]
+async fn live_web_luau_uses_numass_defs_and_independent_documents() {
+    let app = router(fixtures());
+    let ask = |query: &str, text: &str, column| {
+        post(
+            &app,
+            "luau",
+            json!({
+                "query":query,"text":text,"at":{"line":0,"column":column}
+            }),
+        )
+    };
+    let (status, body) = ask("Complete", "return host.fi", 14).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let reply: Value = serde_json::from_str(&body).unwrap();
+    assert!(
+        reply["Completions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["label"] == "fir" && s["from"]["column"] == 12 && s["to"]["column"] == 14),
+        "{body}"
+    );
+    let (bad, good) = tokio::join!(
+        ask("Diagnostics", "local x: number = 'oops'; return x", 0),
+        ask("Diagnostics", "return static_params.hv", 0)
+    );
+    let reply: Value = serde_json::from_str(&bad.1).unwrap();
+    let error = &reply["Diagnostics"][0];
+    assert!(
+        error["message"].as_str().unwrap().contains("number"),
+        "{bad:?}"
+    );
+    assert_eq!(error["warning"], false);
+    assert_eq!(good.1, r#"{"Diagnostics":[]}"#);
+    let (_, body) = ask("Signature", "return static_params.hv", 0).await;
+    assert_eq!(body, r#"{"Signature":null}"#);
+}
+
 const POINT: &str = "p1(10s)(HV1=5000)+overflow.df";
 
 fn fixtures() -> PathBuf {

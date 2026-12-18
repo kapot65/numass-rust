@@ -1,5 +1,6 @@
 use std::{path::PathBuf, time::SystemTime};
 
+use crate::luau::{Answer, Caret, Query};
 use numass_processing::{
     debug_trace::DebugTrace,
     error::{LoadPointError, NumassError},
@@ -10,6 +11,13 @@ use numass_processing::{
 use serde::{Deserialize, Serialize};
 use server_fn::{ServerFnError, codec::Json};
 use server_fn_macro_default::server;
+
+#[server(prefix = "/api/viewer", endpoint = "luau", input = Json)]
+pub async fn remote_luau(query: Query, text: String, at: Caret) -> Result<Answer, ServerFnError> {
+    crate::luau::web(query, text, at)
+        .await
+        .map_err(ServerFnError::new)
+}
 
 // FSRepr contains local loading state and non-serializable errors. None is a file;
 // Some([]) is an empty or not-yet-expanded directory.

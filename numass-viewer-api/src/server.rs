@@ -10,7 +10,7 @@ use axum::{
 use numass_processing::storage::FSRepr;
 use server_fn::{ServerFn, ServerFnError};
 
-use crate::rpc::{Entry, RemoteHistogram, RemoteList, RemoteSampleFrame};
+use crate::rpc::{Entry, RemoteHistogram, RemoteList, RemoteLuau, RemoteSampleFrame};
 
 // The standalone server macro has no Axum extractor arguments. Scope the root
 // to this request only; a call outside the router must never become a local read.
@@ -23,6 +23,7 @@ async fn with_root(State(root): State<PathBuf>, request: Request, next: Next) ->
 /// Only the viewer RPCs are mounted; no wildcard server-function dispatcher.
 pub fn router(root: PathBuf) -> Router {
     Router::new()
+        .route(RemoteLuau::PATH, post(RemoteLuau::run_on_server))
         .route(RemoteList::PATH, post(RemoteList::run_on_server))
         .route(RemoteHistogram::PATH, post(RemoteHistogram::run_on_server))
         .route(

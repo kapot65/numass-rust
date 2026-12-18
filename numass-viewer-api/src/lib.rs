@@ -22,6 +22,8 @@ pub async fn list(path: PathBuf) -> Result<FSRepr, NumassError> {
 #[cfg(any(target_arch = "wasm32", feature = "server"))]
 mod rpc;
 
+pub mod luau;
+
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 mod confined;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
@@ -30,4 +32,4 @@ mod server;
 pub use server::router;
 
 #[cfg(target_arch = "wasm32")]
-pub use rpc::{histogram, list, sample_frame};
+pub use rpc::{histogram, list, remote_luau, sample_frame};
