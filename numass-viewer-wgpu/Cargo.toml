@@ -37,3 +37,5 @@ dav-server = { version = "0.11", default-features = false, features = ["localfs"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 console_error_panic_hook = "0.1"
+# Without a second backend wgpu still requests a WebGPU surface on insecure HTTP.
+iced = { version = "0.14", features = ["webgl"] }
