@@ -1,3 +1,4 @@
+use super::luau::Action;
 use super::*;
 
 #[test]
@@ -49,13 +50,38 @@ fn pipeline_edits_are_independent_and_ordered() {
 }
 
 #[test]
+fn editing_a_script_clears_the_previous_json_export_error() {
+    let mut draft = Parameters::default();
+    let _ = draft.update(Message::AddStep(PreprocessStep::Script {
+        source: String::new(),
+    }));
+    let id = draft.steps.last().unwrap().id;
+    let _ = draft.update(Message::OpenJson);
+    assert!(draft.json_error.is_some());
+    for action in [
+        Action::Leave,
+        Action::Check,
+        Action::Edit(text_editor::Action::SelectAll),
+        Action::Edit(text_editor::Action::Edit(text_editor::Edit::Backspace)),
+    ] {
+        let _ = draft.update(Message::Luau(id, action));
+        assert!(draft.json_error.is_some());
+    }
+    let _ = draft.update(Message::Luau(
+        id,
+        Action::Edit(text_editor::Action::Edit(text_editor::Edit::Insert('r'))),
+    ));
+    assert!(draft.json_error.is_none());
+}
+
+#[test]
 fn script_is_optional_checked_and_appended_after_the_preset() {
     let mut draft = Parameters::default();
     let _ = draft.update(Message::AddStep(PreprocessStep::Script {
         source: numass_processing::preprocess::AVERAGE_SCRIPT.into(),
     }));
     let id = draft.steps.last().unwrap().id;
-    let _ = draft.update(Message::Step(id, StepAction::Check));
+    let _ = draft.update(Message::Luau(id, Action::Check));
     assert_eq!(
         draft
             .steps
@@ -64,7 +90,7 @@ fn script_is_optional_checked_and_appended_after_the_preset() {
             .script
             .as_ref()
             .unwrap()
-            .diagnostic,
+            .diagnostic(),
         Some(Ok(()))
     );
     let snapshot = draft.settings().unwrap();
@@ -72,9 +98,9 @@ fn script_is_optional_checked_and_appended_after_the_preset() {
         snapshot.preprocess.steps.last(),
         Some(PreprocessStep::Script { .. })
     ));
-    let _ = draft.update(Message::Step(
+    let _ = draft.update(Message::Luau(
         id,
-        StepAction::Script(text_editor::Action::Edit(text_editor::Edit::Insert(')'))),
+        Action::Edit(text_editor::Action::Edit(text_editor::Edit::Insert(')'))),
     ));
     assert_eq!(
         draft
@@ -84,10 +110,10 @@ fn script_is_optional_checked_and_appended_after_the_preset() {
             .script
             .as_ref()
             .unwrap()
-            .diagnostic,
+            .diagnostic(),
         None
     );
-    let _ = draft.update(Message::Step(id, StepAction::Check));
+    let _ = draft.update(Message::Luau(id, Action::Check));
     assert!(matches!(
         draft
             .steps
@@ -96,7 +122,7 @@ fn script_is_optional_checked_and_appended_after_the_preset() {
             .script
             .as_ref()
             .unwrap()
-            .diagnostic,
+            .diagnostic(),
         Some(Err(_))
     ));
     assert!(draft.settings().unwrap_err().contains("Luau"));
@@ -165,14 +191,14 @@ fn json_round_trip_keeps_scripts_editable_in_place_and_snapshots_owned() {
     let applied = draft.settings().unwrap();
     assert_eq!(applied, custom);
 
-    let _ = draft.update(Message::Step(
+    let _ = draft.update(Message::Luau(
         0,
-        StepAction::Script(text_editor::Action::SelectAll),
+        Action::Edit(text_editor::Action::SelectAll),
     ));
     let replacement = format!("-- first\n{source}");
-    let _ = draft.update(Message::Step(
+    let _ = draft.update(Message::Luau(
         0,
-        StepAction::Script(text_editor::Action::Edit(text_editor::Edit::Paste(
+        Action::Edit(text_editor::Action::Edit(text_editor::Edit::Paste(
             replacement.clone().into(),
         ))),
     ));
@@ -199,23 +225,23 @@ fn moving_identical_scripts_keeps_drafts_and_checks_with_their_rows() {
     }
     let first = draft.steps[0].id;
     let second = draft.steps[2].id;
-    let _ = draft.update(Message::Step(first, StepAction::Check));
-    let _ = draft.update(Message::Step(
+    let _ = draft.update(Message::Luau(first, Action::Check));
+    let _ = draft.update(Message::Luau(
         second,
-        StepAction::Script(text_editor::Action::Edit(text_editor::Edit::Insert(')'))),
+        Action::Edit(text_editor::Action::Edit(text_editor::Edit::Insert(')'))),
     ));
-    let _ = draft.update(Message::Step(second, StepAction::Check));
+    let _ = draft.update(Message::Luau(second, Action::Check));
     assert!(draft.settings().unwrap_err().contains("Luau step 3"));
     let _ = draft.update(Message::Step(second, StepAction::Up));
     let _ = draft.update(Message::Step(first, StepAction::Down));
     let _ = draft.update(Message::Step(second, StepAction::Up));
     assert!(draft.settings().unwrap_err().contains("Luau step 1"));
     assert!(matches!(
-        draft.steps[0].script.as_ref().unwrap().diagnostic,
+        draft.steps[0].script.as_ref().unwrap().diagnostic(),
         Some(Err(_))
     ));
     assert_eq!(
-        draft.steps[1].script.as_ref().unwrap().diagnostic,
+        draft.steps[1].script.as_ref().unwrap().diagnostic(),
         Some(Ok(()))
     );
     let _ = draft.update(Message::Step(second, StepAction::Remove));

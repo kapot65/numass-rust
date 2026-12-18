@@ -1,17 +1,13 @@
 //! Editable draft. The parent takes an owned snapshot on Apply.
 use iced::widget::text_editor;
+use numass_processing::preprocess::{Baseline, PreprocessStep};
 use numass_processing::{
     histogram::MAX_BINS, postprocess::PostProcessStep, preprocess::PreprocessParams,
     process::Algorithm, viewer::ViewerState,
 };
-use numass_processing::{
-    preprocess::{Baseline, PreprocessStep},
-    script::typecheck_script,
-};
 
 mod controls;
 mod editors;
-#[cfg(not(target_arch = "wasm32"))]
 mod luau;
 mod preprocessing;
 use preprocessing::StepEditor;
@@ -25,7 +21,6 @@ pub struct Parameters {
     bins: String,
     steps: Vec<StepEditor>,
     next_id: usize,
-    #[cfg(not(target_arch = "wasm32"))]
     luau: luau::Client,
     json: Option<text_editor::Content>,
     json_error: Option<String>,
@@ -39,8 +34,6 @@ impl Default for Parameters {
 
 #[derive(Debug, Clone)]
 pub enum StepAction {
-    Script(text_editor::Action),
-    Check,
     Toggle,
     Left(u16),
     Center(u16),
@@ -57,7 +50,6 @@ pub enum StepAction {
 
 #[derive(Debug, Clone)]
 pub enum Message {
-    #[cfg(not(target_arch = "wasm32"))]
     Luau(usize, luau::Action),
     Step(usize, StepAction),
     Min(String),
@@ -83,7 +75,6 @@ impl Parameters {
         let steps = std::mem::take(&mut state.preprocess.steps);
         Self {
             next_id: steps.len(),
-            #[cfg(not(target_arch = "wasm32"))]
             luau: Default::default(),
             steps: steps
                 .into_iter()
@@ -100,13 +91,10 @@ impl Parameters {
     }
 
     pub fn update(&mut self, msg: Message) -> iced::Task<Message> {
-        match &msg {
-            #[cfg(not(target_arch = "wasm32"))]
-            Message::Luau(..) => {}
-            _ => self.json_error = None,
+        if !matches!(msg, Message::Luau(..)) {
+            self.json_error = None;
         }
         match msg {
-            #[cfg(not(target_arch = "wasm32"))]
             Message::Luau(id, action) => return self.update_luau(id, action),
             Message::Step(id, action) => self.update_step(id, action),
             Message::AddStep(step) => self.add_step(step),
@@ -213,18 +201,11 @@ impl Parameters {
                     ));
                 }
                 PreprocessStep::Script { source } => {
-                    check_script(source).map_err(|error| format!("Luau step {number}: {error}"))?
+                    luau::check(source).map_err(|error| format!("Luau step {number}: {error}"))?
                 }
                 _ => {}
             }
         }
         Ok(state)
     }
-}
-
-fn check_script(source: &str) -> Result<(), String> {
-    if source.trim().is_empty() {
-        return Err("Provide a function that accepts a frame".into());
-    }
-    typecheck_script(source)
 }

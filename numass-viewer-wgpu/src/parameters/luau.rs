@@ -1,178 +1,219 @@
-//! Advisory, explicit native queries only. No script is sent during editing or Apply.
+//! Luau draft editor. The caller owns the source and routes actions by document ID.
+//! A single client serves all documents; request tickets reject stale replies.
+mod assist;
+#[cfg(not(target_arch = "wasm32"))]
 mod client;
-mod document;
-mod server;
+#[cfg(target_arch = "wasm32")]
+#[path = "luau/web.rs"]
+mod client;
+mod content;
+mod highlight;
 #[cfg(test)]
+mod highlight_tests;
+mod hints;
+mod hover;
+mod indent;
+mod popup;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
+mod update;
 
-use super::{Message, Parameters, PreprocessStep};
 pub(super) use client::Client;
-use iced::{Task, widget::text_editor};
+use content::ScriptContent;
+use iced::{
+    Element, Font,
+    widget::{button, column, text, text_editor},
+};
+use numass_processing::script::typecheck_script;
+use numass_viewer_api::luau::{Answer, Caret, Query};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[derive(Debug, Clone, Copy)]
-pub enum Query {
-    Complete,
-    Hover,
-    Signature,
-    Definition,
-    Diagnostics,
-}
 #[derive(Debug, Clone)]
 pub enum Action {
     Request(Query),
+    Edit(text_editor::Action),
+    Check,
+    Due(Query, u64),
+    DefinitionAt(text_editor::Position),
+    Explain(usize, iced::Point),
+    HoverAt(text_editor::Position, iced::Point),
+    Leave,
     Received(u64, Answer),
     Choose(u64, usize),
+    Navigate(u64, bool),
     Dismiss,
 }
-#[derive(Debug, Clone)]
-pub enum Answer {
-    Info(String),
-    Completions(Vec<document::Suggestion>),
-    Locations(Vec<(text_editor::Position, String)>),
+
+impl Client {
+    fn request(
+        &mut self,
+        id: usize,
+        ticket: u64,
+        query: Query,
+        text: &str,
+        at: text_editor::Position,
+    ) -> iced::Task<Action> {
+        use numass_viewer_api::luau::MAX_BYTES;
+        if text.len() > MAX_BYTES {
+            let error = format!("Luau LSP: script exceeds {} KiB", MAX_BYTES / 1024);
+            return iced::Task::done(Action::Received(ticket, Answer::Info(error)));
+        }
+        self.send(id, query, text, caret(at))
+            .map(move |answer| Action::Received(ticket, answer))
+    }
+}
+
+// WASM has no system monospace font. Basic shaping skips font fallback for ASCII.
+fn code_text<'a>(label: impl Into<std::borrow::Cow<'a, str>>) -> iced::widget::Text<'a> {
+    text(label.into())
+        .font(Font::MONOSPACE)
+        .shaping(text::Shaping::Advanced)
+        .size(13)
+}
+
+fn caret(at: text_editor::Position) -> Caret {
+    Caret {
+        line: at.line,
+        column: at.column,
+    }
+}
+
+// Row IDs can be reused after JSON import; request tickets must not be.
+fn next_ticket() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn position(at: Caret) -> text_editor::Position {
+    text_editor::Position {
+        line: at.line,
+        column: at.column,
+    }
 }
 
 #[derive(Default)]
-pub(super) struct Assist {
+struct Assist {
     ticket: u64,
     answer: Option<Answer>,
+    completion: Option<Completion>,
+    hover: Option<hover::Tip>,
+    hints: hints::Hints,
 }
 
-pub(super) fn binding(
-    id: usize,
-    press: text_editor::KeyPress,
-) -> Option<text_editor::Binding<Message>> {
-    use iced::keyboard::{Key, key::Named};
-    if matches!(press.status, text_editor::Status::Focused { .. })
-        && press.modifiers.control()
-        && matches!(press.key, Key::Named(Named::Space))
-    {
-        return Some(text_editor::Binding::Custom(Message::Luau(
-            id,
-            Action::Request(Query::Complete),
-        )));
-    }
-    text_editor::Binding::from_key_press(press)
+#[derive(Default)]
+struct Completion {
+    prefix: String,
+    added: usize,
+    selected: usize,
+    automatic: bool,
 }
 
-impl Assist {
-    pub(super) fn view(&self, id: usize) -> iced::Element<'_, Message> {
-        use iced::widget::{button, column, row, text};
-        let request = |label: &'static str, query| {
-            button(text(label).size(12))
-                .padding([3, 5])
-                .on_press(Message::Luau(id, Action::Request(query)))
-        };
-        let mut panel = column![
-            row![
-                request("Complete (Ctrl+Space)", Query::Complete),
-                request("Hover", Query::Hover),
-            ]
-            .spacing(4),
-            row![
-                request("Signature", Query::Signature),
-                request("Definition", Query::Definition),
-                request("Diagnostics", Query::Diagnostics),
-            ]
-            .spacing(4)
-        ]
-        .spacing(3);
-        if self.ticket == 0 {
-            return panel.into();
-        }
-        panel = panel.push(
-            button(text("Dismiss LSP").size(12))
-                .style(button::secondary)
-                .on_press(Message::Luau(id, Action::Dismiss)),
-        );
-        let choice = |index, label: String| {
-            button(text(label).size(12))
-                .padding([3, 5])
-                .style(button::secondary)
-                .on_press(Message::Luau(id, Action::Choose(self.ticket, index)))
-        };
-        match &self.answer {
-            None => panel.push(text("Waiting for luau-lsp…").size(12)),
-            Some(Answer::Info(info)) => panel.push(text(info.as_str()).size(12)),
-
-            Some(Answer::Completions(items)) if items.is_empty() => {
-                panel.push(text("No completions here").size(12))
-            }
-            Some(Answer::Completions(items)) => {
-                for (i, item) in items.iter().enumerate() {
-                    panel = panel.push(choice(i, item.label.clone()));
-                }
-                panel
-            }
-            Some(Answer::Locations(items)) if items.is_empty() => {
-                panel.push(text("No LSP diagnostics").size(12))
-            }
-            Some(Answer::Locations(items)) => {
-                for (i, (at, message)) in items.iter().enumerate() {
-                    panel = panel.push(choice(i, format!("Line {}: {message}", at.line + 1)));
-                }
-                panel
-            }
-        }
-        .into()
-    }
-
-    pub(super) fn invalidate(&mut self, edit: bool) {
-        if edit || !matches!(self.answer, Some(Answer::Locations(_))) {
-            *self = Self::default();
-        }
-    }
+pub(super) struct Editor {
+    content: ScriptContent,
+    assist: Assist,
+    diagnostic: Option<Result<(), String>>,
 }
 
-impl Parameters {
-    pub(super) fn update_luau(&mut self, id: usize, action: Action) -> Task<Message> {
-        let Some(row) = self.steps.iter_mut().find(|row| row.id == id) else {
-            return Task::none();
-        };
-        let (Some(script), PreprocessStep::Script { source }) = (&mut row.script, &mut row.step)
-        else {
-            return Task::none();
-        };
-        let assist = &mut script.assist;
+impl Editor {
+    pub fn new(source: &str) -> Self {
+        Self {
+            content: ScriptContent::new(source),
+            diagnostic: None,
+            assist: Default::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn diagnostic(&self) -> Option<Result<(), String>> {
+        self.diagnostic.clone()
+    }
+
+    fn edit(&mut self, source: &mut String, action: text_editor::Action) -> bool {
+        let edit = action.is_edit();
+        let clicked = matches!(action, text_editor::Action::Click(_));
+        let before = self.content.cursor();
+        let filtering = before.selection.is_none() && self.assist.refine(&action);
         match action {
-            Action::Request(query) => {
-                // IDs of rows can be reused after JSON import. Tickets must not be.
-                static NEXT: AtomicU64 = AtomicU64::new(1);
-                assist.ticket = NEXT.fetch_add(1, Ordering::Relaxed);
-                assist.answer = None;
-                return self.luau.request(
-                    id,
-                    assist.ticket,
-                    query,
-                    source,
-                    script.content.cursor().position,
-                );
+            text_editor::Action::Edit(text_editor::Edit::Indent) => {
+                indent::apply(&mut self.content, false)
             }
-            Action::Received(ticket, answer) if ticket == assist.ticket => {
-                assist.answer = Some(answer)
+            text_editor::Action::Edit(text_editor::Edit::Unindent) => {
+                indent::apply(&mut self.content, true)
             }
-            Action::Choose(ticket, index) if ticket == assist.ticket => match &assist.answer {
-                Some(Answer::Completions(items)) => {
-                    if let Some(item) = items.get(index) {
-                        item.apply(&mut script.content);
-                        *source = script.content.text();
-                        script.diagnostic = None;
-                        assist.invalidate(true);
-                    }
-                }
-                Some(Answer::Locations(items)) => {
-                    if let Some((position, _)) = items.get(index) {
-                        script.content.move_to(text_editor::Cursor {
-                            position: *position,
-                            selection: None,
-                        });
-                    }
-                }
-                _ => {}
-            },
-            Action::Dismiss => assist.invalidate(true),
-            _ => {}
+            _ => self.content.perform(action),
         }
-        Task::none()
+        let updated = edit
+            .then(|| self.content.text())
+            .filter(|text| text != source);
+        let changed = updated.is_some();
+        if let Some(text) = updated {
+            *source = text;
+            self.diagnostic = None;
+        }
+        if edit || before != self.content.cursor() || clicked {
+            self.assist.changed(changed, filtering);
+        }
+        changed
     }
+
+    fn member_access(&self) -> bool {
+        use iced::advanced::text::Highlighter;
+        let at = self.content.cursor().position;
+        let Some(line) = self.content.line(at.line) else {
+            return false;
+        };
+        let Some(before) = line.text.get(..at.column).and_then(|s| s.strip_suffix('.')) else {
+            return false;
+        };
+        if !before.ends_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | ')' | ']')) {
+            return false;
+        }
+        let mut lexer = highlight::Luau::new(&());
+        for previous in self.content.lines().take(at.line) {
+            lexer.highlight_line(&previous.text).for_each(drop);
+        }
+        !lexer.highlight_line(&line.text).any(|(range, kind)| {
+            range.contains(&before.len())
+                && matches!(
+                    kind,
+                    highlight::Kind::Comment | highlight::Kind::String | highlight::Kind::Number
+                )
+        })
+    }
+
+    pub fn view(&self, id: usize) -> Element<'_, Action> {
+        let input = text_editor(&self.content)
+            .font(Font::MONOSPACE)
+            .size(content::SIZE)
+            .padding(content::PADDING)
+            .height(160)
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .on_action(Action::Edit)
+            .highlight_with::<highlight::Luau>((), highlight::format)
+            .key_binding(|press| self.assist.binding(press));
+        let mut panel = column![
+            text("Luau: return function(frame, trace) to edit each frame in place.").size(12),
+            self.assist.wrap(id, &self.content, input.into()),
+            button(text("Check Luau").size(13)).on_press(Action::Check),
+        ]
+        .spacing(5);
+        panel = panel.push(self.assist.view());
+        if let Some(result) = &self.diagnostic {
+            panel = panel.push(
+                text(match result {
+                    Ok(()) => "Type check passed",
+                    Err(error) => error.as_str(),
+                })
+                .size(13),
+            );
+        }
+        panel.into()
+    }
+}
+
+pub(super) fn check(source: &str) -> Result<(), String> {
+    if source.trim().is_empty() {
+        return Err("Provide a function that accepts a frame".into());
+    }
+    typecheck_script(source)
 }

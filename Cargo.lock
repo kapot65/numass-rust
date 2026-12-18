@@ -5452,7 +5452,6 @@ dependencies = [
 name = "numass-viewer-wgpu"
 version = "3.3.0"
 dependencies = [
- "async-lsp",
  "axum",
  "chrono",
  "clap",
@@ -5472,7 +5471,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
- "tokio-util",
+ "ulua-ast",
  "url",
 ]
 

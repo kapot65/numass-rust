@@ -11,20 +11,20 @@ use numass_processing::preprocess::{
 use super::{
     Message, Parameters, StepAction,
     controls::{Choice, select},
-    editors::ScriptEditor,
+    luau,
 };
 
 pub(super) struct StepEditor {
     pub id: usize,
     pub step: PreprocessStep,
-    pub script: Option<ScriptEditor>,
+    pub script: Option<luau::Editor>,
     expanded: bool,
 }
 
 impl StepEditor {
     pub fn new(id: usize, step: PreprocessStep) -> Self {
         let script = match &step {
-            PreprocessStep::Script { source } => Some(ScriptEditor::new(source)),
+            PreprocessStep::Script { source } => Some(luau::Editor::new(source)),
             _ => None,
         };
         Self {
@@ -74,7 +74,7 @@ impl StepEditor {
         let mut fields = column![header].spacing(5);
         if self.expanded {
             if let Some(script) = &self.script {
-                fields = fields.push(script.view(id));
+                fields = fields.push(script.view(id).map(move |action| Message::Luau(id, action)));
             } else {
                 let detail = match self.step {
                     PreprocessStep::Fir { .. } => {
@@ -180,6 +180,21 @@ impl StepEditor {
 }
 
 impl Parameters {
+    pub(super) fn update_luau(&mut self, id: usize, action: luau::Action) -> iced::Task<Message> {
+        let Some(row) = self.steps.iter_mut().find(|row| row.id == id) else {
+            return iced::Task::none();
+        };
+        let (Some(editor), PreprocessStep::Script { source }) = (&mut row.script, &mut row.step)
+        else {
+            return iced::Task::none();
+        };
+        let (task, changed) = editor.update(id, source, action, &mut self.luau);
+        if changed {
+            self.json_error = None;
+        }
+        task.map(move |action| Message::Luau(id, action))
+    }
+
     pub(super) fn add_step(&mut self, step: PreprocessStep) {
         self.steps.push(StepEditor::new(self.next_id, step));
         self.next_id += 1;
@@ -204,13 +219,6 @@ impl Parameters {
             }
             StepAction::Remove => {
                 self.steps.remove(index);
-            }
-            StepAction::Script(_) | StepAction::Check => {
-                if let (Some(script), PreprocessStep::Script { source }) =
-                    (&mut row.script, &mut row.step)
-                {
-                    script.update(source, action);
-                }
             }
             edit => match (&mut row.step, edit) {
                 (PreprocessStep::Fir { left, .. }, StepAction::Left(v)) => *left = v,
