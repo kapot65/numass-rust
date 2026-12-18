@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 iced = { version = "0.14", features = ["wgpu", "fira-sans"] }
-iced_plot = { version = "0.6", features = ["canvas"] }
+iced_plot = { path = "../vendor/iced_plot", features = ["canvas"] }
 iced-cube = { version = "=0.0.27", default-features = false, features = ["tree"] }
 numass_processing.workspace = true
 numass-viewer-core = { path = "../numass-viewer-core" }

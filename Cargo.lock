@@ -3819,8 +3819,6 @@ dependencies = [
 [[package]]
 name = "iced_plot"
 version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42678c23e7a32c9dd5b121800269f25ced9b902fd2114870e908f90732c72b8d"
 dependencies = [
  "bytemuck",
  "getrandom 0.4.3",

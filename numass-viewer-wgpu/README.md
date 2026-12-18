@@ -2,6 +2,18 @@
 
 Отдельный бинарник на Iced 0.14, `iced_plot` 0.6 и wgpu 27. Старый `data-viewer` остаётся в `numass-viewers`. Вычисления и загрузка точек у них общие (`numass-viewer-core`). Команды ниже запускаются из корня workspace.
 
+## iced_plot
+
+Временно используем [локальную копию `iced_plot` 0.6.0](../vendor/iced_plot/PATCHES.md). При замене графиков `Pipeline::trim` освобождает рендереры старых виджетов вместе с их GPU-буферами и MSAA-текстурами.
+
+Когда разработчики выпустят это исправление на crates.io, замените `path` в `numass-viewer-wgpu/Cargo.toml` на версию официального крейта, сохранив фичу `canvas`. На машине с адаптером wgpu проверьте замену графиков:
+
+```sh
+cargo test -p numass-viewer-wgpu replacing_batch_releases_gpu_resources -- --ignored --test-threads=1
+```
+
+Если тест проходит на официальной версии, удалите `vendor/iced_plot` и соответствующий `exclude` из корневого `Cargo.toml`, затем зафиксируйте обновлённый `Cargo.lock`.
+
 ## Native
 
 ```sh

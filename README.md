@@ -12,9 +12,12 @@
 | [`numass-analysis`](numass-analysis/README.md) | Скрипты обработки данных numass |
 | [`numass-server`](numass-server/README.md) | Сервер (кросс-компиляция) |
 | [`numass-viewers`](numass-viewers/README.md) | Визуализация (wasm) |
+| [`numass-viewer-wgpu`](numass-viewer-wgpu/README.md) | Просмотрщик на Iced (native и web) |
 | [`tqdc-controller-rust`](tqdc-controller-rust/README.md) | Контроллер TQDC (`frame-viewer`) |
 
 Подробности — в `README.md` соответствующего подпроекта.
+
+**Временная зависимость:** [локальная копия `iced_plot` 0.6.0](vendor/iced_plot/PATCHES.md) освобождает GPU-ресурсы удалённых графиков. Когда в crates.io выйдет версия с этим исправлением, [верните просмотрщик на официальный крейт](numass-viewer-wgpu/README.md#iced_plot).
 
 ## Системные требования
 
