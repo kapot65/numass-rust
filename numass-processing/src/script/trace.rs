@@ -278,7 +278,7 @@ fn trace_writer(
 /// готовая строка. След сериализуется через serde вне колбэка, а там
 /// `TraceLog.message` — `String`. Новая таблица вместо мутирования
 /// присланной: скрипт волен переиспользовать свою спецификацию на кадр.
-fn log_writer(lua: &Lua) -> Result<Function, ScriptError> {
+pub(super) fn log(lua: &Lua) -> Result<Function, ScriptError> {
     lua.create_function(move |lua, (trace, spec): (Option<Table>, Table)| {
         check_log_spec(&spec, "host.log")?;
         let Some(trace) = trace else {
@@ -295,25 +295,18 @@ fn log_writer(lua: &Lua) -> Result<Function, ScriptError> {
     })
 }
 
-/// Писатели следа. Каждый принимает ту же таблицу, что пришла вторым
-/// аргументом скрипта, либо `nil`.
-pub(super) fn register_trace(lua: &Lua, host: &Table) -> Result<(), ScriptError> {
-    host.set(
-        "curve",
-        trace_writer(lua, "curves", "host.curve", check_curve_spec)?,
-    )?;
-    host.set(
-        "hline",
-        trace_writer(lua, "hlines", "host.hline", check_hline_spec)?,
-    )?;
-    host.set(
-        "vline",
-        trace_writer(lua, "vlines", "host.vline", check_vline_spec)?,
-    )?;
-    host.set(
-        "markers",
-        trace_writer(lua, "markers", "host.markers", check_markers_spec)?,
-    )?;
-    host.set("log", log_writer(lua)?)?;
-    Ok(())
+pub(super) fn curve(lua: &Lua) -> Result<Function, ScriptError> {
+    trace_writer(lua, "curves", "host.curve", check_curve_spec)
+}
+
+pub(super) fn hline(lua: &Lua) -> Result<Function, ScriptError> {
+    trace_writer(lua, "hlines", "host.hline", check_hline_spec)
+}
+
+pub(super) fn vline(lua: &Lua) -> Result<Function, ScriptError> {
+    trace_writer(lua, "vlines", "host.vline", check_vline_spec)
+}
+
+pub(super) fn markers(lua: &Lua) -> Result<Function, ScriptError> {
+    trace_writer(lua, "markers", "host.markers", check_markers_spec)
 }

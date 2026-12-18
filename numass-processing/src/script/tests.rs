@@ -757,6 +757,19 @@ fn defs_typecheck_diagnostics_shapes() {
     );
 }
 
+#[test]
+fn every_script_binding_has_a_doc_comment() {
+    let mut documented = false;
+    for line in SCRIPT_DEFS.lines().map(str::trim) {
+        if !line.is_empty() && !line.starts_with("--") && line != "}" {
+            assert!(documented, "Missing Luau documentation for {line}");
+        }
+        documented = line
+            .strip_prefix("---")
+            .is_some_and(|doc| !doc.trim().is_empty());
+    }
+}
+
 /// [`SCRIPT_DEFS`] покрывает host-функции рантайма без пропусков и
 /// фантомов: имена собираются интроспекцией VM после `ScriptHost::install`
 /// (включая `refresh` прелюдии) и сравниваются с `declare host`.
@@ -806,14 +819,14 @@ fn defs_cover_point_fields() {
 
 /// Hover-строки реестра — по одной на каждую зарегистрированную
 /// операцию, без опечаток: имя извлекается из `host.<имя>(`.
-/// `refresh` ставит прелюдия, его строка в widgets.rs статическая.
+/// `refresh` добавляет прелюдия, но подсказка нужна и для него.
 #[test]
 fn hover_lines_cover_registered_ops() {
     let lua = Lua::new();
     let host = lua.create_table();
     PreprocessHost.install(&lua, &host).unwrap();
     let mut registered = table_keys(&host);
-    registered.remove("refresh");
+    registered.insert("refresh".to_owned());
 
     let mut hovered = BTreeSet::new();
     for line in host_hover_lines() {

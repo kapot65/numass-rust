@@ -8,7 +8,7 @@
 
 Скриптовый движок стадии process — **Luau через крейт [ulua](https://crates.io/crates/ulua)**
 (чистый Rust-порт Luau, 0.1.7; jit-фича = ulua-codegen, native x64/aarch64 codegen;
-wasm32 — интерпретатор). Реализация: [numass-processing/src/script.rs](../numass-processing/src/script.rs),
+wasm32 — интерпретатор). Реализация: [numass-processing/src/script/host.rs](../../numass-processing/src/script/host.rs),
 шаг `PreprocessStep::Script`.
 
 Почему Luau, а не LuaJIT из рекомендации исследования: LuaJIT недоступен как
@@ -49,19 +49,18 @@ Rust пишет/читает его сплошными `memcpy`-подобным
 body = {
     samples = { ...отсчёты... },   -- таблица-снимок: обычный синтаксис s[i], #s
     delay    = <number>,           -- задержка канала
-    __buffer = <buffer>,           -- скрытый буфер f32 LE (ключ не виден скриптам)
 }
 ```
 
-Ключ `__buffer` (`BUFFER_KEY` в script.rs) не виден обычным скриптам, потому что
-итерация `for _, channel in frame` проходит по кадру, а не по телу канала.
+Буферы хранятся в закрытой таблице прелюдии с ключом по идентичности канала.
+Rust получает эту таблицу из реестра VM. Поле `__buffer` в канале не используется.
 Скрипт оперирует только `samples` и `delay` — контракт задан definitions-файлом
-[defs.d.luau](../numass-processing/src/scripts/defs.d.luau) (`Channel = { samples: {number}, delay: number }`).
+[defs.d.luau](../../numass-processing/src/script/luau/defs.d.luau) (`Channel = { samples: {number}, delay: number }`).
 
 ### Три представления отсчётов
 
-1. **`Vec<f32>` кадра** (Rust, `ProcessedFrame`) — источник истины между кадрами.
-2. **Скрытый буфер** (`__buffer`, байты f32 LE) — быстрый канал обмена Rust↔Luau.
+1. **`Samples` кадра (хранение `f16`, обмен с VM в `f32`)** (Rust, `ProcessedFrame`) — источник истины между кадрами.
+2. **Скрытый буфер** (байты f32 LE) — быстрый канал обмена Rust↔Luau.
 3. **Таблица-снимок** (`samples`) — то, что видит скрипт; обычный Luau-синтаксис.
 
 ### Синхронизация на кадре
@@ -78,11 +77,11 @@ body = {
 2. **Скрипт + host-функции**: скрипт читает/пишет `samples` обычным синтаксисом;
    host-функция (`host.fir` и т.п.) читает буфер целиком в `Vec<f32>`
    (`channel_samples`, ~0.4 нс/отсчёт), считает в Rust и пишет результат обратно
-   в буфер (`set_channel_samples`), после чего вызывает `__snap_channel` — снимок
+   в буфер (`set_channel_samples`), после чего вызывает `snap_channel` — снимок
    обновляется, и скрипт сразу видит новые значения. Если операция укорачивает
    сигнал (FIR), `delay` тела увеличивается на ширину окна (`add_delay`).
-   Скрипт может и сам писать в буфер через `host.refresh(ch)` (буфер → снимок),
-   но прямая запись в `__buffer` скриптам недоступна.
+   Скрипт может обновить снимок через `host.refresh(ch)` (буфер → снимок),
+   но прямая запись в буфер скриптам недоступна.
 3. **`read_back`** (Rust, `ScriptRuntime::read_back`): прелюдийная `commit_channel`
    переносит правки скрипта из таблицы-снимка в буфер (Luau-цикл,
    `buffer.writef32`), затем Rust читает буфер целиком (`buffer.to_vec`,
@@ -91,7 +90,7 @@ body = {
 ```mermaid
 sequenceDiagram
     participant R as ScriptRuntime (Rust)
-    participant B as __buffer (f32 LE)
+    participant B as buffer (f32 LE)
     participant S as samples (снимок)
     participant L as Luau (прелюдия/скрипт)
 
@@ -112,7 +111,7 @@ sequenceDiagram
     B-->>R: Vec<f32>
     R->>R: математика в Rust
     R->>B: write_bytes (результат)
-    R->>L: __snap_channel
+    R->>L: snap_channel
     L-->>S: снимок обновлён
     R-->>L: возврат (delay += окно)
     end
@@ -158,7 +157,7 @@ sequenceDiagram
 ## Как добавить host-функцию (FFI)
 
 Четыре правки. Пример — `host.hpf(channel, width)`. Состав хоста задаётся
-реестром `preprocess_host_ops!` ([script.rs](../numass-processing/src/script.rs)):
+реестром `preprocess_host_ops!` ([host.rs](../../numass-processing/src/script/host.rs)):
 регистрация в `install`, hover-подсказка редактора и тайпчек тест-скриптов
 получаются автоматически; вручную синхронизируется только definitions-файл
 (шаг 3, под сторожем).
@@ -187,13 +186,11 @@ pub fn high_pass(waveform: &[f32], width: usize) -> Result<Vec<f32>, String> {
 
 Некорректные параметры — `Err(String)`, не вырожденный результат.
 
-### 2. Операция — `src/script.rs`: блок `impl ChannelOp` + строка реестра
+### 2. Операция — `src/script/host.rs`: блок `impl ChannelOp` + строка реестра
 
 ```rust
 struct HpfOp;
 impl ChannelOp for HpfOp {
-    const NAME: &'static str = "hpf";
-    type Args = (u16,);
     fn run(samples: &[f32], &(width,): &Self::Args) -> Result<Vec<f32>, String> {
         high_pass(samples, usize::from(width))
     }
@@ -206,11 +203,8 @@ impl ChannelOp for HpfOp {
 и строка в списке реестра:
 
 ```rust
-preprocess_host_ops! {
-    FirOp => "host.fir(channel, left, center, right) — FIR, аналог PreprocessStep::Fir",
-    LpfOp => "host.lpf(channel, width) — скользящее среднее (низкие частоты)",
-    HpfOp => "host.hpf(channel, width) — вычитает локальное среднее (высокие частоты, width >= 3)",
-}
+// В секции channels реестра preprocess_host_ops!:
+HpfOp => hpf(width: u16) "вычитает локальное среднее (высокие частоты, width >= 3)";
 ```
 
 Правила:
@@ -226,19 +220,19 @@ preprocess_host_ops! {
   буфер руками не трогать, а при прямой записи обновить снимок через
   `host.refresh(channel)`.
 
-### 3. Объявление — `src/scripts/defs.d.luau`, таблица `host`
+### 3. Объявление — `src/script/luau/defs.d.luau`, таблица `host`
 
 ```luau
 hpf: (channel: Channel, width: number) -> (),
 ```
 
-Пропуск валит `defs_cover_host_functions` (диф имён) и
+Поля записей проверяются в `src/script/contract.rs`. Несовпадение имени, порядка или сигнатуры прерывает компиляцию. Дополнительно выполняются `defs_cover_host_functions` (диф имён) и
 `embedded_scripts_typecheck` (`Key 'hpf' not found in table`).
 
-### 4. Тесты — `src/scripts/tests/*.luau` + `#[test]` через `run_script`
+### 4. Тесты — `src/script/luau/tests/*.luau` + `#[test]` через `run_script`
 
 ```luau
--- src/scripts/tests/host_hpf_matches_native_high_pass.luau
+-- src/script/luau/tests/host_hpf_matches_native_high_pass.luau
 return function(frame: Frame)
     for _, channel in frame do
         host.hpf(channel, 9)

@@ -120,7 +120,7 @@ fn script_step_hint() -> &'static str {
             host.push_str(line);
             host.push('\n');
         }
-        host.push_str("    host.refresh(channel) — снимок из буфера вручную\n");
+
         host.push_str("    как добавить свою — docs/adr/0005-embedded-scripting.md\n");
         format!(
             "\

@@ -5,7 +5,8 @@ use ulua::{FromLuaMulti, Lua, Table};
 
 use super::ScriptError;
 use super::buffer::{add_delay, channel_samples, set_channel_samples};
-use super::trace::register_trace;
+use super::defs::{self, HostBinding};
+use super::trace;
 use crate::preprocess::{emulate_fir, high_pass, moving_average};
 
 /// Набор функций, доступных скрипту через глобал `host`.
@@ -33,17 +34,16 @@ pub struct PreprocessHost;
 /// `run` получает отсчёты целиком (копия скрытого буфера), скелетон
 /// «буфер → математика → буфер + снимок» общий — [`register_channel_op`].
 /// Некорректные параметры — `Err(String)` с именем и ограничением: сообщение
-/// станет runtime-ошибкой Luau. Hover-подсказка — `HOVER` рядом с операцией.
-trait ChannelOp {
-    /// Имя в таблице `host`.
-    const NAME: &'static str;
-    /// Hover-подсказка редактора: сигнатура и назначение.
-    const HOVER: &'static str;
-    /// Параметры после канала: кортеж `u16` (конвенция `host.fir`).
-    type Args: FromLuaMulti;
+/// станет runtime-ошибкой Luau.
+trait ChannelOp: ChannelBinding {
     fn run(samples: &[f32], args: &Self::Args) -> Result<Vec<f32>, String>;
     /// Сдвиг `delay` канала после операции; 0 — не менять.
     fn delay_shift(args: &Self::Args) -> i64;
+}
+
+trait ChannelBinding {
+    const NAME: &'static str;
+    type Args: FromLuaMulti;
 }
 
 /// Скелетон регистрации: буфер → математика → буфер + снимок → `delay`.
@@ -71,10 +71,6 @@ fn register_channel_op<Op: ChannelOp + 'static>(
 /// `emulate_fir` укорачивает сигнал на `width - 1` отсчётов.
 struct FirOp;
 impl ChannelOp for FirOp {
-    const NAME: &'static str = "fir";
-    const HOVER: &'static str =
-        "host.fir(channel, left, center, right) — FIR, аналог PreprocessStep::Fir";
-    type Args = (u16, u16, u16);
     fn run(samples: &[f32], &(left, center, right): &Self::Args) -> Result<Vec<f32>, String> {
         if left == 0 && right == 0 {
             return Err("host.fir: at least one wing must be nonzero".into());
@@ -96,9 +92,6 @@ impl ChannelOp for FirOp {
 /// длина и `delay` меняются так же.
 struct LpfOp;
 impl ChannelOp for LpfOp {
-    const NAME: &'static str = "lpf";
-    const HOVER: &'static str = "host.lpf(channel, width) — скользящее среднее (низкие частоты)";
-    type Args = (u16,);
     fn run(samples: &[f32], &(width,): &Self::Args) -> Result<Vec<f32>, String> {
         Ok(moving_average(samples, usize::from(width)))
     }
@@ -112,10 +105,6 @@ impl ChannelOp for LpfOp {
 /// уходит, положение событий сохраняется.
 struct HpfOp;
 impl ChannelOp for HpfOp {
-    const NAME: &'static str = "hpf";
-    const HOVER: &'static str =
-        "host.hpf(channel, width) — вычитает локальное среднее (высокие частоты, width >= 3)";
-    type Args = (u16,);
     fn run(samples: &[f32], &(width,): &Self::Args) -> Result<Vec<f32>, String> {
         high_pass(samples, usize::from(width))
     }
@@ -132,8 +121,8 @@ impl ChannelOp for HpfOp {
 /// ключа и выкидывает канал из кадра.
 fn register_remove(lua: &Lua, host: &Table) -> Result<(), ScriptError> {
     host.set(
-        "remove",
-        lua.create_function(|_, (frame, id): (Table, u8)| {
+        REMOVE_NAME,
+        lua.create_function(|_, (frame, id): RemoveArgs| {
             let present: ulua::Value = frame.raw_get(i64::from(id))?;
             if present.is_nil() {
                 return Err(ScriptError::RuntimeError(format!(
@@ -145,34 +134,126 @@ fn register_remove(lua: &Lua, host: &Table) -> Result<(), ScriptError> {
     )
 }
 
-/// Реестр [`PreprocessHost`]: единственный список операций — из него
-/// генерируются `install` и hover-подсказки редактора, рассинхрон
-/// невозможен. Операция вне схемы «канал → канал» (например, FFT со
-/// спектром на выходе) регистрируется в `install` вручную через `host.set`.
+// No catch-all: a new Rust argument type requires an explicit Luau mapping.
+macro_rules! luau_type {
+    (u16) => {
+        "number"
+    };
+    (u8) => {
+        "number"
+    };
+}
+
+macro_rules! binding {
+    (@entry $name:ident, $signature:expr) => {
+        (stringify!($name), $signature, concat!(stringify!($name), ": ", $signature, ","))
+    };
+    ($name:ident($first:ident: $ty:expr $(, $arg:ident: $other:expr)*)) => {
+        binding!(@entry $name, concat!("(", stringify!($first), ": ", $ty, $(", ", stringify!($arg), ": ", $other,)* ") -> ()"))
+    };
+}
+
+macro_rules! hover {
+    ($name:ident($first:ident $(, $arg:ident)*), $summary:literal) => {
+        concat!("host.", stringify!($name), "(", stringify!($first), $(", ", stringify!($arg),)* ") — ", $summary)
+    };
+}
+
+// Channel operations and remove share their actual decoder types with the
+// declarations. Each trace writer must have a matching function in trace.rs.
 macro_rules! preprocess_host_ops {
-    ($($op:ident),* $(,)?) => {
+    (
+        channels { $($op:ident => $name:ident($($arg:ident: $ty:ident),*) $summary:literal;)* }
+        $remove:ident($id:ident: $id_ty:ident) $remove_doc:literal;
+        trace { $($writer:ident($spec:ident: $kind:ident) $doc:literal;)* }
+    ) => {
+        $(impl ChannelBinding for $op {
+            const NAME: &'static str = stringify!($name);
+            type Args = ($($ty,)*);
+        })*
+        const REMOVE_NAME: &str = stringify!($remove);
+        type RemoveArgs = (Table, $id_ty);
+
         impl ScriptHost for PreprocessHost {
             fn install(&self, lua: &Lua, host: &Table) -> Result<(), ScriptError> {
-                $( register_channel_op::<$op>(lua, host)?; )*
-                // Вне схемы «канал → канал»: кадр и след, не буфер отсчётов.
+                $(register_channel_op::<$op>(lua, host)?;)*
                 register_remove(lua, host)?;
-                register_trace(lua, host)?;
+                $(host.set(stringify!($writer), trace::$writer(lua)?)?;)*
                 Ok(())
             }
         }
 
-        /// Hover-строки host-функций для подсказки редактора (widgets.rs).
+        const BINDINGS: &[HostBinding] = &defs::checked_bindings(defs::host_block(), [
+            $(binding!($name(channel: "Channel" $(, $arg: luau_type!($ty))*)),)*
+            binding!(refresh(channel: "Channel")),
+            binding!($remove(frame: "Frame", $id: luau_type!($id_ty))),
+            $(binding!($writer(trace: "DebugTrace?", $spec: stringify!($kind))),)*
+        ]);
+
+        /// Compact compatibility view for the egui editor.
         pub fn host_hover_lines() -> &'static [&'static str] {
             &[
-                $($op::HOVER,)*
-                "host.remove(frame, id) — убрать канал из кадра (то же, что frame[id] = nil)",
-                "host.curve(trace, curve) — кривая в отладочный след; nil ничего не пишет",
-                "host.hline(trace, line) — горизонталь в след",
-                "host.vline(trace, line) — вертикаль в след",
-                "host.markers(trace, markers) — маркеры в след",
-                "host.log(trace, entry) — запись stdout следа; entry.message любого типа",
+                $(hover!($name(channel $(, $arg)*), $summary),)*
+                hover!(refresh(channel), "обновить снимок отсчётов канала из буфера"),
+                hover!($remove(frame, $id), $remove_doc),
+                $(hover!($writer(trace, $spec), $doc),)*
             ]
         }
     };
 }
-preprocess_host_ops!(FirOp, LpfOp, HpfOp);
+
+preprocess_host_ops! {
+    channels {
+        FirOp => fir(left: u16, center: u16, right: u16) "FIR, аналог PreprocessStep::Fir";
+        LpfOp => lpf(width: u16) "скользящее среднее (низкие частоты)";
+        HpfOp => hpf(width: u16) "вычитает локальное среднее (высокие частоты, width >= 3)";
+    }
+    remove(id: u8) "убрать канал из кадра (то же, что frame[id] = nil)";
+    trace {
+        curve(curve: TraceCurve) "кривая в отладочный след; nil ничего не пишет";
+        hline(line: TraceHLine) "горизонталь в след";
+        vline(line: TraceVLine) "вертикаль в след";
+        markers(markers: TraceMarkers) "маркеры в след";
+        log(entry: TraceLog) "запись stdout следа; entry.message любого типа";
+    }
+}
+
+impl PreprocessHost {
+    /// Definitions shared by the type checker and external language servers.
+    pub const DEFS: &'static str = defs::SCRIPT_DEFS;
+
+    pub fn binding(name: &str) -> Option<&'static HostBinding> {
+        BINDINGS.iter().find(|binding| binding.name == name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "stale host declaration")]
+    fn rejects_same_name_with_wrong_argument_type() {
+        defs::checked_bindings(
+            "--- Filter\nlpf: (channel: Channel, width: string) -> (),\n}",
+            [binding!(lpf(channel: "Channel", width: luau_type!(u16)))],
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "unexpected host declaration")]
+    fn rejects_unregistered_declaration() {
+        defs::checked_bindings("--- Extra\nextra: () -> (),\n}", []);
+    }
+
+    #[test]
+    fn metadata_covers_every_declared_host_member() {
+        for name in defs::parse_defs(PreprocessHost::DEFS).members_of("host") {
+            let binding = PreprocessHost::binding(&name).unwrap();
+            assert!(!binding.documentation().is_empty(), "{name}");
+            assert!(!binding.documentation().contains("--- "), "{name}");
+            assert!(PreprocessHost::DEFS.contains(&format!("{name}: {},", binding.signature)));
+        }
+        assert!(PreprocessHost::binding("unknown").is_none());
+    }
+}
