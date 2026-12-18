@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 pub struct Source {
     #[cfg(not(target_arch = "wasm32"))]
     remote: Option<opendal::Operator>,
+    #[cfg(target_arch = "wasm32")]
+    processing_limit: std::rc::Rc<std::cell::Cell<Option<usize>>>,
 }
 
 impl Source {
@@ -66,7 +68,19 @@ impl Source {
             result
         }
         #[cfg(target_arch = "wasm32")]
-        numass_viewer_api::list(path).await
+        {
+            let (entry, limit) = numass_viewer_api::list_with_limit(path).await?;
+            self.processing_limit.set(limit);
+            Ok(entry)
+        }
+    }
+
+    pub fn batch_limit(&self) -> usize {
+        #[cfg(not(target_arch = "wasm32"))]
+        return numass_processing::limits::limit().unwrap_or(6);
+        #[cfg(target_arch = "wasm32")]
+        // Older servers and nolimit builds don't advertise a finite window.
+        self.processing_limit.get().filter(|&n| n > 0).unwrap_or(24)
     }
 
     pub async fn histogram(

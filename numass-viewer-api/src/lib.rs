@@ -32,4 +32,4 @@ mod server;
 pub use server::router;
 
 #[cfg(target_arch = "wasm32")]
-pub use rpc::{histogram, list, remote_luau, sample_frame};
+pub use rpc::{histogram, list, list_with_limit, remote_luau, sample_frame};

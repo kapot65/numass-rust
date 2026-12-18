@@ -9,7 +9,7 @@ use iced::{
     futures::{StreamExt, stream},
     task::Handle,
 };
-use numass_processing::{limits, query::PointHistogramResult, viewer::ViewerState};
+use numass_processing::{query::PointHistogramResult, viewer::ViewerState};
 
 use super::{Catalog, Chart, Message, Mode, Source};
 use crate::charts::Points;
@@ -107,8 +107,7 @@ impl Run {
             .collect();
         let applied = Arc::new(settings);
         let settings = applied.clone();
-        // On the web the processing semaphore lives on the server. Don't enqueue
-        // the entire directory as concurrent HTTP requests in the browser.
+        let limit = source.batch_limit();
         let loads = stream::iter(paths.into_iter().enumerate())
             .map(move |(index, (_, path))| {
                 let settings = settings.clone();
@@ -118,7 +117,7 @@ impl Run {
                     Message::Loaded(id, index, result)
                 }
             })
-            .buffer_unordered(limits::limit().unwrap_or(6));
+            .buffer_unordered(limit);
         let (task, handle) = Task::run(loads, std::convert::identity).abortable();
         let run = Self {
             id,

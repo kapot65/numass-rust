@@ -168,6 +168,10 @@ async fn root_listing_distinguishes_directories_from_files() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let listing: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(listing["path"], "");
+    assert_eq!(
+        listing.get("processing_limit"),
+        Some(&json!(numass_processing::limits::limit()))
+    );
     let children = listing["children"].as_array().unwrap();
     assert!(
         children

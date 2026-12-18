@@ -54,9 +54,19 @@ impl From<Entry> for FSRepr {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+pub(super) struct Listing {
+    #[serde(flatten)]
+    entry: Entry,
+    processing_limit: Option<usize>,
+}
+
 #[server(prefix = "/api/viewer", endpoint = "list", input = Json)]
-pub(super) async fn remote_list(path: PathBuf) -> Result<Entry, ServerFnError> {
-    crate::server::listing(path).await
+pub(super) async fn remote_list(path: PathBuf) -> Result<Listing, ServerFnError> {
+    Ok(Listing {
+        entry: crate::server::listing(path).await?,
+        processing_limit: numass_processing::limits::limit(),
+    })
 }
 
 #[server(prefix = "/api/viewer", endpoint = "histogram", input = Json)]
@@ -106,5 +116,11 @@ pub async fn histogram(
 
 #[cfg(target_arch = "wasm32")]
 pub async fn list(path: PathBuf) -> Result<FSRepr, NumassError> {
-    remote_list(path).await.map(Into::into).map_err(load_error)
+    list_with_limit(path).await.map(|(entry, _)| entry)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub async fn list_with_limit(path: PathBuf) -> Result<(FSRepr, Option<usize>), NumassError> {
+    let listing = remote_list(path).await.map_err(load_error)?;
+    Ok((listing.entry.into(), listing.processing_limit))
 }
