@@ -6,15 +6,12 @@
 -- таблицы через ulua-rt в ~13 раз медленнее такого цикла, так что
 -- копирование выполняется на стороне Luau.
 
--- Тело канала, каким его видит прелюдия: скрытый буфер байтов f32 LE
--- и таблица-снимок отсчётов.
-type Body = {
-    __buffer: buffer,
-    samples: {number},
-}
+type Body = { samples: {number} }
+-- Ключ — сама таблица канала. Рантайм очищает карту при смене набора каналов.
+local buffers: {[Body]: buffer} = {}
 
 local function snap_channel(body: Body)
-    local b: buffer = body.__buffer
+    local b = buffers[body]
     local s: {number} = body.samples
     local n = buffer.len(b) // 4
     -- Срезать хвост снимка, если кадр стал короче.
@@ -27,7 +24,7 @@ local function snap_channel(body: Body)
 end
 
 local function commit_channel(body: Body)
-    local b: buffer = body.__buffer
+    local b = buffers[body]
     local s: {number} = body.samples
     for i = 1, #s do
         buffer.writef32(b, (i - 1) * 4, s[i])
@@ -35,6 +32,7 @@ local function commit_channel(body: Body)
 end
 
 return {
+    buffers = buffers,
     snap_channel = snap_channel,
     commit_channel = commit_channel,
     refresh = snap_channel,

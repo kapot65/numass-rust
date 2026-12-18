@@ -54,9 +54,10 @@ fn register_channel_op<Op: ChannelOp + 'static>(
     host.set(
         Op::NAME,
         lua.create_function(|lua, (body, args): (Table, Op::Args)| {
-            let samples = channel_samples(&body)?;
+            let buffers: Table = lua.named_registry_value(super::buffer::BUFFERS)?;
+            let samples = channel_samples(&buffers, &body)?;
             let filtered = Op::run(&samples, &args).map_err(ScriptError::RuntimeError)?;
-            set_channel_samples(lua, &body, &filtered)?;
+            set_channel_samples(lua, &buffers, &body, &filtered)?;
             let shift = Op::delay_shift(&args);
             if shift != 0 {
                 add_delay(&body, shift)?;

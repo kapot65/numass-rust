@@ -5,29 +5,31 @@ use ulua::{Buffer, Function, Lua, Table};
 
 use super::ScriptError;
 
-/// Ключ, под которым канал-таблица хранит скрытый буфер.
-///
-/// Итерация `for _, channel in frame` проходит по кадру, а не по телу канала,
-/// поэтому ключ не виден обычным скриптам.
-pub(super) const BUFFER_KEY: &str = "__buffer";
+pub(super) const BUFFERS: &str = "numass.buffers";
+pub(super) const SNAP: &str = "numass.snap";
 
 /// Копирует скрытый буфер канала в `Vec<f32>`.
 ///
 /// Для host-функций, которым нужны отсчёты целиком: чтение через `to_vec`
 /// стоит ~0.4 нс/отсчёт, в отличие от обхода таблицы (~23 нс/отсчёт).
-pub(super) fn channel_samples(body: &Table) -> Result<Vec<f32>, ScriptError> {
-    let buffer: Buffer = body.raw_get(BUFFER_KEY)?;
+pub(super) fn channel_samples(buffers: &Table, body: &Table) -> Result<Vec<f32>, ScriptError> {
+    let buffer: Buffer = buffers.raw_get(body.clone())?;
     Ok(f32_from_bytes(&buffer.to_vec()))
 }
 
 /// Записывает `samples` в скрытый буфер канала. Буфер пересоздаётся, если
 /// длина изменилась.
-pub(super) fn write_buffer(lua: &Lua, body: &Table, samples: &[f32]) -> Result<(), ScriptError> {
+pub(super) fn write_buffer(
+    lua: &Lua,
+    buffers: &Table,
+    body: &Table,
+    samples: &[f32],
+) -> Result<(), ScriptError> {
     let bytes = f32_to_bytes(samples);
-    let mut buffer: Buffer = body.raw_get(BUFFER_KEY)?;
+    let mut buffer: Buffer = buffers.raw_get(body.clone())?;
     if buffer.len() != bytes.len() {
         buffer = lua.create_buffer_with_capacity(bytes.len())?;
-        body.raw_set(BUFFER_KEY, buffer.clone())?;
+        buffers.raw_set(body.clone(), buffer.clone())?;
     }
     buffer.write_bytes(0, &bytes);
     Ok(())
@@ -37,12 +39,13 @@ pub(super) fn write_buffer(lua: &Lua, body: &Table, samples: &[f32]) -> Result<(
 /// скрипт сразу читает новые значения обычным синтаксисом.
 pub(super) fn set_channel_samples(
     lua: &Lua,
+    buffers: &Table,
     body: &Table,
     samples: &[f32],
 ) -> Result<(), ScriptError> {
-    write_buffer(lua, body, samples)?;
+    write_buffer(lua, buffers, body, samples)?;
 
-    let snap: Function = lua.globals().raw_get("__snap_channel")?;
+    let snap: Function = lua.named_registry_value(SNAP)?;
     snap.call::<()>(body.clone())
 }
 

@@ -3,7 +3,7 @@ use std::{cell::Cell, collections::BTreeSet, rc::Rc};
 use ulua::rt::LuaSerdeExt;
 use ulua::{Buffer, Function, Lua, Table};
 
-use super::buffer::BUFFER_KEY;
+use super::buffer::BUFFERS;
 use super::defs::{SCRIPT_DEFS, parse_defs};
 use super::{
     PreprocessHost, ScriptError, ScriptHost, ScriptRuntime, check_script, host_hover_lines,
@@ -172,6 +172,24 @@ fn host_fir_refreshes_snapshot() {
     assert_close(&channel.samples.to_f32(), &expected);
     // `host.fir` увеличивает delay на ширину окна, как `PreprocessStep::Fir`.
     assert_eq!(channel.delay, 2);
+}
+
+#[test]
+fn channel_buffer_is_private_even_if_script_sets_the_old_key() {
+    let channel = run_script(
+        r#"return function(frame)
+            local ch = frame[0]
+            assert(ch.__buffer == nil)
+            ch.__buffer = buffer.create(4)
+            host.refresh(ch)
+            host.fir(ch, 0, 0, 1)
+        end"#,
+        &PreprocessHost,
+        vec![3., 5.],
+        0,
+    )
+    .unwrap();
+    assert_eq!(channel.samples.to_f32(), vec![3., 5.]);
 }
 
 #[test]
@@ -601,8 +619,9 @@ fn host_refresh_updates_snapshot() {
         fn install(&self, lua: &Lua, host: &Table) -> Result<(), ScriptError> {
             host.set(
                 "double",
-                lua.create_function(|_, body: Table| {
-                    let mut buffer: Buffer = body.raw_get(BUFFER_KEY)?;
+                lua.create_function(|lua, body: Table| {
+                    let buffers: Table = lua.named_registry_value(BUFFERS)?;
+                    let mut buffer: Buffer = buffers.raw_get(body)?;
                     let mut bytes = buffer.to_vec();
                     for chunk in bytes.as_chunks_mut::<4>().0 {
                         let v = f32::from_le_bytes(*chunk);

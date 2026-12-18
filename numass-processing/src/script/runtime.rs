@@ -4,10 +4,10 @@
 use std::cell::RefCell;
 
 use ulua::rt::LuaSerdeExt;
-use ulua::{Buffer, Compiler, Function, IntoLua, Lua, Table};
+use ulua::{Compiler, Function, IntoLua, Lua, Table};
 
 use super::ScriptError;
-use super::buffer::{BUFFER_KEY, f32_from_bytes, write_buffer};
+use super::buffer::{BUFFERS, SNAP, channel_samples, write_buffer};
 use super::host::ScriptHost;
 use crate::debug_trace::DebugTrace;
 use crate::preprocess::{ProcessedFrame, ProcessedPoint, Samples, StaticPointParams};
@@ -36,6 +36,7 @@ struct ChannelScratch {
 /// создавшем шаг.
 pub struct ScriptRuntime {
     lua: Lua,
+    buffers: Table,
     /// `function(frame)`, возвращённая скриптом.
     process: Function,
     /// `snap_channel(body)` из прелюдии: буфер -> таблица.
@@ -97,7 +98,9 @@ impl ScriptRuntime {
             host_table.set("refresh", prelude.get::<Function>("refresh")?)?;
         }
         // Хост-функции вызывают snap после записи в буфер.
-        lua.globals().raw_set("__snap_channel", snap.clone())?;
+        let buffers: Table = prelude.get("buffers")?;
+        lua.set_named_registry_value(BUFFERS, buffers.clone())?;
+        lua.set_named_registry_value(SNAP, snap.clone())?;
 
         lua.globals().set("host", host_table)?;
 
@@ -109,6 +112,7 @@ impl ScriptRuntime {
 
         Ok(Self {
             lua,
+            buffers,
             process,
             snap,
             commit,
@@ -179,6 +183,7 @@ impl ScriptRuntime {
                 .zip(frame.keys())
                 .all(|(slot, id)| slot.id == *id);
         if !same {
+            self.buffers.clear()?;
             channels.clear();
             table.clear()?;
             for (id, channel) in frame.iter() {
@@ -188,9 +193,9 @@ impl ScriptRuntime {
                 let samples = self
                     .lua
                     .create_table_with_capacity(channel.samples.len(), 0);
-                let body = self.lua.create_table_with_capacity(0, 3);
+                let body = self.lua.create_table_with_capacity(0, 2);
                 body.raw_set("samples", samples.clone())?;
-                body.raw_set(BUFFER_KEY, buffer.clone())?;
+                self.buffers.raw_set(body.clone(), buffer)?;
                 table.raw_set(i64::from(*id), body.clone())?;
                 channels.push(ChannelScratch {
                     id: *id,
@@ -204,10 +209,8 @@ impl ScriptRuntime {
             // Предыдущий кадр мог убрать ключ. Слот тот же, ключ возвращается.
             table.raw_set(i64::from(slot.id), slot.body.clone())?;
             slot.body.raw_set("delay", channel.delay)?;
-            // Буфер живёт в теле канала: host-функции могут заменить его
-            // (например, `host.fir` укорачивает сигнал).
             let widened = channel.samples.to_f32();
-            write_buffer(&self.lua, &slot.body, &widened)?;
+            write_buffer(&self.lua, &self.buffers, &slot.body, &widened)?;
 
             // Буфер -> таблица-снимок: скрипт видит обычную таблицу.
             self.snap.call::<()>((slot.body.clone(),))?;
@@ -237,11 +240,8 @@ impl ScriptRuntime {
             // в отсчёты кадра.
             self.commit.call::<()>((body.clone(),))?;
             let len = slot.samples.raw_len();
-            let buffer: Buffer = body.raw_get(BUFFER_KEY)?;
-            let widened = f32_from_bytes(&buffer.to_vec())
-                .into_iter()
-                .take(len)
-                .collect::<Vec<f32>>();
+            let mut widened = channel_samples(&self.buffers, &body)?;
+            widened.truncate(len);
             channel.samples = Samples::from_f32_slice(&widened);
         }
         for id in removed {
