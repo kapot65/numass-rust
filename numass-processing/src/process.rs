@@ -25,9 +25,6 @@ use crate::{
     },
 };
 
-// Keep the original paths for callers and bindings.
-pub use crate::query::{HistParams, PointHistogramQuery, PointHistogramResult};
-
 #[repr(C)]
 #[cfg_attr(feature = "stubgen", pyo3_stub_gen::derive::gen_stub_pyclass)]
 #[cfg_attr(
