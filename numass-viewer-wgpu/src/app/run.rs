@@ -136,12 +136,7 @@ impl super::Viewer {
         if removed.is_empty() {
             return;
         }
-        if let Some(path) = &self.preview {
-            if !self.run.files.values().any(|file| &file.path == path) {
-                self.redraw();
-            }
-            return;
-        }
+        self.close_preview();
         if self.run.files.is_empty() {
             self.clear_chart();
             return;

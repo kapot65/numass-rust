@@ -33,6 +33,7 @@ pub enum Message {
     Canvas(bool),
     FirstFrame,
     Sample,
+    SampleFile(u64, usize),
     Sampled(
         u64,
         Result<Box<numass_processing::debug_trace::DebugTrace>, String>,
@@ -50,6 +51,11 @@ pub enum Message {
     Plot(u64, Box<PlotUiMessage>),
 }
 
+struct Preview {
+    path: PathBuf,
+    previous: Chart,
+}
+
 pub struct Viewer {
     root: PathBuf,
     catalog_id: u64,
@@ -62,7 +68,7 @@ pub struct Viewer {
     // Keep the file legend and camera while inspecting one point's channels.
     saved_batch: Option<Chart>,
     chart_id: u64,
-    preview: Option<PathBuf>,
+    preview: Option<Preview>,
     exporting: bool,
     canvas: bool,
     first_frame: bool,
@@ -124,6 +130,13 @@ impl Viewer {
             let (path, _) = points.next()?;
             points.next().is_none().then_some(path)
         })
+    }
+
+    fn close_preview(&mut self) {
+        if let Some(preview) = self.preview.take() {
+            self.chart_id += 1;
+            self.show(preview.previous);
+        }
     }
 
     fn clear_chart(&mut self) {
@@ -212,10 +225,28 @@ impl Viewer {
                     chart.set_canvas(enabled);
                 }
             }
-            Message::Sample => {
-                if let Some(path) = self.sample_path().map(ToOwned::to_owned) {
-                    self.clear_chart();
-                    self.preview = Some(path.clone());
+            Message::Sample | Message::SampleFile(..) => {
+                let path = match msg {
+                    Message::SampleFile(id, index) if id == self.run.id => self
+                        .run
+                        .files
+                        .get(&index)
+                        .filter(|file| file.result.is_some())
+                        .map(|file| file.path.clone()),
+                    Message::Sample => self.sample_path().map(ToOwned::to_owned),
+                    _ => None,
+                };
+                if self.preview.is_none()
+                    && self.run.loading.is_none()
+                    && let Some(path) = path
+                    && let Some(previous) = self.chart.take()
+                {
+                    self.chart_id += 1;
+                    self.notice.clear();
+                    self.preview = Some(Preview {
+                        path: path.clone(),
+                        previous,
+                    });
                     let settings = self.run.applied.clone();
                     let source = self.catalog.source.clone();
                     let id = self.chart_id;
@@ -230,7 +261,7 @@ impl Viewer {
                     match result.and_then(|trace| Chart::curves(*trace)) {
                         Ok(chart) => self.show(chart),
                         Err(error) => {
-                            self.redraw();
+                            self.close_preview();
                             self.notice = error;
                         }
                     }
@@ -279,8 +310,12 @@ impl Viewer {
                 }
             }
             Message::Mode(mode) => {
-                self.mode = mode;
-                self.redraw();
+                if self.preview.is_some() && self.mode == mode {
+                    self.close_preview();
+                } else {
+                    self.mode = mode;
+                    self.redraw();
+                }
             }
             Message::Plot(id, msg) => {
                 if id == self.chart_id

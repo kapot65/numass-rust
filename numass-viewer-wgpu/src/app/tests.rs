@@ -178,6 +178,41 @@ async fn last_checked_batch_point_shows_channels_without_losing_the_file_legend(
 }
 
 #[tokio::test]
+async fn legend_frame_returns_to_batch_and_ignores_late_reply() {
+    let mut viewer = cached_batch(2).await;
+    let selected = viewer.catalog.selected();
+    let id = viewer.run.id;
+    let _request = viewer.update(Message::SampleFile(id, 1));
+    let request_id = viewer.chart_id;
+    assert_eq!(
+        viewer.preview.as_ref().unwrap().path,
+        viewer.run.files[&1].path
+    );
+    let _ = viewer.update(Message::Mode(Mode::Histogram));
+    let _ = viewer.update(Message::Sampled(request_id, Err("late".into())));
+    assert!(viewer.notice.is_empty());
+    assert_eq!(viewer.run.id, id);
+    assert_eq!(viewer.catalog.selected(), selected);
+    assert_eq!(viewer.chart.as_ref().unwrap().batch_lines.len(), 2);
+}
+
+#[tokio::test]
+async fn frame_keeps_the_batch_behind_the_channel_plot() {
+    let mut viewer = cached_batch(2).await;
+    let node = viewer.run.files[&1].node;
+    let _ = viewer.update(Message::Catalog(
+        0,
+        catalog::Message::Tree(iced_cube::tree::Event::Check(node, false)),
+    ));
+    let _frame = viewer.update(Message::Sample);
+    assert!(viewer.preview.is_some());
+    assert!(viewer.saved_batch.is_some());
+    let _ = viewer.update(Message::Mode(Mode::Histogram));
+    assert!(viewer.can_export());
+    assert!(!viewer.saved_batch.as_ref().unwrap().batch_lines[&1].visible);
+}
+
+#[tokio::test]
 async fn hidden_pending_results_stay_hidden_across_mode_changes() {
     let mut viewer = cached_batch(4).await;
     let point = viewer.run.files[&0].result.clone().unwrap();

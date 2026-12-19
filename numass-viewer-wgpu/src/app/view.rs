@@ -62,7 +62,8 @@ impl Viewer {
             .spacing(8)
             .width(Fill)
             .height(Fill);
-        if let Some(chart) = self.saved_batch.as_ref().or(self.chart.as_ref())
+        if self.preview.is_none()
+            && let Some(chart) = self.saved_batch.as_ref().or(self.chart.as_ref())
             && !chart.batch_lines.is_empty()
         {
             let lines = &chart.batch_lines;
@@ -92,7 +93,18 @@ impl Viewer {
                                 catalog::Message::Tree(Event::Check(node, checked)),
                             )
                         });
-                    row![swatch, toggle].align_y(iced::Center).spacing(6).into()
+                    let frame = button(text("Frame").size(12))
+                        .style(button::secondary)
+                        .on_press_maybe(
+                            self.run
+                                .loading
+                                .is_none()
+                                .then_some(Message::SampleFile(self.run.id, index)),
+                        );
+                    row![frame, swatch, toggle]
+                        .align_y(iced::Center)
+                        .spacing(6)
+                        .into()
                 }))
                 .spacing(4)
                 .padding(2)
@@ -129,8 +141,12 @@ impl Viewer {
                     button("Apply").on_press(Message::Apply),
                     button("Export TSV")
                         .on_press_maybe(self.can_export().then_some(Message::Export)),
-                    button("Sample frame")
-                        .on_press_maybe(self.sample_path().map(|_| Message::Sample)),
+                    if self.preview.is_some() {
+                        button("Back").on_press(Message::Mode(self.mode))
+                    } else {
+                        button("Sample frame")
+                            .on_press_maybe(self.sample_path().map(|_| Message::Sample))
+                    },
                     text(format!(
                         "{} / {} · {} failed",
                         self.run.finished(),
@@ -168,8 +184,8 @@ impl Viewer {
         .on_resize(6, Message::Resize);
         let detail = if !self.notice.is_empty() {
             self.notice.clone()
-        } else if let Some(path) = &self.preview {
-            format!("Raw frame · {}", path.display())
+        } else if let Some(preview) = &self.preview {
+            format!("Raw frame · {}", preview.path.display())
         } else if let Some(path) = self.sample_path() {
             path.display().to_string()
         } else if let Some(range) = self.chart.as_ref().and_then(|chart| chart.x_range()) {
