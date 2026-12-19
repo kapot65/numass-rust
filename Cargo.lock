@@ -5443,8 +5443,10 @@ dependencies = [
 name = "numass-viewer-core"
 version = "3.3.0"
 dependencies = [
+ "bytemuck",
  "gloo",
  "numass-processing",
+ "serde",
  "tokio",
 ]
 

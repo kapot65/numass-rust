@@ -1,4 +1,5 @@
 //! Shared, UI-independent point operations for desktop and browser viewers.
+pub mod inspection;
 pub mod load;
 use numass_processing::{
     postprocess::PostProcessStep, query::PointHistogramResult, types::second, viewer::ViewerState,

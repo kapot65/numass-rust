@@ -136,8 +136,10 @@ const DF_HEADER_LEN: usize = 30;
 
 /// Размер буфера чтения при потоковом разборе точки. Кадры мелкие, поэтому
 /// файл читается пачками, а не по кадру.
-#[cfg(not(target_arch = "wasm32"))]
 const POINT_READ_BUFFER: usize = 1 << 20;
+
+// A corrupt DF01 length can request nearly 4 GiB before the first metadata byte.
+const MAX_POINT_META_BYTES: usize = 16 * 1024 * 1024;
 
 fn read_df_header(
     header_bytes: &[u8],
@@ -188,27 +190,35 @@ fn point_from_data(data: Vec<u8>) -> Result<rsb_event::Point, protobuf::Error> {
 ///
 /// Полного буфера секции в памяти нет: `Point` собирается на ходу, поэтому
 /// пик — одна точка, а не точка плюс копия всего файла.
-#[cfg(not(target_arch = "wasm32"))]
 fn point_from_reader(reader: &mut dyn std::io::Read) -> Result<rsb_event::Point, LoadPointError> {
     rsb_event::Point::parse_from_reader(reader).map_err(LoadPointError::from)
 }
 
 /// Read a single DF message without seeking or buffering the entire payload.
 /// Non-point messages are skipped before attempting to parse their payload.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn read_acquired_point(
     reader: impl std::io::Read + Unpin,
 ) -> Result<Option<(NumassMeta, rsb_event::Point)>, LoadPointError> {
     use std::io::{BufReader, Read};
     let mut reader = BufReader::with_capacity(POINT_READ_BUFFER, reader);
-    let (header, bytes) = dataforge::read_df_header_and_rawmeta_sync(&mut reader)?;
+    let header = dataforge::read_binary_header_sync(&mut reader)?;
+    let (meta_len, data_len) = region_lengths(&header);
+    if meta_len > MAX_POINT_META_BYTES {
+        return Err(dataforge::DFParseError::MalformedHeader(format!(
+            "DF metadata too large: {meta_len} bytes (limit {MAX_POINT_META_BYTES})"
+        ))
+        .into());
+    }
+    let mut bytes = vec![0; meta_len];
+    reader
+        .read_exact(&mut bytes)
+        .map_err(dataforge::DFParseError::from)?;
     let Some(meta @ NumassMeta::Reply(numass::Reply::AcquirePoint { .. })) =
         decode_meta(&header, bytes)?
     else {
         return Ok(None);
     };
-    let (_, len) = region_lengths(&header);
-    let mut payload = reader.take(len as u64);
+    let mut payload = reader.take(data_len as u64);
     let point = point_from_reader(&mut payload)?;
     if payload.limit() != 0 {
         return Err(std::io::Error::new(
@@ -866,6 +876,17 @@ mod tests {
     use crate::storage::LoadState;
     use std::path::PathBuf;
     use std::time::SystemTime;
+
+    #[test]
+    fn acquired_point_rejects_oversized_metadata_before_reading_it() {
+        let mut bytes = Vec::new();
+        dataforge::write_df_message_sync(&mut bytes, (), None).unwrap();
+        bytes.truncate(super::DF_HEADER_LEN);
+        bytes[14..18].copy_from_slice(&(16 * 1024 * 1024 + 1_u32).to_be_bytes());
+
+        let error = super::read_acquired_point(bytes.as_slice()).unwrap_err();
+        assert!(error.to_string().contains("metadata too large"), "{error}");
+    }
 
     #[cfg(target_arch = "wasm32")]
     #[test]
