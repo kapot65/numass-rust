@@ -26,6 +26,21 @@ fn point(hv: f32, millis: i64, seconds: f64) -> Arc<PointHistogramResult> {
 }
 
 #[test]
+fn histogram_band_is_explicit_and_independent_of_the_viewport() {
+    let mut chart = Chart::batch(&ViewerState::default()).unwrap();
+    chart.x.set(5.0, 2.0);
+    assert_eq!(chart.band(), None);
+    chart.set_band(Some(3.5..5.0));
+    chart.x.set(10.0, 1.0);
+    assert_eq!(chart.band(), Some(3.5..5.0));
+    chart.set_band(None);
+    assert_eq!(chart.band(), None);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod band;
+
+#[test]
 fn empty_inputs_do_not_build_empty_series() {
     let state = ViewerState::default();
     assert!(Chart::channels(&PointHistogram::new(0.0..2.0, 2), &state).is_err());

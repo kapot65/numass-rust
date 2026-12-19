@@ -1,32 +1,21 @@
 //! One executor and one event stream per open point. Dropping the session
-//! stops its worker; the GUI only ever receives the requested frame.
+//! stops its worker; the GUI schedules each command after the previous reply.
 use crate::source::Source;
 use iced::{Task, futures::channel::mpsc};
-use numass_processing::preprocess::TimestampParams;
-use numass_viewer_core::inspection::FrameView;
-use std::path::PathBuf;
+use numass_processing::{preprocess::TimestampParams, viewer::ViewerState};
+use std::{ops::Range, path::PathBuf};
+
+mod protocol;
+use protocol::Command;
+pub use protocol::Event;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
-#[cfg(target_arch = "wasm32")]
-mod web;
+
 #[cfg(not(target_arch = "wasm32"))]
 use native as backend;
 #[cfg(target_arch = "wasm32")]
 use web as backend;
-
-#[derive(Debug, Clone)]
-pub enum Event {
-    #[cfg(target_arch = "wasm32")]
-    Download {
-        received: u64,
-        total: Option<u64>,
-    },
-    Decode,
-    Prepare,
-    Frame(Box<FrameView>),
-    Failed(String),
-}
 
 pub struct Session {
     worker: backend::Session,
@@ -58,6 +47,71 @@ impl Session {
     }
 
     pub fn request(&self, index: usize) -> Result<(), String> {
-        self.worker.request(index)
+        self.worker.send(Command::Frame(index))
     }
+
+    pub fn process(&self, settings: &ViewerState) -> Result<(), String> {
+        self.worker
+            .send(Command::Process(Box::new(settings.clone())))
+    }
+
+    pub fn select(&self, band: Option<Range<f32>>) -> Result<(), String> {
+        self.worker.send(Command::Select(band))
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+mod web;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn processing_failure_keeps_the_prepared_point_for_explicit_requests() {
+    use iced::futures::StreamExt;
+    use iced_runtime::{Action, task::into_stream};
+    use numass_processing::postprocess::PostProcessStep;
+
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../numass-processing/resources/test/p1(10s)(HV1=5000)+overflow.df");
+    let (session, task) =
+        Session::open(Source::default(), path, TimestampParams::default()).unwrap();
+    let mut events = into_stream(task).unwrap();
+    assert!(matches!(
+        events.next().await,
+        Some(Action::Output(Event::Decode))
+    ));
+    assert!(matches!(
+        events.next().await,
+        Some(Action::Output(Event::Prepare))
+    ));
+    assert!(matches!(
+        events.next().await,
+        Some(Action::Output(Event::Ready(31)))
+    ));
+
+    let mut settings = ViewerState::default();
+    settings
+        .post_process
+        .steps
+        .push(PostProcessStep::SuppressBelowAmplitude {
+            threshold: f32::NAN,
+        });
+    session.process(&settings).unwrap();
+    assert!(matches!(
+        events.next().await,
+        Some(Action::Output(Event::Processed(Err(_))))
+    ));
+    session.request(30).unwrap();
+    assert!(
+        matches!(events.next().await, Some(Action::Output(Event::Frame(frame))) if frame.index == 30)
+    );
+
+    session.process(&ViewerState::default()).unwrap();
+    assert!(matches!(
+        events.next().await,
+        Some(Action::Output(Event::Processed(Ok(_))))
+    ));
+    session.select(Some(0.0..0.0)).unwrap();
+    assert!(
+        matches!(events.next().await, Some(Action::Output(Event::Selected(s))) if s.events == 0 && s.frames.is_empty())
+    );
 }

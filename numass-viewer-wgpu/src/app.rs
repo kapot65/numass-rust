@@ -15,6 +15,7 @@ use crate::{
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod headless;
+mod navigation;
 mod panels;
 mod preview;
 use preview::Preview;
@@ -38,7 +39,8 @@ pub enum Message {
     SampleFile(u64, usize),
     Inspection(u64, crate::inspection::Event),
     Seek(usize),
-    Step(bool),
+    Inspector(preview::Action),
+    HistogramBand(u64, Option<std::ops::Range<f32>>),
     Back,
     LegendScrolled(iced::widget::scrollable::AbsoluteOffset),
     Export,
@@ -67,6 +69,7 @@ pub struct Viewer {
     saved_batch: Option<Chart>,
     chart_id: u64,
     preview: Option<Preview>,
+    spectrum_open: bool,
     exporting: bool,
     canvas: bool,
     first_frame: bool,
@@ -92,6 +95,7 @@ impl Viewer {
             saved_batch: None,
             chart_id: 0,
             preview: None,
+            spectrum_open: false,
             exporting: false,
             canvas: false,
             first_frame: false,
@@ -147,6 +151,9 @@ impl Viewer {
     }
 
     fn show(&mut self, mut chart: Chart) {
+        if self.preview.is_none() && self.mode == Mode::Histogram {
+            chart.set_band(self.run.histogram_band.clone());
+        }
         chart.set_canvas(self.canvas);
         self.chart = Some(chart);
         self.first_frame = true;
@@ -174,7 +181,7 @@ impl Viewer {
                 Message::Back
                     | Message::Inspection(..)
                     | Message::Seek(_)
-                    | Message::Step(_)
+                    | Message::Inspector(_)
                     | Message::Plot(..)
                     | Message::FirstFrame
                     | Message::Canvas(_)
@@ -256,6 +263,9 @@ impl Viewer {
             }
             Message::Canvas(enabled) => {
                 self.canvas = enabled;
+                if let Some(chart) = self.preview.as_mut().and_then(|p| p.spectrum.as_mut()) {
+                    chart.set_canvas(enabled);
+                }
                 for chart in self.chart.iter_mut().chain(&mut self.saved_batch) {
                     chart.set_canvas(enabled);
                 }
@@ -272,17 +282,19 @@ impl Viewer {
                     _ => None,
                 };
                 if let Some(path) = path {
-                    return self.inspect(path);
+                    let band = self.chart.as_ref().and_then(Chart::band);
+                    return self.inspect_band(path, band);
                 }
             }
             Message::Inspection(id, event) => self.inspection_event(id, event),
             Message::Seek(index) => self.seek(index),
-            Message::Step(forward) => {
-                if let Some(preview) = &self.preview {
-                    let index = preview
-                        .target
-                        .saturating_add_signed(if forward { 1 } else { -1 });
-                    self.seek(index);
+            Message::Inspector(action) => self.inspector(action),
+            Message::HistogramBand(id, band) => {
+                if id == self.chart_id && self.mode == Mode::Histogram {
+                    self.run.histogram_band = band.clone();
+                    if let Some(chart) = &mut self.chart {
+                        chart.set_band(band);
+                    }
                 }
             }
             Message::Back => self.back(),

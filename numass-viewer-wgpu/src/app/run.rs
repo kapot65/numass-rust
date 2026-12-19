@@ -24,6 +24,7 @@ pub(super) struct File {
 pub(super) struct Run {
     pub id: u64,
     pub applied: Arc<ViewerState>,
+    pub histogram_band: Option<std::ops::Range<f32>>,
     // Apply-time indices identify pending messages and curve colors across deletions.
     pub files: BTreeMap<usize, File>,
     pub errors: BTreeMap<usize, String>,

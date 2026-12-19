@@ -1,10 +1,43 @@
-use super::{Chart, Message, Viewer};
-use crate::inspection::{Event, Session};
-use iced::{
-    Element, Fill, Subscription, Task, keyboard,
-    widget::{button, checkbox, column, container, row, slider, text},
+use super::{Chart, Message, Viewer, navigation::Navigation};
+use crate::{
+    charts::BandMessage,
+    inspection::{Event, Session},
 };
-use std::path::PathBuf;
+use iced::Task;
+use numass_processing::{preprocess::PreprocessStep, viewer::ViewerState};
+use std::{ops::Range, path::PathBuf};
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests;
+mod view;
+pub(super) use view::keyboard;
+
+type Band = Option<Range<f32>>;
+
+#[derive(Debug, Clone)]
+pub enum Action {
+    ToggleSpectrum,
+    Spectrum(u64, Box<BandMessage>),
+    EditMin(String),
+    EditMax(String),
+    Set,
+    Clear,
+    All(bool),
+    Step { forward: bool, physical: bool },
+    Process,
+    Raw,
+}
+
+#[derive(PartialEq)]
+enum Phase {
+    Opening,
+    ConfirmScript,
+    Processing,
+    OfferRaw,
+    Selecting,
+    Frame(usize),
+    Idle,
+}
 
 pub(super) struct Preview {
     pub(super) path: PathBuf,
@@ -13,28 +46,43 @@ pub(super) struct Preview {
     session: Option<Session>,
     status: String,
     pub(super) error: Option<String>,
-    count: usize,
-    // There is at most one command in transit. The slider only replaces the target.
-    active: Option<usize>,
-    pub(super) target: usize,
+    phase: Phase,
+    settings: ViewerState,
+    from_batch: bool,
+    draft_differs: bool,
+    pub(super) spectrum: Option<Chart>,
+    spectrum_error: Option<String>,
+    pub(super) band: Band,
+    min: String,
+    max: String,
+    events: Option<usize>,
+    // A new band supersedes both a pending frame and an older selection.
+    pending_selection: bool,
+    pub(super) nav: Navigation,
     time_ns: Option<u64>,
 }
 
 impl Viewer {
     pub(super) fn inspect(&mut self, path: PathBuf) -> Task<Message> {
+        self.inspect_band(path, None)
+    }
+
+    pub(super) fn inspect_band(&mut self, path: PathBuf, band: Band) -> Task<Message> {
         if self.preview.is_some() || self.run.loading.is_some() {
             return Task::none();
         }
-        let timestamps = if self
+        let from_batch = self
             .run
             .files
             .values()
-            .any(|f| f.path == path && f.result.is_some())
-        {
-            self.run.applied.preprocess.timestamps
+            .any(|f| f.path == path && f.result.is_some());
+        let draft = self.parameters.settings();
+        let draft_differs = from_batch && draft.as_ref().ok() != Some(&self.run.applied);
+        let settings = if from_batch {
+            self.run.applied.as_ref().clone()
         } else {
-            match self.parameters.settings() {
-                Ok(draft) => draft.preprocess.timestamps,
+            match draft {
+                Ok(draft) => draft,
                 Err(error) => {
                     self.notice = error;
                     return Task::none();
@@ -43,11 +91,16 @@ impl Viewer {
         };
         self.chart_id += 1;
         let generation = self.chart_id;
-        let result = Session::open(self.catalog.source.clone(), path.clone(), timestamps);
+        let result = Session::open(
+            self.catalog.source.clone(),
+            path.clone(),
+            settings.preprocess.timestamps,
+        );
         let (session, task, error) = match result {
             Ok((session, task)) => (Some(session), task, None),
             Err(reason) => (None, Task::none(), Some(reason)),
         };
+        let (min, max) = fields(&band);
         self.preview = Some(Preview {
             path,
             previous: self.chart.take(),
@@ -55,9 +108,18 @@ impl Viewer {
             session,
             status: "Opening point…".into(),
             error,
-            count: 0,
-            active: Some(0),
-            target: 0,
+            phase: Phase::Opening,
+            settings,
+            from_batch,
+            draft_differs,
+            spectrum: None,
+            spectrum_error: None,
+            band,
+            min,
+            max,
+            events: None,
+            pending_selection: false,
+            nav: Navigation::default(),
             time_ns: None,
         });
         task.map(move |event| Message::Inspection(generation, event))
@@ -75,30 +137,98 @@ impl Viewer {
         }
         self.prune_missing();
         // PaneGrid rebuilds its child states on the first diff after remount.
-        // An immediate scroll_to would be lost on the next redraw.
         if self.legend_open && self.chart.is_some() && self.legend_offset.y > 0.0 {
             self.restore_legend = Some(self.legend_offset);
         }
     }
 
     pub(super) fn seek(&mut self, index: usize) {
-        if let Some(preview) = self.preview.as_mut()
-            && preview.session.is_some()
-            && index < preview.count
-            && index != preview.target
+        if let Some(p) = self.preview.as_mut()
+            && p.navigable()
+            && index < p.nav.count
+            && p.nav.current != Some(index)
         {
-            self.chart_id += 1;
-            self.chart = None;
-            preview.target = index;
-            preview.time_ns = None;
-            if preview.active.is_none() {
-                preview.request_target();
-            }
+            p.nav.current = Some(index);
+            self.refresh_frame();
         }
     }
 
+    fn refresh_frame(&mut self) {
+        let Some(p) = self.preview.as_mut() else {
+            return;
+        };
+        self.chart_id += 1;
+        self.chart = None;
+        p.time_ns = None;
+        p.dispatch();
+    }
+
+    pub(super) fn inspector(&mut self, action: Action) {
+        let Some(p) = self.preview.as_mut().filter(|p| p.session.is_some()) else {
+            return;
+        };
+        match action {
+            Action::ToggleSpectrum => {
+                self.spectrum_open = !self.spectrum_open;
+                self.first_frame = true;
+            }
+            Action::Spectrum(id, msg) if id == p.generation => match *msg {
+                BandMessage::Plot(msg) => {
+                    if let Some(chart) = &mut p.spectrum {
+                        chart.update(msg);
+                    }
+                }
+                BandMessage::Select(range) => self.change_band(Some(range)),
+            },
+            Action::EditMin(s) => p.min = s,
+            Action::EditMax(s) => p.max = s,
+            Action::Set => {
+                if let Some(range) = p.input_range() {
+                    self.change_band(Some(range));
+                }
+            }
+            Action::Clear => self.change_band(None),
+            Action::All(all) if p.navigable() && p.events.is_some() => {
+                let previous = p.nav.current;
+                p.nav.set_all(all);
+                if previous != p.nav.current {
+                    self.refresh_frame();
+                }
+            }
+            Action::Step { forward, physical } => {
+                if let Some(index) = p.nav.step(forward, physical || p.events.is_none()) {
+                    self.seek(index);
+                }
+            }
+            Action::Process if p.phase == Phase::ConfirmScript => p.process(),
+            Action::Raw if matches!(p.phase, Phase::ConfirmScript | Phase::OfferRaw) => {
+                p.phase = Phase::Idle;
+                p.nav.set_all(true);
+                self.refresh_frame();
+            }
+            _ => {}
+        }
+    }
+
+    fn change_band(&mut self, band: Band) {
+        let Some(p) = self.preview.as_mut() else {
+            return;
+        };
+        (p.min, p.max) = fields(&band);
+        if p.band == band {
+            return;
+        }
+        if let Some(chart) = &mut p.spectrum {
+            chart.set_band(band.clone());
+        }
+        p.band = band;
+        p.pending_selection = true;
+        p.events = None;
+        self.refresh_frame();
+    }
+
     pub(super) fn inspection_event(&mut self, generation: u64, event: Event) {
-        let Some(preview) = self
+        let Some(p) = self
             .preview
             .as_mut()
             .filter(|p| p.generation == generation && p.session.is_some())
@@ -108,30 +238,68 @@ impl Viewer {
         match event {
             Event::Failed(reason) => {
                 self.chart = None;
-                preview.fail(reason);
+                p.fail(reason);
             }
-            Event::Frame(frame) => {
-                if preview.active != Some(frame.index) {
+            Event::Ready(count) if p.phase == Phase::Opening => {
+                p.nav.count = count;
+                if !p.from_batch
+                    && p.settings
+                        .preprocess
+                        .steps
+                        .iter()
+                        .any(|s| matches!(s, PreprocessStep::Script { .. }))
+                {
+                    p.phase = Phase::ConfirmScript;
+                    p.status = "This draft contains Luau. Run it on this point?".into();
+                } else {
+                    p.process();
+                }
+            }
+            Event::Processed(result) if p.phase == Phase::Processing => match result {
+                Err(error) => {
+                    p.phase = Phase::OfferRaw;
+                    p.status = format!("Processing failed: {error}");
+                }
+                Ok(hist) => {
+                    match Chart::channels(&hist, &p.settings) {
+                        Ok(mut chart) => {
+                            chart.set_canvas(self.canvas);
+                            chart.set_band(p.band.clone());
+                            p.spectrum = Some(chart);
+                            self.first_frame = true;
+                        }
+                        Err(error) => p.spectrum_error = Some(error),
+                    }
+                    p.pending_selection = true;
+                    p.phase = Phase::Idle;
+                    p.dispatch();
+                }
+            },
+            Event::Selected(selection) if p.phase == Phase::Selecting => {
+                p.phase = Phase::Idle;
+                if !p.pending_selection {
+                    p.events = Some(selection.events);
+                    p.nav.select(selection.frames);
+                }
+                self.refresh_frame();
+            }
+            Event::Frame(frame) if p.phase == Phase::Frame(frame.index) => {
+                p.phase = Phase::Idle;
+                if p.pending_selection || p.nav.current != Some(frame.index) {
+                    p.dispatch();
                     return;
                 }
-                preview.active = None;
-                if preview.target != frame.index {
-                    preview.request_target();
-                    return;
-                }
-                preview.count = frame.count;
-                preview.time_ns = Some(frame.time_ns);
-                preview.status.clear();
+                p.time_ns = Some(frame.time_ns);
+                p.status.clear();
                 match Chart::curves(frame.trace) {
                     Ok(chart) => self.show(chart),
-                    Err(error) => preview.status = error,
+                    Err(error) => p.status = error,
                 }
             }
-            _ if preview.count != 0 => {}
             #[cfg(target_arch = "wasm32")]
-            Event::Download { received, total } => {
+            Event::Download { received, total } if p.phase == Phase::Opening => {
                 let mib = received as f64 / 1048576.0;
-                preview.status = match total {
+                p.status = match total {
                     Some(n) if n > 0 => format!(
                         "Download · {mib:.1} / {:.1} MiB · {:.1}%",
                         n as f64 / 1048576.0,
@@ -140,91 +308,73 @@ impl Viewer {
                     _ => format!("Download · {mib:.1} MiB"),
                 };
             }
-            Event::Decode => preview.status = "Reading and decoding point…".into(),
-            Event::Prepare => preview.status = "Preparing timestamps and indexing frames…".into(),
+            Event::Decode if p.phase == Phase::Opening => {
+                p.status = "Reading and decoding point…".into()
+            }
+            Event::Prepare if p.phase == Phase::Opening => {
+                p.status = "Preparing timestamps and indexing frames…".into()
+            }
+            _ => {}
         }
     }
+}
+
+fn fields(band: &Band) -> (String, String) {
+    band.as_ref()
+        .map(|r| (r.start.to_string(), r.end.to_string()))
+        .unwrap_or_default()
 }
 
 impl Preview {
+    fn input_range(&self) -> Band {
+        let start = self.min.trim().parse::<f32>().ok()?;
+        let end = self.max.trim().parse::<f32>().ok()?;
+        (start.is_finite() && end.is_finite() && start < end).then_some(start..end)
+    }
+
+    fn navigable(&self) -> bool {
+        self.session.is_some()
+            && !self.pending_selection
+            && matches!(self.phase, Phase::Idle | Phase::Frame(_))
+    }
+
     fn fail(&mut self, reason: String) {
         self.error = Some(reason);
         self.session = None;
-        self.active = None;
-        self.count = 0;
+        self.spectrum = None;
+        self.events = None;
     }
 
-    fn request_target(&mut self) {
+    fn process(&mut self) {
+        self.phase = Phase::Processing;
+        self.status = "Processing point…".into();
+        if let Some(session) = &self.session
+            && let Err(error) = session.process(&self.settings)
+        {
+            self.fail(error);
+        }
+    }
+
+    fn dispatch(&mut self) {
         let Some(session) = &self.session else { return };
-        match session.request(self.target) {
-            Ok(()) => {
-                self.active = Some(self.target);
-                self.status = "Loading frame…".into();
-            }
-            Err(error) => self.fail(error),
+        if self.phase != Phase::Idle {
+            return;
         }
-    }
-
-    pub(super) fn view<'a>(&'a self, viewer: &'a Viewer) -> Element<'a, Message> {
-        let toolbar = row![
-            button("Back").on_press(Message::Back),
-            text("Raw frames · ADC"),
-            checkbox(viewer.canvas)
-                .label("Canvas fallback")
-                .on_toggle(Message::Canvas),
-        ]
-        .align_y(iced::Center)
-        .spacing(16);
-        let plot: Element<'_, Message> = match &viewer.chart {
-            Some(chart) => chart
-                .view()
-                .map(|msg| Message::Plot(viewer.chart_id, Box::new(msg))),
-            None => container(text(self.error.as_ref().unwrap_or(&self.status)))
-                .center(Fill)
-                .into(),
+        let result = if self.pending_selection {
+            self.pending_selection = false;
+            self.phase = Phase::Selecting;
+            self.status = "Selecting matching frames…".into();
+            session.select(self.band.clone())
+        } else if let Some(index) = self.nav.current {
+            self.phase = Phase::Frame(index);
+            self.status = "Loading frame…".into();
+            session.request(index)
+        } else {
+            self.status = "No matching frames".into();
+            return;
         };
-        let mut content = column![toolbar, text(self.path.to_string_lossy()).size(14), plot]
-            .padding(12)
-            .spacing(10);
-        if self.count > 0 {
-            let timestamp = self
-                .time_ns
-                .map(|ns| format!("{}.{:09} s", ns / 1_000_000_000, ns % 1_000_000_000))
-                .unwrap_or_default();
-            let mut controls = row![
-                button("←").on_press_maybe((self.target > 0).then_some(Message::Step(false))),
-                text(format!("Frame {} / {}", self.target + 1, self.count)),
-                button("→")
-                    .on_press_maybe((self.target + 1 < self.count).then_some(Message::Step(true))),
-            ]
-            .spacing(12)
-            .align_y(iced::Center);
-            if self.count > 1 {
-                controls = controls.push(slider(
-                    0..=(self.count - 1) as u32,
-                    self.target as u32,
-                    |n| Message::Seek(n as usize),
-                ));
-            }
-            content = content.push(controls.push(text(timestamp).width(165)));
+        if let Err(error) = result {
+            self.fail(error);
         }
-        content.width(Fill).height(Fill).into()
     }
-}
-
-pub(super) fn keyboard() -> Subscription<Message> {
-    use keyboard::{Key, key::Named};
-    keyboard::listen().filter_map(|event| match event {
-        keyboard::Event::KeyPressed {
-            key: Key::Named(key),
-            modifiers,
-            ..
-        } if !modifiers.control() && !modifiers.alt() && !modifiers.logo() => match key {
-            Named::ArrowLeft => Some(Message::Step(false)),
-            Named::ArrowRight => Some(Message::Step(true)),
-            Named::Escape => Some(Message::Back),
-            _ => None,
-        },
-        _ => None,
-    })
 }

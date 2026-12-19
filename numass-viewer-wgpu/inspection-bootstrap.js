@@ -4,20 +4,20 @@ importScripts('./inspection-worker.js');
 
 let point;
 function fail(error) {
-  self.postMessage(JSON.stringify({ Failed: String(error) }));
+  self.postMessage(String(error));
   self.close();
 }
 self.onmessageerror = () => fail('Invalid inspection worker request');
 self.onunhandledrejection = event => fail(event.reason);
 self.onmessage = async ({ data }) => {
   try {
-    if (typeof data === 'string') {
+    if (!point) {
       await wasm_bindgen({ module_or_path: './inspection-worker_bg.wasm' });
       point = await wasm_bindgen.open(data);
-      data = 0;
+      return;
     }
-    const frame = point.frame(data);
-    self.postMessage(frame, [frame.buffer]);
+    const reply = point.execute(data);
+    self.postMessage(reply, [reply.buffer]);
   } catch (error) {
     fail(error);
   }

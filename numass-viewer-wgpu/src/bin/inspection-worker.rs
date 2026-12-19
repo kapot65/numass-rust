@@ -4,13 +4,20 @@ fn main() {
 }
 
 #[cfg(target_arch = "wasm32")]
+#[path = "../inspection/protocol.rs"]
+mod protocol;
+
+#[cfg(target_arch = "wasm32")]
 mod worker {
-    use super::download;
+    use super::{
+        download,
+        protocol::{self, Command, Event, Open},
+    };
     use futures_util::StreamExt;
     use js_sys::Uint8Array;
-    use numass_processing::{preprocess::TimestampParams, storage::read_acquired_point};
+    use numass_processing::storage::read_acquired_point;
     use numass_viewer_core::inspection::Inspection;
-    use serde_json::json;
+
     use std::{collections::VecDeque, io};
     use wasm_bindgen::prelude::*;
     use wasm_bindgen_futures::JsFuture;
@@ -23,28 +30,32 @@ mod worker {
 
     #[wasm_bindgen]
     impl WorkerPoint {
-        pub fn frame(&self, index: usize) -> Result<Vec<u8>, String> {
-            let frame = self.0.frame(index)?;
-            // Named fields preserve DebugTrace's omitted optional layers.
-            rmp_serde::to_vec_named(&frame).map_err(|e| format!("Encode frame: {e}"))
+        pub fn execute(&mut self, request: &[u8]) -> Result<Vec<u8>, String> {
+            let command: Command = protocol::decode(request)?;
+            protocol::encode(&command.execute(&mut self.0)?)
         }
     }
 
+    fn status(scope: &DedicatedWorkerGlobalScope, event: Event) -> Result<(), JsValue> {
+        let bytes = protocol::encode(&event)?;
+        scope.post_message(&Uint8Array::from(bytes.as_slice()))
+    }
+
     #[wasm_bindgen]
-    pub async fn open(request: String) -> Result<WorkerPoint, JsValue> {
-        let (path, timestamps): (String, TimestampParams) = serde_json::from_str(&request)
-            .map_err(|e| format!("Invalid inspection request: {e}"))?;
-        let url = download::file_url(&path)?;
+    pub async fn open(request: Vec<u8>) -> Result<WorkerPoint, JsValue> {
+        let Open { path, timestamps } = protocol::decode(&request)?;
+        let url = download::file_url(path.to_str().ok_or("Invalid point path")?)?;
         let scope: DedicatedWorkerGlobalScope = js_sys::global().unchecked_into();
         let chunks = fetch(&scope, &url).await?;
-        scope.post_message(&json!("Decode").to_string().into())?;
+        status(&scope, Event::Decode)?;
 
         let (meta, point) = read_acquired_point(chunks)
             .map_err(|e| format!("Decode point: {e}"))?
             .ok_or("Not an AcquirePoint file")?;
-        scope.post_message(&json!("Prepare").to_string().into())?;
+        status(&scope, Event::Prepare)?;
         let inspection =
             Inspection::open(meta, point, timestamps).map_err(|e| format!("Prepare point: {e}"))?;
+        status(&scope, Event::Ready(inspection.count()))?;
         Ok(WorkerPoint(inspection))
     }
 
@@ -73,10 +84,7 @@ mod worker {
     }
 
     async fn fetch(scope: &DedicatedWorkerGlobalScope, url: &str) -> Result<Chunks, JsValue> {
-        let progress = |received: u64, total: Option<u64>| {
-            let message = json!({"Download": {"received": received, "total": total}});
-            scope.post_message(&message.to_string().into())
-        };
+        let progress = |received, total| status(scope, Event::Download { received, total });
         progress(0, None)?;
         let options = RequestInit::new();
         options.set_mode(RequestMode::SameOrigin);

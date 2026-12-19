@@ -42,6 +42,14 @@ impl Viewer {
             {
                 container(text("All curves hidden")).center(Fill).into()
             }
+            Some(chart) if self.mode == Mode::Histogram => chart.band_view().map(|m| match m {
+                crate::charts::BandMessage::Plot(msg) => {
+                    Message::Plot(self.chart_id, Box::new(msg))
+                }
+                crate::charts::BandMessage::Select(band) => {
+                    Message::HistogramBand(self.chart_id, Some(band))
+                }
+            }),
             Some(chart) => chart
                 .view()
                 .map(|m| Message::Plot(self.chart_id, Box::new(m))),
@@ -55,6 +63,14 @@ impl Viewer {
             }))
             .center(Fill)
             .into(),
+        };
+        let tabs = if let Some(range) = self.chart.as_ref().and_then(|c| c.band()) {
+            tabs.push(
+                button(text(format!("Clear [{:.2}, {:.2})", range.start, range.end)).size(13))
+                    .on_press(Message::HistogramBand(self.chart_id, None)),
+            )
+        } else {
+            tabs
         };
         let mut center = column![tabs, container(plot).width(Fill).height(Fill)]
             .spacing(8)

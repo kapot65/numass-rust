@@ -14,6 +14,7 @@ use iced_plot::{
 use numass_processing::viewer::ViewerState;
 use numass_processing::{debug_trace::TraceColor, query::PointHistogramResult};
 
+mod band;
 mod lines;
 mod scatter;
 
@@ -37,11 +38,18 @@ pub struct BatchLine {
     pub visible: bool,
 }
 
+#[derive(Debug, Clone)]
+pub enum BandMessage {
+    Plot(PlotUiMessage),
+    Select(Range<f32>),
+}
+
 pub struct Chart {
     pub batch_lines: BTreeMap<usize, BatchLine>,
     peak: f32,
     plot: PlotWidget,
     x: AxisLink,
+    band: Option<Range<f32>>,
     paths: Paths,
     time_origin: Option<chrono::NaiveDateTime>,
     picked: Option<PointId>,
@@ -74,6 +82,7 @@ impl Chart {
             peak: 1.0,
             plot,
             x,
+            band: None,
             paths,
             time_origin: None,
             picked: None,
@@ -114,6 +123,14 @@ impl Chart {
 
     pub fn view(&self) -> Element<'_, PlotUiMessage> {
         self.plot.view()
+    }
+
+    pub fn set_band(&mut self, band: Option<Range<f32>>) {
+        self.band = band;
+    }
+
+    pub fn band(&self) -> Option<Range<f32>> {
+        self.band.clone()
     }
 
     pub fn selected(&self) -> Option<&Path> {

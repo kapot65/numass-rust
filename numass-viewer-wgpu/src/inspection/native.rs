@@ -1,4 +1,4 @@
-use super::{Event, Source};
+use super::{Command, Event, Source};
 use iced::futures::channel::mpsc::UnboundedSender;
 use numass_processing::{limits, preprocess::TimestampParams, storage};
 use numass_viewer_core::inspection::Inspection;
@@ -6,7 +6,7 @@ use std::{io::Read, path::PathBuf};
 use tokio::sync::mpsc;
 
 pub(super) struct Session {
-    requests: mpsc::Sender<usize>,
+    requests: mpsc::Sender<Command>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -40,14 +40,13 @@ impl Session {
                     return Ok(());
                 }
                 send(Event::Prepare)?;
-                let point = Inspection::open(meta, point, timestamps)?;
-                let mut index = 0;
-                while !requests.is_closed() {
-                    send(Event::Frame(Box::new(point.frame(index)?)))?;
-                    let Some(next) = requests.blocking_recv() else {
+                let mut point = Inspection::open(meta, point, timestamps)?;
+                send(Event::Ready(point.count()))?;
+                while let Some(command) = requests.blocking_recv() {
+                    if requests.is_closed() {
                         break;
-                    };
-                    index = next;
+                    }
+                    send(command.execute(&mut point)?)?;
                 }
                 Ok(())
             })
@@ -61,10 +60,10 @@ impl Session {
         Self { requests: tx, task }
     }
 
-    pub(super) fn request(&self, index: usize) -> Result<(), String> {
+    pub(super) fn send(&self, command: Command) -> Result<(), String> {
         self.requests
-            .try_send(index)
-            .map_err(|e| format!("Cannot request frame: {e}"))
+            .try_send(command)
+            .map_err(|e| format!("Cannot send inspection command: {e}"))
     }
 }
 
@@ -78,7 +77,7 @@ impl Drop for Session {
 
 struct Cancellable<'a> {
     reader: Box<dyn Read + Unpin>,
-    requests: &'a mpsc::Receiver<usize>,
+    requests: &'a mpsc::Receiver<Command>,
 }
 
 impl Read for Cancellable<'_> {

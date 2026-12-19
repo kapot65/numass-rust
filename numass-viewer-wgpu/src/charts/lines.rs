@@ -1,4 +1,7 @@
-use iced_plot::{LineStyle, MarkerStyle, PlotWidgetBuilder, Series, default_tick_producer};
+use iced_plot::{
+    DragAction, LineStyle, MarkerStyle, PlotControls, PlotWidgetBuilder, Series,
+    default_tick_producer,
+};
 use numass_processing::{
     debug_trace::{DebugTrace, TraceColor, TraceStyle},
     histogram::PointHistogram,
@@ -102,7 +105,10 @@ impl Chart {
         } else {
             "Amplitude (ADC)"
         };
+        let mut controls = PlotControls::default();
+        controls.set_drag_action(DragAction::Pan, Some(iced::mouse::Button::Middle));
         lines(x_label, "Count")
+            .with_controls(controls)
             .with_y_tick_formatter(|tick| format!("{:.0}", tick.value))
             .with_y_tick_producer(|min, max, height| {
                 default_tick_producer(min, max, height * 0.6)
