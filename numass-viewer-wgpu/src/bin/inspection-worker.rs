@@ -11,6 +11,7 @@ mod worker {
     use numass_processing::{preprocess::TimestampParams, storage::read_acquired_point};
     use numass_viewer_core::inspection::Inspection;
     use serde_json::json;
+    use std::{collections::VecDeque, io};
     use wasm_bindgen::prelude::*;
     use wasm_bindgen_futures::JsFuture;
     use web_sys::{
@@ -35,10 +36,10 @@ mod worker {
             .map_err(|e| format!("Invalid inspection request: {e}"))?;
         let url = download::file_url(&path)?;
         let scope: DedicatedWorkerGlobalScope = js_sys::global().unchecked_into();
-        let bytes = fetch(&scope, &url).await?;
+        let chunks = fetch(&scope, &url).await?;
         scope.post_message(&json!("Decode").to_string().into())?;
 
-        let (meta, point) = read_acquired_point(std::io::Cursor::new(bytes))
+        let (meta, point) = read_acquired_point(chunks)
             .map_err(|e| format!("Decode point: {e}"))?
             .ok_or("Not an AcquirePoint file")?;
         scope.post_message(&json!("Prepare").to_string().into())?;
@@ -47,7 +48,31 @@ mod worker {
         Ok(WorkerPoint(inspection))
     }
 
-    async fn fetch(scope: &DedicatedWorkerGlobalScope, url: &str) -> Result<Vec<u8>, JsValue> {
+    // Keep the response in JS buffers, not a contiguous wasm32 Vec. Release each
+    // handle as the synchronous protobuf reader consumes the downloaded file.
+    #[derive(Default)]
+    struct Chunks(VecDeque<Uint8Array>);
+
+    impl io::Read for Chunks {
+        fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+            let Some(chunk) = self.0.front_mut() else {
+                return Ok(0);
+            };
+            let len = chunk.length() as usize;
+            if len <= dst.len() {
+                chunk.copy_to(&mut dst[..len]);
+                self.0.pop_front();
+                Ok(len)
+            } else {
+                let n = dst.len() as u32;
+                chunk.subarray(0, n).copy_to(dst);
+                *chunk = chunk.subarray(n, len as u32);
+                Ok(dst.len())
+            }
+        }
+    }
+
+    async fn fetch(scope: &DedicatedWorkerGlobalScope, url: &str) -> Result<Chunks, JsValue> {
         let progress = |received: u64, total: Option<u64>| {
             let message = json!({"Download": {"received": received, "total": total}});
             scope.post_message(&message.to_string().into())
@@ -76,11 +101,8 @@ mod worker {
         if total.is_some() {
             progress(0, total)?;
         }
-        let mut bytes = Vec::new();
-        let initial = total.unwrap_or(0).min(8 * 1024 * 1024) as usize;
-        bytes
-            .try_reserve_exact(initial)
-            .map_err(|_| "Cannot allocate point buffer")?;
+        let mut chunks = Chunks::default();
+        let mut received = 0_u64;
         let clock = scope.performance().ok_or("Worker clock unavailable")?;
         let mut last = clock.now();
         let mut reported = 0;
@@ -89,17 +111,13 @@ mod worker {
                 .map_err(|_| "Point download interrupted")?
                 .dyn_into::<Uint8Array>()
                 .map_err(|_| "Invalid point response chunk")?;
-            let start = bytes.len();
-            let received = start as u64 + u64::from(chunk.length());
-            download::check_size(received, total)?;
-            let end = received as usize;
-            if end > bytes.capacity() {
-                bytes
-                    .try_reserve_exact(end.next_power_of_two() - start)
-                    .map_err(|_| "Not enough memory for point download")?;
+            let len = chunk.length();
+            if len == 0 {
+                continue;
             }
-            bytes.resize(end, 0);
-            chunk.copy_to(&mut bytes[start..]);
+            received += u64::from(len);
+            download::check_size(received, total)?;
+            chunks.0.push_back(chunk);
             let now = clock.now();
             if now - last >= 100.0 {
                 progress(received, total)?;
@@ -107,14 +125,13 @@ mod worker {
                 last = now;
             }
         }
-        let received = bytes.len() as u64;
         if received == 0 || total.is_some_and(|n| n != received) {
             return Err("Empty or incomplete point download".into());
         }
         if reported != received {
             progress(received, total)?;
         }
-        Ok(bytes)
+        Ok(chunks)
     }
 }
 
@@ -132,9 +149,8 @@ mod download {
         Ok(url)
     }
 
-    // Leave room in wasm32 for the decoded point, indexes and allocator growth.
-    pub const MAX_BYTES: u64 = 512 * 1024 * 1024;
-    const TOO_LARGE: &str = "Point exceeds the 512 MiB browser download limit";
+    const MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+    const TOO_LARGE: &str = "Point exceeds the 2 GiB browser download limit";
 
     pub fn total(
         length: Option<&str>,
@@ -164,9 +180,17 @@ mod download {
     }
 
     #[test]
-    fn enforces_the_limit_even_without_a_length() {
-        assert!(check_size(MAX_BYTES, None).is_ok());
-        assert!(check_size(MAX_BYTES + 1, None).is_err());
+    fn accepts_large_points_through_two_gibibytes() {
+        let limit = 2_u64 << 30;
+        assert_eq!(total(Some("1746062968"), None), Ok(Some(1_746_062_968)));
+        assert_eq!(total(Some("2147483648"), None), Ok(Some(limit)));
+        assert!(check_size(limit, None).is_ok());
+        assert!(check_size(limit + 1, None).is_err());
+        assert!(total(Some("2147483649"), None).is_err());
+    }
+
+    #[test]
+    fn rejects_more_than_the_declared_length() {
         assert!(check_size(43, Some(42)).is_err());
     }
 
