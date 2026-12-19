@@ -67,7 +67,7 @@ impl Chart {
         )
     }
 
-    /// Raw waveform smoke view: draw curves only, without event overlays or logs.
+    /// Raw waveforms without event overlays or logs.
     pub fn curves(trace: DebugTrace) -> Result<Self, String> {
         let mut builder = lines("Time (ns)", "Amplitude (ADC)");
         let mut curves = trace
@@ -77,7 +77,7 @@ impl Chart {
             .filter(|c| !c.points.is_empty())
             .peekable();
         if curves.peek().is_none() {
-            return Err("No trace curves to plot".into());
+            return Err("No waveform samples in this frame".into());
         }
         for (index, curve) in curves.enumerate() {
             let id = curve.channel.map(usize::from).unwrap_or(index);

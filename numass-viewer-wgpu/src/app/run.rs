@@ -136,7 +136,7 @@ impl super::Viewer {
         if removed.is_empty() {
             return;
         }
-        self.close_preview();
+
         if self.run.files.is_empty() {
             self.clear_chart();
             return;

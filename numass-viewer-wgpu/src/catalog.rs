@@ -4,7 +4,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use iced::widget::{button, checkbox, column, row, scrollable, text, text_input};
+use iced::widget::{
+    button, checkbox, column, container, row, scrollable, text, text_input, tooltip,
+};
 use iced::{Element, Fill, Task};
 use iced_cube::tree::{self, Event};
 use numass_processing::{error::NumassError, storage::FSRepr};
@@ -12,6 +14,7 @@ use numass_processing::{error::NumassError, storage::FSRepr};
 #[derive(Debug, Clone)]
 pub enum Message {
     Tree(Event<usize>),
+    Inspect(usize),
     Filter(String),
     SelectVisible,
     Deselect,
@@ -106,6 +109,7 @@ impl Catalog {
 
     pub fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
+            Message::Inspect(_) => {} // Handled by the parent, not a batch selection change.
             Message::Filter(filter) => self.filter = filter,
             Message::Deselect => {
                 self.clear();
@@ -114,6 +118,10 @@ impl Catalog {
             Message::SelectVisible => {
                 self.select_visible();
                 self.selection_revision += 1;
+            }
+            // In checkbox mode Press would also toggle the file. Activate only highlights it.
+            Message::Tree(Event::Press(id, _)) if self.file_path(id).is_some() => {
+                self.tree.update(Event::Activate(id));
             }
             Message::Tree(event) => match self.tree.update(event) {
                 Some(tree::Output::Load(ids)) => {
@@ -125,7 +133,7 @@ impl Catalog {
                     }));
                 }
                 Some(tree::Output::Checked(_)) => self.selection_revision += 1,
-                Some(tree::Output::Activated(id)) => {
+                Some(tree::Output::Activated(id)) if self.file_path(id).is_none() => {
                     return self.update(Message::Tree(Event::Toggle(id)));
                 }
                 _ => {}
@@ -246,15 +254,16 @@ impl Catalog {
         }
     }
 
-    fn matching_file(&self, id: usize) -> Option<&Path> {
-        match &self.entries[&id] {
-            Entry::File(path)
-                if self.filter.is_empty() || path.to_string_lossy().contains(&self.filter) =>
-            {
-                Some(path)
-            }
+    pub fn file_path(&self, id: usize) -> Option<&Path> {
+        match self.entries.get(&id)? {
+            Entry::File(path) => Some(path),
             _ => None,
         }
+    }
+
+    fn matching_file(&self, id: usize) -> Option<&Path> {
+        self.file_path(id)
+            .filter(|path| self.filter.is_empty() || path.to_string_lossy().contains(&self.filter))
     }
 
     fn select_visible(&mut self) {
@@ -276,7 +285,25 @@ impl Catalog {
         }
     }
 
-    pub fn view(&self) -> Element<'_, Message> {
+    fn inspect_target(&self, can_inspect: bool) -> Option<(usize, &Path)> {
+        let id = self.tree.highlighted().filter(|_| can_inspect)?;
+        Some((id, self.matching_file(id)?))
+    }
+
+    pub fn view(&self, can_inspect: bool) -> Element<'_, Message> {
+        let target = self.inspect_target(can_inspect);
+        let hint: Element<'_, Message> = match target {
+            Some((_, path)) => tooltip(
+                container(text(label(path)).size(13).wrapping(text::Wrapping::None))
+                    .width(Fill)
+                    .clip(true),
+                text(path.to_string_lossy()),
+                tooltip::Position::Bottom,
+            )
+            .into(),
+            None if can_inspect => text("Select a file name").size(13).into(),
+            None => text("Batch running").size(13).into(),
+        };
         let content: Element<'_, Message> = if self.filter.is_empty() {
             tree::tree(&self.tree)
                 .height(Fill)
@@ -292,10 +319,16 @@ impl Catalog {
                 .filter_map(|id| {
                     let path = self.matching_file(id)?;
                     Some(
-                        checkbox(self.tree.check_state(id).is_checked())
-                            .label(path.to_string_lossy())
-                            .on_toggle(move |checked| Message::Tree(Event::Check(id, checked)))
-                            .into(),
+                        row![
+                            checkbox(self.is_checked(id))
+                                .on_toggle(move |checked| Message::Tree(Event::Check(id, checked))),
+                            button(text(path.to_string_lossy()))
+                                .style(button::text)
+                                .width(Fill)
+                                .on_press(Message::Tree(Event::Activate(id))),
+                        ]
+                        .align_y(iced::Center)
+                        .into(),
                     )
                 })
                 .peekable();
@@ -315,6 +348,12 @@ impl Catalog {
                 button("Deselect all").on_press(Message::Deselect),
             ]
             .spacing(6),
+            row![
+                button("Inspect").on_press_maybe(target.map(|(id, _)| Message::Inspect(id))),
+                hint,
+            ]
+            .spacing(6)
+            .align_y(iced::Center),
             content,
         ]
         .spacing(6)
@@ -322,7 +361,7 @@ impl Catalog {
     }
 
     pub fn contains_file(&self, id: usize, path: &Path) -> bool {
-        matches!(self.entries.get(&id), Some(Entry::File(current)) if current == path)
+        self.file_path(id) == Some(path)
     }
 
     pub fn is_checked(&self, id: usize) -> bool {
@@ -341,10 +380,7 @@ impl Catalog {
         self.tree
             .checked()
             .into_iter()
-            .filter_map(|id| match &self.entries[&id] {
-                Entry::File(path) => Some((id, path.clone())),
-                _ => None,
-            })
+            .filter_map(|id| Some((id, self.file_path(id)?.to_owned())))
             .collect()
     }
 
@@ -376,6 +412,44 @@ mod tests {
     }
 
     #[test]
+    fn inspection_resolves_files_independently_of_batch_checks() {
+        let (mut catalog, _) = Catalog::new(PathBuf::new(), Source::default());
+        let _ = catalog.update(Message::Listed(
+            0,
+            Ok(listing("", vec![Ok(file("a.df")), Ok(file("b.df"))])),
+        ));
+        let _ = catalog.update(Message::Tree(Event::Check(1, true)));
+        let revision = catalog.selection_revision;
+
+        assert_eq!(catalog.file_path(0), None);
+        assert_eq!(catalog.file_path(1), Some(Path::new("a.df")));
+        assert_eq!(catalog.file_path(2), Some(Path::new("b.df")));
+        assert_eq!(catalog.file_path(3), None);
+        assert_eq!(catalog.update(Message::Inspect(2)).units(), 0);
+        assert_eq!(catalog.selected(), [PathBuf::from("a.df")]);
+        assert_eq!(catalog.selection_revision, revision);
+    }
+
+    #[test]
+    fn pressing_a_file_targets_inspection_without_checking_it() {
+        let (mut catalog, _) = Catalog::new(PathBuf::new(), Source::default());
+        let _ = catalog.update(Message::Listed(0, Ok(listing("", vec![Ok(file("p.df"))]))));
+        let _ = catalog.update(Message::Tree(Event::Focus(true)));
+        assert_eq!(catalog.inspect_target(true), None); // Root folder.
+
+        let press = Event::Press(1, iced::keyboard::Modifiers::empty());
+        let _ = catalog.update(Message::Tree(press));
+        assert_eq!(catalog.inspect_target(true), Some((1, Path::new("p.df"))));
+        assert_eq!(catalog.inspect_target(false), None);
+        assert!(!catalog.is_checked(1));
+        assert_eq!(catalog.selection_revision, 0);
+
+        let _ = catalog.update(Message::Filter("other".into()));
+        assert_eq!(catalog.inspect_target(true), None);
+        assert_eq!(catalog.file_path(1), Some(Path::new("p.df")));
+    }
+
+    #[test]
     fn points_are_checked_in_natural_tree_order() {
         let (mut catalog, _) = Catalog::new(PathBuf::new(), Source::default());
         let files = ["p100(30s)", "p10(30s)", "p2(30s)", "p1(30s)"];
@@ -403,6 +477,7 @@ mod tests {
         let _ = catalog.update(Message::Listed(0, Err(NumassError::Data("offline".into()))));
         let root = catalog.tree.node(0).unwrap();
         assert!(root.disabled && root.label.contains("offline"));
+        assert_eq!(catalog.file_path(0), None);
         let _ = catalog.update(Message::SelectVisible);
         assert!(catalog.selected().is_empty());
     }

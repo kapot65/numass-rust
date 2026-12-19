@@ -1,6 +1,5 @@
 use numass_processing::{
-    debug_trace::DebugTrace, error::NumassError, query::PointHistogramResult, storage::FSRepr,
-    viewer::ViewerState,
+    error::NumassError, query::PointHistogramResult, storage::FSRepr, viewer::ViewerState,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use numass_viewer_core::load;
@@ -99,21 +98,14 @@ impl Source {
         numass_viewer_api::histogram(path, settings).await
     }
 
-    pub async fn sample_frame(
-        &self,
-        path: &Path,
-        settings: &ViewerState,
-    ) -> Result<DebugTrace, String> {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(remote) = &self.remote {
-            return load::sample_frame_from(
-                webdav_file(remote.clone(), path.to_owned()),
-                path,
-                settings,
-            )
-            .await;
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn reader(self, path: PathBuf) -> Result<Box<dyn std::io::Read + Unpin>, String> {
+        match self.remote {
+            Some(remote) => Ok(Box::new(webdav_file(remote, path)()?)),
+            None => Ok(Box::new(
+                std::fs::File::open(path).map_err(|e| e.to_string())?,
+            )),
         }
-        numass_viewer_api::sample_frame(path, settings).await
     }
 }
 
@@ -259,10 +251,28 @@ mod tests {
         assert_eq!(actual.histogram.x, expected.histogram.x);
         assert_eq!(actual.histogram.channels, expected.histogram.channels);
         assert_eq!(actual.point.hv, expected.point.hv);
-        assert_eq!(
-            source.sample_frame(path, &settings).await.unwrap(),
-            load::sample_frame(&local, &settings).await.unwrap()
-        );
+        let remote = source.clone();
+        let remote_path = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let open = |source: Source, path| {
+                let reader = source.reader(path).unwrap();
+                let (meta, point) = numass_processing::storage::read_acquired_point(reader)
+                    .unwrap()
+                    .unwrap();
+                numass_viewer_core::inspection::Inspection::open(meta, point, Default::default())
+                    .unwrap()
+            };
+            let disk = open(Source::default(), local);
+            let dav = open(remote, remote_path);
+            for i in 0..disk.frame(0).unwrap().count {
+                let expected = disk.frame(i).unwrap();
+                let actual = dav.frame(i).unwrap();
+                assert_eq!(actual.time_ns, expected.time_ns);
+                assert_eq!(actual.trace, expected.trace);
+            }
+        })
+        .await
+        .unwrap();
         assert!(
             source
                 .histogram(Path::new("absent.df"), &settings)

@@ -26,7 +26,7 @@ impl Viewer {
         .into_iter()
         .map(|(label, mode)| {
             button(label)
-                .style(if self.preview.is_none() && self.mode == mode {
+                .style(if self.mode == mode {
                     button::primary
                 } else {
                     button::secondary
@@ -45,9 +45,7 @@ impl Viewer {
             Some(chart) => chart
                 .view()
                 .map(|m| Message::Plot(self.chart_id, Box::new(m))),
-            None if self.preview.is_some() => {
-                container(text("Loading raw frame…")).center(Fill).into()
-            }
+
             None => container(text(if self.run.loading.is_some() {
                 "Processing…"
             } else if !self.run.files.is_empty() {
@@ -62,8 +60,7 @@ impl Viewer {
             .spacing(8)
             .width(Fill)
             .height(Fill);
-        if self.preview.is_none()
-            && let Some(chart) = self.saved_batch.as_ref().or(self.chart.as_ref())
+        if let Some(chart) = self.saved_batch.as_ref().or(self.chart.as_ref())
             && !chart.batch_lines.is_empty()
         {
             let lines = &chart.batch_lines;
@@ -93,7 +90,7 @@ impl Viewer {
                                 catalog::Message::Tree(Event::Check(node, checked)),
                             )
                         });
-                    let frame = button(text("Frame").size(12))
+                    let frame = button(text("Inspect").size(12))
                         .style(button::secondary)
                         .on_press_maybe(
                             self.run
@@ -109,7 +106,10 @@ impl Viewer {
                 .spacing(4)
                 .padding(2)
                 .width(Fill);
-                center = center.push(container(scrollable(entries)).max_height(144).width(Fill));
+                let legend = scrollable(entries)
+                    .id("batch-legend")
+                    .on_scroll(|viewport| Message::LegendScrolled(viewport.absolute_offset()));
+                center = center.push(container(legend).max_height(144).width(Fill));
             }
         }
         if !self.run.errors.is_empty() {
@@ -124,6 +124,9 @@ impl Viewer {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
+        if let Some(preview) = &self.preview {
+            return preview.view(self);
+        }
         let toolbar = row![text(concat!("NUMASS · ", env!("CARGO_PKG_VERSION"))).size(18)];
         #[cfg(not(target_arch = "wasm32"))]
         let toolbar = toolbar.push(
@@ -141,12 +144,8 @@ impl Viewer {
                     button("Apply").on_press(Message::Apply),
                     button("Export TSV")
                         .on_press_maybe(self.can_export().then_some(Message::Export)),
-                    if self.preview.is_some() {
-                        button("Back").on_press(Message::Mode(self.mode))
-                    } else {
-                        button("Sample frame")
-                            .on_press_maybe(self.sample_path().map(|_| Message::Sample))
-                    },
+                    button("Inspect point")
+                        .on_press_maybe(self.sample_path().map(|_| Message::Sample)),
                     text(format!(
                         "{} / {} · {} failed",
                         self.run.finished(),
@@ -166,7 +165,7 @@ impl Viewer {
             let content = match panel {
                 Panel::Catalog => self
                     .catalog
-                    .view()
+                    .view(self.run.loading.is_none())
                     .map(|m| Message::Catalog(self.catalog_id, m)),
                 Panel::Chart => row![divider(), self.chart_panel(), divider()]
                     .spacing(5)
@@ -184,8 +183,6 @@ impl Viewer {
         .on_resize(6, Message::Resize);
         let detail = if !self.notice.is_empty() {
             self.notice.clone()
-        } else if let Some(preview) = &self.preview {
-            format!("Raw frame · {}", preview.path.display())
         } else if let Some(path) = self.sample_path() {
             path.display().to_string()
         } else if let Some(range) = self.chart.as_ref().and_then(|chart| chart.x_range()) {

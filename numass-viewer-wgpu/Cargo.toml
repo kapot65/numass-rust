@@ -1,5 +1,6 @@
 [package]
 name = "numass-viewer-wgpu"
+default-run = "data-viewer-wgpu"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,6 +9,10 @@ rust-version.workspace = true
 [[bin]]
 name = "data-viewer-wgpu"
 path = "src/main.rs"
+
+[[bin]]
+name = "inspection-worker"
+path = "src/bin/inspection-worker.rs"
 
 [dependencies]
 iced = { version = "0.14", features = ["wgpu", "fira-sans", "advanced"] }
@@ -31,6 +36,7 @@ opendal = { version = "0.60", default-features = false, features = ["services-we
 url = "2.5"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+urlencoding = "2.1.3"
 tempfile = "3"
 iced_runtime = "0.14"
 iced_wgpu = "0.14"
@@ -41,3 +47,17 @@ dav-server = { version = "0.11", default-features = false, features = ["localfs"
 # Without a second backend wgpu still requests a WebGPU surface on insecure HTTP.
 iced = { version = "0.14", features = ["webgl"] }
 console_error_panic_hook = "0.1"
+futures-util = "0.3"
+gloo-timers = "0.3"
+js-sys = "0.3"
+rmp-serde = "1.1.1"
+serde.workspace = true
+urlencoding = "2.1.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+wasm-streams = "0.5"
+web-sys = { version = "0.3", features = [
+    "DedicatedWorkerGlobalScope", "WorkerGlobalScope", "Worker",
+    "ErrorEvent", "Event", "MessageEvent", "Performance",
+    "Headers", "ReadableStream", "RequestInit", "RequestMode", "RequestRedirect", "Response",
+] }

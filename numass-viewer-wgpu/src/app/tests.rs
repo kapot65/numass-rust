@@ -57,18 +57,82 @@ async fn custom_pipeline_matches_direct_processing_of_a_real_point() {
 }
 
 #[tokio::test]
+async fn inspect_unchecked_file_without_a_chart_preserves_batch_state() {
+    let mut viewer = selected_point().await;
+    let node = viewer.catalog.selected_files()[0].0;
+    let _ = viewer.update(Message::Catalog(0, catalog::Message::Deselect));
+    let _open = viewer.update(Message::Catalog(0, catalog::Message::Inspect(node)));
+    assert!(viewer.preview.is_some());
+    let _ = viewer.update(Message::Apply);
+    let _ = viewer.update(Message::Reload);
+    assert_eq!(viewer.catalog_id, 0);
+    assert!(viewer.run.loading.is_none());
+    assert!(viewer.catalog.selected().is_empty());
+    let _ = viewer.update(Message::Back);
+    assert!(viewer.preview.is_none());
+    assert!(viewer.chart.is_none());
+}
+
+#[tokio::test]
+async fn failed_open_returns_to_batch_and_cannot_poison_a_new_inspection() {
+    let mut viewer = selected_point().await;
+    let batch = viewer.update(Message::Apply);
+    deliver(&mut viewer, batch).await;
+    let dir = tempfile::tempdir().unwrap();
+    let task = viewer.inspect(dir.path().join("missing.df"));
+    let failed = viewer.chart_id;
+    deliver(&mut viewer, task).await;
+    assert!(viewer.preview.as_ref().unwrap().error.is_some());
+    assert!(viewer.chart.is_none());
+    let _ = viewer.update(Message::Back);
+    assert!(viewer.can_export());
+    let _open = viewer.update(Message::Sample);
+    let _ = viewer.update(Message::Inspection(
+        failed,
+        crate::inspection::Event::Failed("late".into()),
+    ));
+    assert!(viewer.preview.as_ref().unwrap().error.is_none());
+    let _ = viewer.update(Message::Back);
+    assert!(viewer.can_export());
+}
+
+#[tokio::test]
 async fn frame_is_not_exportable_and_cannot_replace_a_later_plot() {
     let mut viewer = selected_point().await;
     let task = viewer.update(Message::Apply);
     assert!(!viewer.can_export());
     deliver(&mut viewer, task).await;
     assert!(viewer.can_export());
-    let frame = viewer.update(Message::Sample);
-    deliver(&mut viewer, frame).await;
+    let task = viewer.update(Message::Sample);
+    let mut stream = into_stream(task).unwrap();
+    let mut seen = Vec::new();
+    while let Some(action) = stream.next().await {
+        if let Action::Output(msg) = action {
+            if let Message::Inspection(_, crate::inspection::Event::Frame(frame)) = &msg {
+                seen.push(frame.index);
+            }
+            let _ = viewer.update(msg);
+            let preview = viewer.preview.as_ref().unwrap();
+            assert!(preview.error.is_none(), "{:?}", preview.error);
+            if seen == [0] {
+                for index in 1..31 {
+                    let _ = viewer.update(Message::Seek(index));
+                }
+            } else if seen.len() == 2 {
+                assert!(viewer.chart.is_none(), "do not paint intermediate frames");
+            } else if seen.len() == 3 {
+                break;
+            }
+        }
+    }
+    assert_eq!(seen, [0, 1, 30]);
     assert!(!viewer.can_export());
     assert!(viewer.chart.is_some());
+    let _ = viewer.update(Message::Back);
+    assert!(stream.next().await.is_none());
     let _ = viewer.update(Message::Mode(Mode::Ppv));
     let frame = viewer.update(Message::Sample);
+    let _ = viewer.update(Message::Back);
     let _ = viewer.update(Message::Mode(Mode::Ppt));
     deliver(&mut viewer, frame).await;
     assert!(viewer.can_export());
@@ -188,8 +252,11 @@ async fn legend_frame_returns_to_batch_and_ignores_late_reply() {
         viewer.preview.as_ref().unwrap().path,
         viewer.run.files[&1].path
     );
-    let _ = viewer.update(Message::Mode(Mode::Histogram));
-    let _ = viewer.update(Message::Sampled(request_id, Err("late".into())));
+    let _ = viewer.update(Message::Back);
+    let _ = viewer.update(Message::Inspection(
+        request_id,
+        crate::inspection::Event::Failed("late".into()),
+    ));
     assert!(viewer.notice.is_empty());
     assert_eq!(viewer.run.id, id);
     assert_eq!(viewer.catalog.selected(), selected);
@@ -207,7 +274,7 @@ async fn frame_keeps_the_batch_behind_the_channel_plot() {
     let _frame = viewer.update(Message::Sample);
     assert!(viewer.preview.is_some());
     assert!(viewer.saved_batch.is_some());
-    let _ = viewer.update(Message::Mode(Mode::Histogram));
+    let _ = viewer.update(Message::Back);
     assert!(viewer.can_export());
     assert!(!viewer.saved_batch.as_ref().unwrap().batch_lines[&1].visible);
 }

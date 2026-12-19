@@ -16,6 +16,8 @@ use crate::{
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod headless;
 mod panels;
+mod preview;
+use preview::Preview;
 mod run;
 use run::Run;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -34,10 +36,11 @@ pub enum Message {
     FirstFrame,
     Sample,
     SampleFile(u64, usize),
-    Sampled(
-        u64,
-        Result<Box<numass_processing::debug_trace::DebugTrace>, String>,
-    ),
+    Inspection(u64, crate::inspection::Event),
+    Seek(usize),
+    Step(bool),
+    Back,
+    LegendScrolled(iced::widget::scrollable::AbsoluteOffset),
     Export,
     Exported(u64, Result<String, String>),
     Reload,
@@ -49,11 +52,6 @@ pub enum Message {
     ToggleLegend,
     Mode(Mode),
     Plot(u64, Box<PlotUiMessage>),
-}
-
-struct Preview {
-    path: PathBuf,
-    previous: Chart,
 }
 
 pub struct Viewer {
@@ -74,6 +72,8 @@ pub struct Viewer {
     first_frame: bool,
     scatter_dirty: bool,
     legend_open: bool,
+    legend_offset: iced::widget::scrollable::AbsoluteOffset,
+    restore_legend: Option<iced::widget::scrollable::AbsoluteOffset>,
     notice: String,
 }
 
@@ -97,6 +97,8 @@ impl Viewer {
             first_frame: false,
             scatter_dirty: false,
             legend_open: true,
+            legend_offset: Default::default(),
+            restore_legend: None,
             notice: String::new(),
         };
         let startup = list.map(|m| Message::Catalog(0, m));
@@ -132,13 +134,6 @@ impl Viewer {
         })
     }
 
-    fn close_preview(&mut self) {
-        if let Some(preview) = self.preview.take() {
-            self.chart_id += 1;
-            self.show(preview.previous);
-        }
-    }
-
     fn clear_chart(&mut self) {
         self.chart_id += 1;
         self.preview = None;
@@ -146,6 +141,8 @@ impl Viewer {
         self.scatter_dirty = false;
         self.chart = None;
         self.saved_batch = None;
+        self.restore_legend = None;
+        self.legend_offset = Default::default();
         self.notice.clear();
     }
 
@@ -158,21 +155,53 @@ impl Viewer {
     pub fn subscription(&self) -> iced::Subscription<Message> {
         // iced_plot 0.6 resolves the theme during draw, but constructs tick labels
         // in view. Rebuild once after the first draw, even if the cursor is idle.
-        if self.first_frame || self.scatter_dirty {
+        let refresh = if self.first_frame || self.scatter_dirty {
             iced::window::frames().map(|_| Message::FirstFrame)
         } else {
             iced::Subscription::none()
+        };
+        if self.preview.is_some() {
+            iced::Subscription::batch([refresh, preview::keyboard()])
+        } else {
+            refresh
         }
     }
 
     pub fn update(&mut self, msg: Message) -> Task<Message> {
+        if self.preview.is_some()
+            && !matches!(
+                &msg,
+                Message::Back
+                    | Message::Inspection(..)
+                    | Message::Seek(_)
+                    | Message::Step(_)
+                    | Message::Plot(..)
+                    | Message::FirstFrame
+                    | Message::Canvas(_)
+                    | Message::Exported(..)
+                    | Message::Parameters(_)
+                    | Message::Catalog(_, catalog::Message::Listed(..))
+            )
+        {
+            return Task::none();
+        }
         match msg {
+            Message::Catalog(id, catalog::Message::Inspect(node)) => {
+                if id == self.catalog_id
+                    && let Some(path) = self.catalog.file_path(node)
+                {
+                    return self.inspect(path.to_owned());
+                }
+            }
             Message::Resize(event) => panels::resize(&mut self.panes, event),
             Message::Catalog(id, m) => {
                 if id == self.catalog_id {
                     let before = self.catalog.selection_revision;
                     let listed = matches!(m, catalog::Message::Listed(..));
                     let task = self.catalog.update(m);
+                    if self.preview.is_some() {
+                        return task.map(move |m| Message::Catalog(id, m));
+                    }
                     if listed {
                         self.prune_missing();
                     }
@@ -213,10 +242,16 @@ impl Viewer {
                     .map(move |m| Message::Catalog(id, m));
             }
             Message::ToggleLegend => self.legend_open = !self.legend_open,
+            Message::LegendScrolled(offset) => self.legend_offset = offset,
             Message::FirstFrame => {
                 self.first_frame = false;
-                if self.scatter_dirty {
+                if self.scatter_dirty && self.preview.is_none() {
                     self.redraw();
+                }
+                if self.preview.is_none()
+                    && let Some(offset) = self.restore_legend.take()
+                {
+                    return iced::widget::operation::scroll_to("batch-legend", offset);
                 }
             }
             Message::Canvas(enabled) => {
@@ -236,37 +271,21 @@ impl Viewer {
                     Message::Sample => self.sample_path().map(ToOwned::to_owned),
                     _ => None,
                 };
-                if self.preview.is_none()
-                    && self.run.loading.is_none()
-                    && let Some(path) = path
-                    && let Some(previous) = self.chart.take()
-                {
-                    self.chart_id += 1;
-                    self.notice.clear();
-                    self.preview = Some(Preview {
-                        path: path.clone(),
-                        previous,
-                    });
-                    let settings = self.run.applied.clone();
-                    let source = self.catalog.source.clone();
-                    let id = self.chart_id;
-                    return Task::perform(
-                        async move { source.sample_frame(&path, &settings).await.map(Box::new) },
-                        move |result| Message::Sampled(id, result),
-                    );
+                if let Some(path) = path {
+                    return self.inspect(path);
                 }
             }
-            Message::Sampled(id, result) => {
-                if id == self.chart_id {
-                    match result.and_then(|trace| Chart::curves(*trace)) {
-                        Ok(chart) => self.show(chart),
-                        Err(error) => {
-                            self.close_preview();
-                            self.notice = error;
-                        }
-                    }
+            Message::Inspection(id, event) => self.inspection_event(id, event),
+            Message::Seek(index) => self.seek(index),
+            Message::Step(forward) => {
+                if let Some(preview) = &self.preview {
+                    let index = preview
+                        .target
+                        .saturating_add_signed(if forward { 1 } else { -1 });
+                    self.seek(index);
                 }
             }
+            Message::Back => self.back(),
             Message::Export => {
                 if self.can_export() {
                     self.exporting = true;
@@ -310,12 +329,8 @@ impl Viewer {
                 }
             }
             Message::Mode(mode) => {
-                if self.preview.is_some() && self.mode == mode {
-                    self.close_preview();
-                } else {
-                    self.mode = mode;
-                    self.redraw();
-                }
+                self.mode = mode;
+                self.redraw();
             }
             Message::Plot(id, msg) => {
                 if id == self.chart_id

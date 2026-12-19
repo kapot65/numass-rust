@@ -2,6 +2,7 @@ mod app;
 mod catalog;
 mod charts;
 mod export;
+mod inspection;
 mod parameters;
 mod source;
 

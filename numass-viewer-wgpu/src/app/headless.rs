@@ -96,7 +96,7 @@ async fn scroll_to_last_legend_checkbox_with_wgpu() {
     let pixels = render(&mut viewer, &mut renderer, &mut cache);
     // At 1280x800 the bottom of the chart pane contains the scrollable list.
     // Exercise Iced's actual hit testing, not just the list of legend labels.
-    let send = |viewer: &mut Viewer, renderer: &mut Renderer, cache: &mut Cache, event, y| {
+    let send = |viewer: &mut Viewer, renderer: &mut Renderer, cache: &mut Cache, event, x, y| {
         let mut ui = UserInterface::build(
             viewer.view(),
             Size::new(1280., 800.),
@@ -106,7 +106,7 @@ async fn scroll_to_last_legend_checkbox_with_wgpu() {
         let mut messages = vec![];
         let _ = ui.update(
             &[Event::Mouse(event)],
-            mouse::Cursor::Available(iced::Point::new(377., y)),
+            mouse::Cursor::Available(iced::Point::new(x, y)),
             renderer,
             &mut clipboard::Null,
             &mut messages,
@@ -123,18 +123,45 @@ async fn scroll_to_last_legend_checkbox_with_wgpu() {
         mouse::Event::WheelScrolled {
             delta: mouse::ScrollDelta::Pixels { x: 0., y: -10000. },
         },
+        377.,
         700.,
     );
     let scrolled = render(&mut viewer, &mut renderer, &mut cache);
+
     assert!(
         pixels[640 * 1280 * 4..750 * 1280 * 4] != scrolled[640 * 1280 * 4..750 * 1280 * 4],
         "legend did not scroll"
     );
+    // Open the last row, then recreate the legend and run Back's scroll operation.
+    for event in [
+        mouse::Event::ButtonPressed(mouse::Button::Left),
+        mouse::Event::ButtonReleased(mouse::Button::Left),
+    ] {
+        send(&mut viewer, &mut renderer, &mut cache, event, 377., 747.);
+    }
+    assert_eq!(
+        viewer.preview.as_ref().unwrap().path,
+        viewer.run.files[&176].path
+    );
+    render(&mut viewer, &mut renderer, &mut cache);
+    use iced::futures::StreamExt;
+    use iced_runtime::{Action, task::into_stream};
+    let _ = viewer.update(Message::Back);
+    render(&mut viewer, &mut renderer, &mut cache);
+    let mut actions = into_stream(viewer.update(Message::FirstFrame)).unwrap();
+    let Some(Action::Widget(mut restore)) = actions.next().await else {
+        panic!("expected legend scroll restoration");
+    };
+    let mut ui = UserInterface::build(viewer.view(), Size::new(1280., 800.), cache, &mut renderer);
+    ui.operate(&renderer, restore.as_mut());
+    cache = ui.into_cache();
+    render(&mut viewer, &mut renderer, &mut cache);
     send(
         &mut viewer,
         &mut renderer,
         &mut cache,
         mouse::Event::ButtonPressed(mouse::Button::Left),
+        444.,
         747.,
     );
     assert!(!viewer.catalog.is_checked(viewer.run.files[&176].node));

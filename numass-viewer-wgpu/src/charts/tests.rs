@@ -36,7 +36,10 @@ fn empty_inputs_do_not_build_empty_series() {
     for mode in [Mode::Ppt, Mode::Ppv] {
         assert!(Chart::scatter(mode, &skipped, &state).is_err());
     }
-    assert!(Chart::curves(DebugTrace::default()).is_err());
+    assert_eq!(
+        Chart::curves(DebugTrace::default()).err().as_deref(),
+        Some("No waveform samples in this frame")
+    );
     assert!(Chart::stress(0).is_err());
 }
 
