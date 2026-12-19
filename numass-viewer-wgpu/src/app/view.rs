@@ -65,7 +65,7 @@ impl Viewer {
         {
             let lines = &chart.batch_lines;
             let shown = lines.values().filter(|line| line.visible).count();
-            let arrow = if self.legend_open { "▼" } else { "▶" };
+            let arrow = if self.legend_open { "↓" } else { "→" };
             center = center.push(
                 button(text(format!("{arrow} Legend · {shown} / {}", lines.len())).size(13))
                     .style(button::secondary)

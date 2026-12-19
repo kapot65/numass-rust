@@ -12,7 +12,7 @@
 cargo test -p numass-viewer-wgpu replacing_batch_releases_gpu_resources -- --ignored --test-threads=1
 ```
 
-Если тест проходит на официальной версии, удалите `vendor/iced_plot` и соответствующий `exclude` из корневого `Cargo.toml`, затем зафиксируйте обновлённый `Cargo.lock`.
+Если тест проходит на официальной версии и в браузере корректно видны стрелки свёрнутой и раскрытой легенды, удалите `vendor/iced_plot` и соответствующий `exclude` из корневого `Cargo.toml`, затем зафиксируйте обновлённый `Cargo.lock`.
 
 ## Native
 

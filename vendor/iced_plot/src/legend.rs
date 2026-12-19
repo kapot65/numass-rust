@@ -23,10 +23,10 @@ pub(crate) fn legend(widget: &PlotWidget, collapsed: bool) -> Option<Element<'_,
     if entries.is_empty() {
         return None;
     } else if collapsed {
-        return Some(legend_container(label_button("▶ Legend")).into());
+        return Some(legend_container(label_button("→ Legend")).into());
     }
 
-    let mut col = column![label_button("▼ Legend")]
+    let mut col = column![label_button("↓ Legend")]
         .spacing(4.0)
         .width(Length::Shrink)
         .height(Length::Shrink);
