@@ -135,6 +135,15 @@ fn shading_tracks_zoom(mut hist: Histogram) {
     let plain = hist.render();
     hist.chart.set_band(Some(0.75..1.25));
     let shaded = hist.render();
+    // The first draw resolves the theme; check the vertical Count title on the next one.
+    let ink_rows = shaded.as_chunks::<{ 800 * 4 }>().0[200..300]
+        .iter()
+        .filter(|row| row[..22 * 4].as_chunks::<4>().0.iter().any(|p| p[0] > 120))
+        .count();
+    assert!(
+        ink_rows > 22,
+        "vertical Y title covers only {ink_rows} rows"
+    );
     let pixel = |x: usize| (250 * 800 + x) * 4..(250 * 800 + x + 1) * 4;
     assert_ne!(plain[pixel(400)], shaded[pixel(400)]);
     assert_eq!(plain[pixel(260)], shaded[pixel(260)]);

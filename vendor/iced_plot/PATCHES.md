@@ -1,5 +1,7 @@
 # iced_plot 0.6.0 (MIT)
 
+`src/axes_labels.rs`: with the `canvas` feature, draw Y titles bottom-to-top in a narrow strip for both plot renderers. Tick labels stay horizontal. Check `canvas_shading_tracks_zoom` and `gpu_shading_tracks_zoom` before switching back to upstream.
+
 `src/legend.rs`: use ↓ and → for the legend toggle. Iced's bundled Fira Sans lacks ▼ and ▶, and the browser build has no system font fallback. Check both states in WASM before switching back to upstream.
 
 Source: [upstream c2df34b](https://github.com/donkeyteethUX/iced_plot/tree/c2df34b946c9248593f905b96f82adc7439c2e40), from the crates.io release. Only `src`, license, README and the original manifest without examples/dev dependencies are included.

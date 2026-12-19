@@ -2,7 +2,7 @@ use super::{Action, Message, Phase, Preview, Viewer};
 use Message::Inspector;
 use iced::{
     Center, Element, Fill, FillPortion, Subscription, keyboard,
-    widget::{button, checkbox, column, container, row, slider, text, text_input},
+    widget::{button, checkbox, column, container, row, slider, text, text_input, tooltip},
 };
 
 impl Preview {
@@ -28,60 +28,8 @@ impl Preview {
             .padding(12)
             .spacing(8);
         if self.spectrum.is_some() || self.spectrum_error.is_some() {
-            let arrow = if viewer.spectrum_open { "↓" } else { "→" };
-            let unit = if self.settings.process.convert_to_kev {
-                "keV"
-            } else {
-                "ADC"
-            };
-            let label = self
-                .band
-                .as_ref()
-                .map(|r| format!("[{}, {}) {unit}", r.start, r.end))
-                .unwrap_or_else(|| format!("All amplitudes · {unit}"));
-            let summary = self
-                .events
-                .map(|n| format!("Events: {n} · Matching frames: {}", self.nav.matches.len()))
-                .unwrap_or_else(|| "Selecting…".into());
-            content = content.push(
-                row![
-                    button(text(format!("{arrow} Spectrum")))
-                        .on_press(Inspector(Action::ToggleSpectrum)),
-                    text(label),
-                    text(summary),
-                    button("Clear")
-                        .on_press_maybe(self.band.is_some().then_some(Inspector(Action::Clear))),
-                ]
-                .spacing(12)
-                .align_y(Center),
-            );
+            content = content.push(self.spectrum_bar(viewer.spectrum_open));
             if viewer.spectrum_open {
-                let submit = self.input_range().map(|_| Inspector(Action::Set));
-                content = content.push(
-                    row![
-                        text_input("Min", &self.min)
-                            .width(110)
-                            .on_input(|s| Inspector(Action::EditMin(s)))
-                            .on_submit(Inspector(Action::Set)),
-                        text_input("Max", &self.max)
-                            .width(110)
-                            .on_input(|s| Inspector(Action::EditMax(s)))
-                            .on_submit(Inspector(Action::Set)),
-                        button("Set").on_press_maybe(submit),
-                        text(
-                            if self.input_range().is_none()
-                                && (!self.min.is_empty() || !self.max.is_empty())
-                            {
-                                "Enter finite limits with min < max"
-                            } else {
-                                "Drag to select · Middle drag to pan · Right drag to zoom"
-                            }
-                        )
-                        .size(13),
-                    ]
-                    .spacing(8)
-                    .align_y(Center),
-                );
                 if let Some(chart) = &self.spectrum {
                     content =
                         content.push(
@@ -133,6 +81,62 @@ impl Preview {
         content.width(Fill).height(Fill).into()
     }
 
+    fn spectrum_bar(&self, open: bool) -> Element<'_, Message> {
+        let unit = if self.settings.process.convert_to_kev {
+            "keV"
+        } else {
+            "ADC"
+        };
+        let toggle = button(if open { "↓ Spectrum" } else { "→ Spectrum" })
+            .on_press(Inspector(Action::ToggleSpectrum));
+        let mut bar = row![tooltip(
+            toggle,
+            text("Drag to select · Middle drag to pan · Right drag to zoom").size(13),
+            tooltip::Position::Bottom,
+        )]
+        .spacing(8)
+        .align_y(Center);
+        if open {
+            let range = self.input_range();
+            bar = bar
+                .push(
+                    text_input("Min", &self.min)
+                        .width(110)
+                        .on_input(|s| Inspector(Action::EditMin(s)))
+                        .on_submit(Inspector(Action::Set)),
+                )
+                .push(
+                    text_input("Max", &self.max)
+                        .width(110)
+                        .on_input(|s| Inspector(Action::EditMax(s)))
+                        .on_submit(Inspector(Action::Set)),
+                )
+                .push(text(unit))
+                .push(button("Set").on_press_maybe(range.as_ref().map(|_| Inspector(Action::Set))));
+            if range.is_none() && (!self.min.is_empty() || !self.max.is_empty()) {
+                bar = bar.push(text("Enter finite limits with min < max").size(13));
+            }
+        } else {
+            let label = self
+                .band
+                .as_ref()
+                .map(|r| format!("[{}, {}) {unit}", r.start, r.end))
+                .unwrap_or_else(|| format!("All amplitudes · {unit}"));
+            bar = bar.push(text(label));
+        }
+        let summary = self
+            .events
+            .map(|n| format!("Events: {n} · Matching frames: {}", self.nav.matches.len()))
+            .unwrap_or_else(|| "Selecting…".into());
+        bar.push(tooltip(
+            button("Clear").on_press_maybe(self.band.is_some().then_some(Inspector(Action::Clear))),
+            text("Remove the amplitude filter. Matches still require an event.").size(13),
+            tooltip::Position::Bottom,
+        ))
+        .push(text(summary))
+        .into()
+    }
+
     fn controls(&self, index: usize) -> Element<'_, Message> {
         let nav = &self.nav;
         let raw = self.events.is_none();
@@ -161,11 +165,14 @@ impl Preview {
                 .push(button("←").on_press_maybe(step(false, false)))
                 .push(text(position))
                 .push(button("→").on_press_maybe(step(true, false)))
-                .push(
+                .push(tooltip(
                     checkbox(nav.all)
                         .label("All frames")
                         .on_toggle(|all| Inspector(Action::All(all))),
-                );
+                    text("Include frames without events on the slider. Keep the amplitude filter.")
+                        .size(13),
+                    tooltip::Position::Top,
+                ));
         }
         let mut controls = column![info].spacing(6);
         let len = if nav.all {
