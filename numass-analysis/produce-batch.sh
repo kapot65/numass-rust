@@ -36,8 +36,6 @@ processing:
     convert_to_kev: true
 post_processing:
     steps:
-        - GroupByTime:
-            max_gap_ns: 5000
         - DropBadBlocks: {}
         - MergeEvents:
             channel_rule: LegacyTopology

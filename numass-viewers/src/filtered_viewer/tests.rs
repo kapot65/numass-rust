@@ -203,7 +203,7 @@ async fn plot_uses_the_applied_point_baseline() {
 }
 
 #[tokio::test]
-async fn grouped_merge_is_projected_only_onto_its_source_frames() {
+async fn merge_is_shown_only_on_its_hardware_frame() {
     use numass_processing::{debug_trace::TraceStyle, postprocess::MergeChannelRule};
     let bad_time = numass_processing::preprocess::CUTOFF_BIN_SIZE;
     let mut source = source(&[
@@ -213,6 +213,11 @@ async fn grouped_merge_is_projected_only_onto_its_source_frames() {
         (300, &[50, 1]),
         (bad_time, &[30, 1]),
     ]);
+    let mut second_channel = self::source(&[(100, &[1, 20])]).point.channels[0].clone();
+    second_channel.id = 1;
+    Arc::make_mut(&mut source.point)
+        .channels
+        .push(second_channel);
     source.params.bad_blocks.insert(1);
     let process = ProcessParams {
         algorithm: Algorithm::Max {},
@@ -221,7 +226,6 @@ async fn grouped_merge_is_projected_only_onto_its_source_frames() {
     let post = PostProcessParams {
         steps: vec![
             PostProcessStep::DropBadBlocks {},
-            PostProcessStep::GroupByTime { max_gap_ns: 10 },
             PostProcessStep::MergeEvents {
                 channel_rule: MergeChannelRule::AllChannels,
             },
@@ -230,10 +234,10 @@ async fn grouped_merge_is_projected_only_onto_its_source_frames() {
     let preview = Preview::build(source, PreprocessParams::empty(), process, post, 30.0..50.0)
         .await
         .unwrap();
-    assert_eq!(preview.triggers, [100, 112]);
+    assert_eq!(preview.triggers, [100]);
     assert_eq!(preview.all_frames, [100, 112, 200, 300, bad_time]);
     let raw = extract_waveforms(&preview.source.point);
-    for (time, offset) in [(100, 8.0), (112, -4.0), (200, 0.0)] {
+    for time in [100, 112, 200, bad_time] {
         let mut trace = DebugTrace::default();
         preview.trace_frame(time, &raw[&time], &mut trace).unwrap();
         let links: Vec<_> = trace
@@ -242,13 +246,10 @@ async fn grouped_merge_is_projected_only_onto_its_source_frames() {
             .flatten()
             .filter(|c| c.style == Some(TraceStyle::Dotted))
             .collect();
-        assert_eq!(links.len(), usize::from(time != 200));
-        if time != 200 {
-            assert_eq!(links[0].points, [[offset, 30.0], [offset + 4.0, 20.0]]);
-            assert_eq!(
-                trace.markers.unwrap().last().unwrap().points,
-                [[offset, 30.0]]
-            );
+        assert_eq!(links.len(), usize::from(time == 100));
+        if time == 100 {
+            assert_eq!(links[0].points, [[8.0, 30.0], [8.0, 20.0]]);
+            assert_eq!(trace.markers.unwrap().last().unwrap().points, [[8.0, 30.0]]);
         }
     }
 }

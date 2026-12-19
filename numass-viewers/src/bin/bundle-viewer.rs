@@ -11,29 +11,36 @@ use tikv_jemallocator::Jemalloc;
 static GLOBAL: Jemalloc = Jemalloc;
 
 #[cfg(not(target_arch = "wasm32"))]
+use clap::Parser;
+#[cfg(not(target_arch = "wasm32"))]
+use numass_processing::{
+    postprocess::PostProcessParams, preprocess::PreprocessParams, process::ProcessParams,
+};
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Parser, Debug)]
+#[clap(author, version, about, long_about = None)]
+struct Opt {
+    /// point file location
+    filepath: Option<std::path::PathBuf>,
+    /// preprocess params serialized to json
+    #[clap(long, value_parser = |s: &str| serde_json::from_str::<PreprocessParams>(s))]
+    preprocess: Option<PreprocessParams>,
+    /// process params serialized to json
+    #[clap(long, value_parser = |s: &str| serde_json::from_str::<ProcessParams>(s))]
+    process: Option<ProcessParams>,
+    /// postprocess params serialized to json
+    #[clap(long, value_parser = |s: &str| serde_json::from_str::<PostProcessParams>(s))]
+    postprocess: Option<PostProcessParams>,
+    /// print mode: light theme, bold text, thicker curves
+    #[clap(long = "printmode")]
+    printmode: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[tokio::main]
 async fn main() {
-    use clap::Parser;
     use numass_viewers::bundle_viewer::BundleViewer;
-
-    #[derive(Parser, Debug)]
-    #[clap(author, version, about, long_about = None)]
-    struct Opt {
-        /// point file location
-        filepath: Option<std::path::PathBuf>,
-        /// preprocess params serialized to json
-        #[clap(long)]
-        preprocess: Option<String>,
-        /// process params serialized to json
-        #[clap(long)]
-        process: Option<String>,
-        /// postprocess params serialized to json
-        #[clap(long)]
-        postprocess: Option<String>,
-        /// print mode: light theme, bold text, thicker curves
-        #[clap(long = "printmode")]
-        printmode: bool,
-    }
 
     let args = Opt::parse();
 
@@ -48,31 +55,39 @@ async fn main() {
         native_options,
         Box::new(|_ctx| {
             numass_viewers::apply_print_mode(&_ctx.egui_ctx, args.printmode);
-            let process = if let Some(process) = args.process {
-                serde_json::from_str(&process).expect("cant parse algorithm param")
-            } else {
-                numass_processing::process::ProcessParams::default()
-            };
-
-            let preprocess = if let Some(preprocess) = args.preprocess {
-                serde_json::from_str(&preprocess).expect("cant parse preprocess param")
-            } else {
-                numass_processing::preprocess::PreprocessParams::default()
-            };
-
-            let postprocess = if let Some(postprocess) = args.postprocess {
-                serde_json::from_str(&postprocess).expect("cant parse postprocess param")
-            } else {
-                numass_processing::postprocess::PostProcessParams::default()
-            };
-
             Ok(Box::new(BundleViewer::init_with_point(
                 filepath,
-                preprocess,
-                process,
-                postprocess,
+                args.preprocess.unwrap_or_default(),
+                args.process.unwrap_or_default(),
+                args.postprocess.unwrap_or_default(),
             )))
         }),
     )
     .unwrap();
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_postprocess_step_is_rejected_before_file_selection() {
+        let error = Opt::try_parse_from([
+            "bundle-viewer",
+            "--postprocess",
+            r#"{"steps":[{"UnknownStep":{}}]}"#,
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("--postprocess"), "{error}");
+        assert!(error.contains("unknown variant `UnknownStep`"), "{error}");
+    }
+
+    #[test]
+    fn json_options_can_be_omitted_but_not_malformed() {
+        assert!(Opt::try_parse_from(["bundle-viewer"]).is_ok());
+        for flag in ["--preprocess", "--process", "--postprocess"] {
+            assert!(Opt::try_parse_from(["bundle-viewer", flag, "{"]).is_err());
+        }
+    }
 }

@@ -11,7 +11,7 @@ use std::{collections::BTreeMap, ops::Range, path::PathBuf, sync::Arc, vec};
 
 use clap::Parser;
 use indicatif::ProgressStyle;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::Error as _};
 use tokio::sync::Mutex;
 
 use numass_analysis::CorrectionCoeffs;
@@ -71,8 +71,35 @@ struct Opts {
     run: String,
     groups: BTreeMap<String, BTreeMap<String, Set>>,
     processing: ProcessParams,
+    #[serde(deserialize_with = "deserialize_post_processing")]
     post_processing: PostProcessParams,
     monitor: Option<PathBuf>,
+}
+
+fn deserialize_post_processing<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<PostProcessParams, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PostProcessing {
+        steps: Vec<serde_yaml::Value>,
+    }
+
+    let config = PostProcessing::deserialize(deserializer)?;
+    let mut steps = Vec::with_capacity(config.steps.len());
+    for (index, step) in config.steps.into_iter().enumerate() {
+        // produce-batch.sh uses singleton maps; serde_yaml also accepts !Variant tags.
+        let parsed = match step {
+            serde_yaml::Value::Mapping(_) => serde_yaml::with::singleton_map::deserialize(step),
+            _ => PostProcessStep::deserialize(step),
+        };
+        steps.push(
+            parsed.map_err(|err| {
+                D::Error::custom(format!("post_processing.steps[{index}]: {err}"))
+            })?,
+        );
+    }
+    Ok(PostProcessParams { steps })
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -83,10 +110,23 @@ pub struct Arg {
 }
 
 #[tokio::main] // TODO adjust worker_threads ( #[tokio::main(worker_threads = ?)] )
-async fn main() {
+async fn main() -> std::process::ExitCode {
     let args = Arg::parse();
-    let opts: Opts =
-        serde_yaml::from_reader(std::fs::File::open(&args.config_file).unwrap()).unwrap();
+    let config = args.config_file.display();
+    let file = match std::fs::File::open(&args.config_file) {
+        Ok(file) => file,
+        Err(err) => {
+            eprintln!("Cannot open config {config}: {err}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let opts: Opts = match serde_yaml::from_reader(file) {
+        Ok(opts) => opts,
+        Err(err) => {
+            eprintln!("Invalid YAML config {config}: {err}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
 
     let mut points = BTreeMap::new();
 
@@ -298,5 +338,56 @@ async fn main() {
             ));
         });
 
-    std::fs::write(args.config_file.with_extension("tsv"), table_data).unwrap()
+    std::fs::write(args.config_file.with_extension("tsv"), table_data).unwrap();
+    std::process::ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(steps: &str) -> Result<Opts, serde_yaml::Error> {
+        serde_yaml::from_str(&format!(
+            "db_root: data\nrun: test\ngroups: {{}}\n\
+             processing: {{algorithm: !Max {{}}, convert_to_kev: true}}\n\
+             post_processing:\n  steps:\n{steps}"
+        ))
+    }
+
+    #[test]
+    fn unknown_yaml_step_reports_its_name_and_position() {
+        for step in [
+            "GroupByTime: {max_gap_ns: 5000}",
+            "!GroupByTime {max_gap_ns: 5000}",
+        ] {
+            let error = config(&format!("    - DropBadBlocks: {{}}\n    - {step}"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("post_processing.steps[1]"), "{error}");
+            assert!(error.contains("GroupByTime"), "{error}");
+        }
+    }
+
+    #[test]
+    fn batch_template_uses_the_same_pipeline_as_tagged_yaml() {
+        let (_, template) = include_str!("../../produce-batch.sh")
+            .split_once("<<-EOM\n")
+            .unwrap();
+        let (yaml, _) = template.split_once("\nEOM").unwrap();
+        let batch: Opts = serde_yaml::from_str(yaml).unwrap();
+        let tagged =
+            config("    - !DropBadBlocks {}\n    - !MergeEvents {channel_rule: LegacyTopology}")
+                .unwrap();
+        assert!(tagged.monitor.is_none());
+        assert_eq!(batch.post_processing, tagged.post_processing);
+        assert!(matches!(
+            batch.post_processing.steps.as_slice(),
+            [
+                PostProcessStep::DropBadBlocks {},
+                PostProcessStep::MergeEvents {
+                    channel_rule: numass_processing::postprocess::MergeChannelRule::LegacyTopology
+                }
+            ]
+        ));
+    }
 }

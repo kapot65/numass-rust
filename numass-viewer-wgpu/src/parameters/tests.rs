@@ -37,16 +37,16 @@ fn pipeline_edits_are_independent_and_ordered() {
     let _ = draft.update(Message::Kev(false));
     let _ = draft.update(Message::Preprocess(PreprocessParams::empty()));
     let drop = PostProcessStep::DropBadBlocks {};
-    let group = PostProcessStep::GroupByTime { max_gap_ns: 5000 };
+    let suppress = PostProcessStep::SuppressBelowAmplitude { threshold: 0.0 };
     let _ = draft.update(Message::Append(drop.clone()));
-    let _ = draft.update(Message::Append(group.clone()));
+    let _ = draft.update(Message::Append(suppress.clone()));
     let snapshot = draft.settings().unwrap();
     assert_eq!(snapshot.process.algorithm, TRAPEZOID_DEFAULT);
     assert!(!snapshot.process.convert_to_kev);
     assert_eq!(snapshot.preprocess, PreprocessParams::empty());
     let _ = draft.update(Message::Remove(0));
-    assert_eq!(snapshot.post_process.steps, [drop, group.clone()]);
-    assert_eq!(draft.settings().unwrap().post_process.steps, [group]);
+    assert_eq!(snapshot.post_process.steps, [drop, suppress.clone()]);
+    assert_eq!(draft.settings().unwrap().post_process.steps, [suppress]);
 }
 
 #[test]
@@ -166,6 +166,21 @@ fn json_is_a_validated_snapshot_and_returns_to_fields_without_duplicate_scripts(
     assert!(draft.json.is_none());
     assert!(draft.steps.last().unwrap().script.is_some());
     assert_eq!(draft.settings().unwrap(), custom);
+}
+
+#[test]
+fn removed_postprocess_step_keeps_the_json_editor_open_with_an_error() {
+    let mut draft = Parameters::default();
+    let original = draft.settings().unwrap();
+    let mut json = serde_json::to_value(&original).unwrap();
+    json["post_process"]["steps"] = serde_json::json!([{"GroupByTime": {"max_gap_ns": 5000}}]);
+    draft.json = Some(text_editor::Content::with_text(&json.to_string()));
+    let _ = draft.update(Message::UseJson);
+    assert!(draft.json.is_some());
+    assert!(draft.json_error.as_deref().unwrap().contains("GroupByTime"));
+    assert!(draft.settings().is_err());
+    let _ = draft.update(Message::CancelJson);
+    assert_eq!(draft.settings().unwrap(), original);
 }
 
 #[test]

@@ -4,10 +4,7 @@ use numass_processing::{
     debug_trace::{DebugTrace, trace_postprocess_events, trace_processed_frame, trace_raw_frame},
     error::NumassError,
     numass::protos::rsb_event,
-    postprocess::{
-        PostProcessParams, PostProcessStep, post_process_with_frame_traces,
-        post_process_with_provenance,
-    },
+    postprocess::{PostProcessParams, post_process_with_frame_traces},
     prepare::prepare_point,
     preprocess::{
         PreprocessParams, ProcessedPoint, StaticPointParams, TimestampParams, extract_waveforms,
@@ -44,9 +41,7 @@ pub(super) struct Preview {
     pub processed: ProcessedPoint,
     pub all_frames: Vec<u64>,
     pub triggers: Vec<u64>,
-    // A frame can contribute to several groups, and a group can span several frames.
-    // Keep only keys in the reverse index, never a copy of each group's events per frame.
-    groups: BTreeMap<u64, Vec<u64>>,
+
     events: NumassEvents,
     merges: BTreeMap<u64, DebugTrace>,
 }
@@ -92,31 +87,15 @@ impl Preview {
         drop(detection);
         let mut merges = BTreeMap::new();
         let input = (events, source.params.clone());
-        let (post, _) = if postprocess.steps.iter().any(|step| {
-            matches!(
-                step,
-                PostProcessStep::MergeEvents { .. } | PostProcessStep::LegacySplitMerge {}
-            )
-        }) {
-            post_process_with_frame_traces(input, &postprocess, &mut merges)?
-        } else {
-            post_process_with_provenance(input, &postprocess)?
-        };
-        let mut groups = BTreeMap::<u64, Vec<u64>>::new();
-        let mut triggers = Vec::new();
-        for (key, sources) in post.provenance {
-            let matches = post.events[&key].iter().any(|(_, event)| {
+        let (events, _) = post_process_with_frame_traces(input, &postprocess, &mut merges)?;
+        let triggers = events
+            .iter()
+            .filter_map(|(&time, records)| {
+                records.iter().any(|(_, event)| {
                 matches!(event, FrameEvent::Event { amplitude, .. } if range.contains(amplitude))
-            });
-            for time in sources {
-                groups.entry(time).or_default().push(key);
-                if matches {
-                    triggers.push(time);
-                }
-            }
-        }
-        triggers.sort_unstable();
-        triggers.dedup();
+            }).then_some(time)
+            })
+            .collect();
         Ok(Self {
             source,
             preprocess,
@@ -124,8 +103,7 @@ impl Preview {
             processed,
             all_frames,
             triggers,
-            groups,
-            events: post.events,
+            events,
             merges,
         })
     }
@@ -142,26 +120,13 @@ impl Preview {
         let detection = detect_frame(raw, self.process.algorithm.reset_detection());
         // Only extraction geometry is frame-local. Final markers come from the applied point.
         extract_frame(processed, &detection, &self.process.algorithm, Some(trace))?;
-        for key in self.groups.get(&time).into_iter().flatten() {
-            // effective = key + position - frame_len. Subtract before converting to f64:
-            // a group may start before this frame, even for large unsigned timestamps.
-            let offset = (i128::from(*key) - i128::from(time)) as f64;
-            if let Some(links) = self.merges.get(key) {
-                for mut curve in links.curves.iter().flatten().cloned() {
-                    for point in &mut curve.points {
-                        point[0] += offset;
-                    }
-                    trace.curve(curve);
-                }
+        if let Some(links) = self.merges.get(&time) {
+            for curve in links.curves.iter().flatten() {
+                trace.curve(curve.clone());
             }
-            let mut group = DebugTrace::default();
-            trace_postprocess_events(&self.events[key], &mut group);
-            for mut marker in group.markers.into_iter().flatten() {
-                for point in &mut marker.points {
-                    point[0] += offset;
-                }
-                trace.markers(marker);
-            }
+        }
+        if let Some(events) = self.events.get(&time) {
+            trace_postprocess_events(events, trace);
         }
         Ok(())
     }

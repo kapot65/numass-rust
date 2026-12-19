@@ -751,7 +751,6 @@ impl UserInput for ProcessParams {
 
 fn postprocess_summary(step: &PostProcessStep) -> String {
     match step {
-        PostProcessStep::GroupByTime { max_gap_ns } => format!("{max_gap_ns} ns"),
         PostProcessStep::DropBadBlocks {} | PostProcessStep::LegacySplitMerge {} => String::new(),
         PostProcessStep::DropChannels { channels } => {
             if channels.is_empty() {
@@ -775,20 +774,11 @@ fn postprocess_editor(
     ctx: &egui::Context,
 ) {
     match step {
-        PostProcessStep::GroupByTime { max_gap_ns } => {
-            step_details(
-                ui,
-                "Group consecutive records whose effective times differ by less than max gap. \
-                 Chaining can make a group longer than max gap. This step changes grouping only; \
-                 it does not sum amplitudes.",
-            );
-            ui.add(egui::Slider::new(max_gap_ns, 1..=100_000).text("max gap, ns"));
-        }
         PostProcessStep::DropBadBlocks {} => {
             step_details(
                 ui,
                 format!(
-                    "Drop every frame or group assigned to a block marked as bad during preprocessing. \
+                    "Drop every frame assigned to a block marked as bad during preprocessing. \
                      Bad blocks are detected in {} s blocks using {} s subblocks for points \
                      with HV below {} keV. This step does not recompute the bad-block list.",
                     CUTOFF_BIN_SIZE as f32 * 1e-9,
@@ -801,7 +791,7 @@ fn postprocess_editor(
             step_details(
                 ui,
                 "Drop Event records from the selected channels. Preserve Overflow, Reset, \
-                 Frame records and empty groups.",
+                 Frame records and empty frames.",
             );
             for row in [0u8, 3, 6].iter() {
                 ui.horizontal(|ui| {
@@ -841,7 +831,7 @@ fn postprocess_editor(
         PostProcessStep::MergeEvents { channel_rule } => {
             step_details(
                 ui,
-                "Merge eligible Event records within each current group. The first event in \
+                "Merge eligible Event records within each frame. The first event in \
                  stable time order supplies the output time, channel and size; later amplitudes \
                  are added to it.",
             );
@@ -867,10 +857,6 @@ fn postprocess_editor(
 
 fn postprocess_add_menu(ui: &mut egui::Ui, steps: &mut Vec<PostProcessStep>) {
     ui.menu_button("+ step", |ui| {
-        if ui.button("group by time").clicked() {
-            steps.push(PostProcessStep::GroupByTime { max_gap_ns: 5_000 });
-            ui.close();
-        }
         if ui.button("drop bad blocks").clicked() {
             steps.push(PostProcessStep::DropBadBlocks {});
             ui.close();

@@ -10,63 +10,58 @@ static GLOBAL: Jemalloc = Jemalloc;
 fn main() {
     panic!("this binary is not meant to be run in browser")
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+use clap::Parser;
+#[cfg(not(target_arch = "wasm32"))]
+use numass_processing::{
+    postprocess::PostProcessParams, preprocess::PreprocessParams, process::ProcessParams,
+};
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Parser, Debug)]
+#[clap(author, version, about, long_about = None)]
+struct Opt {
+    /// point file location
+    filepath: std::path::PathBuf,
+    /// minimal amplitude in range
+    #[clap(long, default_value_t = 0.0)]
+    min: f32,
+    /// maximal amplitude in range
+    #[clap(long, default_value_t = 27.0)]
+    max: f32,
+    /// preprocess params serialized to json
+    #[clap(long, value_parser = |s: &str| serde_json::from_str::<PreprocessParams>(s))]
+    preprocess: Option<PreprocessParams>,
+    /// process params serialized to json
+    #[clap(long, value_parser = |s: &str| serde_json::from_str::<ProcessParams>(s))]
+    process: Option<ProcessParams>,
+    /// postprocess params serialized to json
+    #[clap(long, value_parser = |s: &str| serde_json::from_str::<PostProcessParams>(s))]
+    postprocess: Option<PostProcessParams>,
+    /// print mode: light theme, bold text, thicker curves
+    #[clap(long = "printmode")]
+    printmode: bool,
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::main]
 async fn main() {
-    use clap::Parser;
     use egui_extras::install_image_loaders;
     use numass_viewers::filtered_viewer::FilteredViewer;
-
-    #[derive(Parser, Debug)]
-    #[clap(author, version, about, long_about = None)]
-    struct Opt {
-        /// point file location
-        filepath: std::path::PathBuf,
-        /// minimal amplitude in range
-        #[clap(long, default_value_t = 0.0)]
-        min: f32,
-        /// maximal amplitude in range
-        #[clap(long, default_value_t = 27.0)]
-        max: f32,
-        /// preprocess params serialized to json
-        #[clap(long)]
-        preprocess: Option<String>,
-        /// process params serialized to json
-        #[clap(long)]
-        process: Option<String>,
-        /// postprocess params serialized to json
-        #[clap(long)]
-        postprocess: Option<String>,
-        /// print mode: light theme, bold text, thicker curves
-        #[clap(long = "printmode")]
-        printmode: bool,
-    }
 
     let args = Opt::parse();
     let filepath = args.filepath;
     let range = args.min..args.max;
 
-    let process = if let Some(process) = args.process {
-        serde_json::from_str(&process).expect("cant parse algorithm param")
-    } else {
-        numass_processing::process::ProcessParams::default()
-    };
-
-    let preprocess = if let Some(preprocess) = args.preprocess {
-        serde_json::from_str(&preprocess).expect("cant parse preprocess param")
-    } else {
-        numass_processing::preprocess::PreprocessParams::default()
-    };
-
-    let postprocess = if let Some(postprocess) = args.postprocess {
-        serde_json::from_str(&postprocess).expect("cant parse postprocess param")
-    } else {
-        numass_processing::postprocess::PostProcessParams::default()
-    };
-
-    let viewer =
-        FilteredViewer::init_with_point(filepath.clone(), preprocess, process, postprocess, range)
-            .await;
+    let viewer = FilteredViewer::init_with_point(
+        filepath.clone(),
+        args.preprocess.unwrap_or_default(),
+        args.process.unwrap_or_default(),
+        args.postprocess.unwrap_or_default(),
+        range,
+    )
+    .await;
 
     let native_options = eframe::NativeOptions::default();
     eframe::run_native(
@@ -79,4 +74,32 @@ async fn main() {
         }),
     )
     .unwrap();
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_postprocess_step_is_an_argument_error() {
+        let error = Opt::try_parse_from([
+            "filtered-viewer",
+            "point",
+            "--postprocess",
+            r#"{"steps":[{"UnknownStep":{}}]}"#,
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("--postprocess"), "{error}");
+        assert!(error.contains("unknown variant `UnknownStep`"), "{error}");
+    }
+
+    #[test]
+    fn json_options_can_be_omitted_but_not_malformed() {
+        let args = ["filtered-viewer", "point"];
+        assert!(Opt::try_parse_from(args).is_ok());
+        for flag in ["--preprocess", "--process", "--postprocess"] {
+            assert!(Opt::try_parse_from(args.into_iter().chain([flag, "{"])).is_err());
+        }
+    }
 }

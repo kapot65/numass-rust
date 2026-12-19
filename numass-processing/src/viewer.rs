@@ -67,6 +67,7 @@ impl ToROOTOptions {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ViewerMode {
     FilteredEvents {
         filepath: PathBuf,
@@ -147,6 +148,21 @@ mod tests {
             serde_json::to_string(&options).unwrap(),
             serde_json::to_string(&decoded).unwrap()
         );
+    }
+
+    #[test]
+    fn viewer_mode_rejects_unsupported_config_but_allows_omitted_preprocess() {
+        let mut request = serde_json::json!({"Waveforms": {"filepath": "point"}});
+        let query = crate::query::to_query_string(&request);
+        assert!(matches!(
+            ViewerMode::from_query_string(&query),
+            Ok(ViewerMode::Waveforms { .. })
+        ));
+
+        request["Waveforms"]["postprocess"] = serde_json::json!({"steps": [{"UnknownStep": {}}]});
+        let query = crate::query::to_query_string(&request);
+        let error = ViewerMode::from_query_string(&query).unwrap_err();
+        assert!(error.contains("postprocess"), "{error}");
     }
 
     #[test]

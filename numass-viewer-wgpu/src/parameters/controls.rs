@@ -240,7 +240,6 @@ fn postprocessing(steps: &[PostProcessStep]) -> Column<'static, Message> {
     let mut fields = column![text("Postprocessing").size(16)].spacing(5);
     for (index, step) in steps.iter().enumerate() {
         let label = match step {
-            GroupByTime { max_gap_ns } => format!("Group < {max_gap_ns} ns"),
             SuppressBelowAmplitude { threshold } => format!("Keep amplitude >= {threshold}"),
             MergeEvents { channel_rule } => format!("Merge: {channel_rule:?}"),
             DropChannels { channels } => format!("Drop channels {channels:?}"),
@@ -260,7 +259,6 @@ fn postprocessing(steps: &[PostProcessStep]) -> Column<'static, Message> {
     fields.push(select(
         [
             Choice("Drop bad blocks", DropBadBlocks {}),
-            Choice("Group < 5000 ns", GroupByTime { max_gap_ns: 5000 }),
             Choice(
                 "Keep amplitude >= 0",
                 SuppressBelowAmplitude { threshold: 0.0 },

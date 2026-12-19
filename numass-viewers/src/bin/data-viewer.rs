@@ -1,5 +1,7 @@
 #![warn(clippy::all, rust_2018_idioms)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#[cfg(any(target_arch = "wasm32", test))]
+use numass_processing::viewer::ViewerMode;
 use numass_viewers::app;
 
 #[cfg(target_family = "unix")]
@@ -56,12 +58,59 @@ async fn main() -> eframe::Result<()> {
     )
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+fn viewer_request(search: &str) -> Result<Option<ViewerMode>, String> {
+    let query = search.strip_prefix('?').unwrap_or(search);
+    if query.is_empty() {
+        return Ok(None);
+    }
+    ViewerMode::from_query_string(query)
+        .map(Some)
+        .map_err(|err| format!("Invalid viewer URL parameters: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use numass_processing::postprocess::{PostProcessParams, PostProcessStep};
+
+    #[test]
+    fn only_an_empty_query_opens_the_default_viewer() {
+        assert!(viewer_request("").unwrap().is_none());
+        assert!(viewer_request("?").unwrap().is_none());
+        assert!(viewer_request("?params=").is_err());
+        assert!(viewer_request("?params=%7B").is_err());
+    }
+
+    #[test]
+    fn unknown_postprocess_step_is_reported_instead_of_opening_the_default_viewer() {
+        let mode = ViewerMode::Bundles {
+            filepath: "point".into(),
+            preprocess: Default::default(),
+            process: Default::default(),
+            postprocess: PostProcessParams {
+                steps: vec![PostProcessStep::DropBadBlocks {}],
+            },
+        };
+        let search = format!("?{}", mode.to_query_string());
+        assert!(matches!(
+            viewer_request(&search),
+            Ok(Some(ViewerMode::Bundles { .. }))
+        ));
+        let mut old = serde_json::to_value(mode).unwrap();
+        old["Bundles"]["postprocess"]["steps"] =
+            serde_json::json!([{"GroupByTime": {"max_gap_ns": 5000}}]);
+        let query = format!("?params={}", old);
+        let error = viewer_request(&query).unwrap_err();
+        assert!(error.contains("GroupByTime"), "{error}");
+    }
+}
+
 // when compiling to web using trunk.
 #[cfg(target_arch = "wasm32")]
 fn main() {
     use eframe::web_sys::{self, window};
     use egui_extras::install_image_loaders;
-    use numass_processing::viewer::ViewerMode;
     use numass_viewers::{bundle_viewer, filtered_viewer, point_viewer, trigger_viewer};
     use wasm_bindgen::JsCast;
     use wasm_bindgen_futures::spawn_local;
@@ -87,12 +136,21 @@ fn main() {
         window().unwrap().document().unwrap().set_title(title)
     }
 
-    let request = match window().unwrap().location().search() {
-        Ok(search) => {
-            let search = search.trim_start_matches('?');
-            ViewerMode::from_query_string(search).ok()
+    let browser = window().unwrap();
+    let request = match browser
+        .location()
+        .search()
+        .map_err(|err| format!("Cannot read viewer URL parameters: {err:?}"))
+        .and_then(|search| viewer_request(&search))
+    {
+        Ok(request) => request,
+        Err(error) => {
+            tracing::error!("{error}");
+            if let Some(body) = browser.document().and_then(|doc| doc.body()) {
+                body.set_text_content(Some(&error));
+            }
+            return;
         }
-        _ => None,
     };
 
     let web_runner = eframe::WebRunner::new();

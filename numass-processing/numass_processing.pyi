@@ -264,23 +264,9 @@ class PostProcessStep:
     in a complex enum. In JSON they are objects, e.g. `{"DropBadBlocks":{}}`.
     """
     @typing.final
-    class GroupByTime(PostProcessStep):
-        r"""
-        Regroup records by effective event time.
-        
-        A record joins the current group when its distance from the previous
-        record is strictly below `max_gap_ns`. Chaining may make a group longer
-        than the gap. Amplitude are not summed.
-        """
-        __match_args__ = ("max_gap_ns",)
-        @property
-        def max_gap_ns(self) -> builtins.int: ...
-        def __new__(cls, max_gap_ns: builtins.int) -> PostProcessStep.GroupByTime: ...
-    
-    @typing.final
     class DropBadBlocks(PostProcessStep):
         r"""
-        Drop groups assigned to blocks marked bad during preprocessing.
+        Drop frames assigned to blocks marked bad during preprocessing.
         """
         __match_args__ = ()
         def __new__(cls) -> PostProcessStep.DropBadBlocks: ...
@@ -316,7 +302,7 @@ class PostProcessStep:
     @typing.final
     class MergeEvents(PostProcessStep):
         r"""
-        Sum eligible events within each group.
+        Sum eligible events within each frame.
         """
         __match_args__ = ("channel_rule",)
         @property
