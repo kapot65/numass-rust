@@ -21,8 +21,8 @@ mod update;
 pub(super) use client::Client;
 use content::ScriptContent;
 use iced::{
-    Element, Font,
-    widget::{button, column, text, text_editor},
+    Element, Fill, Font,
+    widget::{button, column, container, row, scrollable, text, text_editor},
 };
 use numass_processing::script::typecheck_script;
 use numass_viewer_api::luau::{Answer, Caret, Query};
@@ -30,6 +30,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone)]
 pub enum Action {
+    Expand,
+    Collapse,
     Request(Query),
     Edit(text_editor::Action),
     Check,
@@ -78,7 +80,7 @@ fn caret(at: text_editor::Position) -> Caret {
     }
 }
 
-// Row IDs can be reused after JSON import; request tickets must not be.
+// Requests within one document can finish out of order.
 fn next_ticket() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
@@ -181,12 +183,17 @@ impl Editor {
         })
     }
 
-    pub fn view(&self, id: usize) -> Element<'_, Action> {
+    pub fn view(&self, id: usize, expanded: bool) -> Element<'_, Action> {
+        let (label, toggle) = if expanded {
+            ("Collapse", Action::Collapse)
+        } else {
+            ("Expand", Action::Expand)
+        };
         let input = text_editor(&self.content)
             .font(Font::MONOSPACE)
             .size(content::SIZE)
             .padding(content::PADDING)
-            .height(160)
+            .height(if expanded { Fill } else { 160.into() })
             .wrapping(text::Wrapping::WordOrGlyph)
             .on_action(Action::Edit)
             .highlight_with::<highlight::Luau>((), highlight::format)
@@ -194,18 +201,27 @@ impl Editor {
         let mut panel = column![
             text("Luau: return function(frame, trace) to edit each frame in place.").size(12),
             self.assist.wrap(id, &self.content, input.into()),
-            button(text("Check Luau").size(13)).on_press(Action::Check),
+            row![
+                button(text("Check Luau").size(13)).on_press(Action::Check),
+                button(text(label).size(13)).on_press(toggle),
+            ]
+            .spacing(6),
         ]
         .spacing(5);
-        panel = panel.push(self.assist.view());
+        let mut status = column![self.assist.view()].spacing(5);
         if let Some(result) = &self.diagnostic {
-            panel = panel.push(
+            status = status.push(
                 text(match result {
                     Ok(()) => "Type check passed",
                     Err(error) => error.as_str(),
                 })
                 .size(13),
             );
+        }
+        if expanded {
+            panel = panel.push(container(scrollable(status)).max_height(100));
+        } else {
+            panel = panel.push(status);
         }
         panel.into()
     }

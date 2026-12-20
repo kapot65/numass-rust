@@ -177,6 +177,71 @@ fn draft() -> Parameters {
 }
 
 #[test]
+fn expanded_panel_keeps_the_selected_document_and_pending_lsp_request() {
+    let mut draft = draft();
+    let id = draft.steps[1].id;
+    let _ = draft.update(Message::Step(id, StepAction::Toggle));
+    let _ = draft.update_luau(id, Action::Edit(text_editor::Action::SelectAll));
+    let _ = draft.update_luau(id, Action::Request(Query::Definition));
+    let editor = draft.steps[1].script.as_ref().unwrap();
+    let cursor = editor.content.cursor();
+    let ticket = editor.assist.ticket;
+    assert!(cursor.selection.is_some());
+    let normal = draft.panel().as_widget().tag();
+    let fill = iced::Size::new(iced::Fill, iced::Fill);
+    assert_eq!(draft.panel().as_widget().size(), fill);
+
+    let _ = draft.update(Message::Luau(id, Action::Expand));
+    assert!(draft.panel().as_widget().tag() != normal);
+    assert_eq!(draft.panel().as_widget().size(), fill);
+    let _ = draft.update_luau(id, Action::Received(ticket, Answer::Info("ready".into())));
+    let _ = draft.update(Message::Luau(id, Action::Collapse));
+    assert!(draft.panel().as_widget().tag() == normal);
+    let editor = draft.steps[1].script.as_ref().unwrap();
+    assert_eq!(editor.content.cursor(), cursor);
+    assert!(matches!(&editor.assist.answer, Some(Answer::Info(s)) if s == "ready"));
+}
+
+#[tokio::test]
+#[ignore = "Requires a wgpu adapter"]
+async fn expanded_editor_receives_clicks_beyond_inline_height_with_wgpu() {
+    use iced::{Event, Font, Pixels, Point, Renderer, Size, mouse};
+    use iced_runtime::{
+        UserInterface,
+        core::{clipboard, renderer::Headless},
+        user_interface::Cache,
+    };
+    let mut renderer = Renderer::new(Font::DEFAULT, Pixels(16.), Some("wgpu"))
+        .await
+        .unwrap();
+    let mut draft = draft();
+    let id = draft.steps[1].id;
+    let _ = draft.update(Message::Luau(id, Action::Expand));
+    let mut ui = UserInterface::build(
+        draft.panel(),
+        Size::new(400., 600.),
+        Cache::default(),
+        &mut renderer,
+    );
+    let mut messages = Vec::new();
+    let _ = ui.update(
+        &[Event::Mouse(mouse::Event::ButtonPressed(
+            mouse::Button::Left,
+        ))],
+        mouse::Cursor::Available(Point::new(120., 440.)),
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut messages,
+    );
+    assert!(
+        messages.iter().any(|msg| matches!(msg,
+            Message::Luau(row, Action::Edit(text_editor::Action::Click(_))) if *row == id
+        )),
+        "{messages:?}"
+    );
+}
+
+#[test]
 fn dot_requests_once_and_late_completion_replaces_typed_prefix() {
     use text_editor::{Action as A, Edit};
     let mut draft = draft();
@@ -428,6 +493,43 @@ async fn bounded_queue_and_oversized_scripts_do_not_block_input() {
         into_stream(busy).unwrap().next().await,
         Some(RuntimeAction::Output(Action::Received(4, Answer::Busy)))
     ));
+}
+
+#[test]
+fn reset_keeps_unchanged_documents_but_rejects_pre_reset_replies() {
+    let mut draft = draft();
+    let id = draft.steps[0].id;
+    let _ = draft.update_luau(id, Action::Edit(text_editor::Action::SelectAll));
+    let _ = draft.update_luau(id, Action::Request(Query::Definition));
+    let editor = draft.steps[0].script.as_ref().unwrap();
+    let ticket = editor.assist.ticket;
+    let cursor = editor.content.cursor();
+    assert!(cursor.selection.is_some());
+    let mut applied = draft.fields().unwrap();
+    applied.histogram.bins += 1;
+    applied.preprocess.steps[1] = PreprocessStep::Script {
+        source: "return 42".into(),
+    };
+    let next = draft.next_id;
+    let _ = draft.update(Message::OpenJson);
+    let _ = draft.update(Message::Json(text_editor::Action::Edit(
+        text_editor::Edit::Insert('!'),
+    )));
+    let _ = draft.update(Message::UseJson);
+    assert!(draft.json_error.is_some());
+
+    draft.reset(applied.clone());
+    assert!(draft.json.is_none() && draft.json_error.is_none());
+    assert_eq!(draft.fields().unwrap(), applied);
+    assert!(draft.steps.iter().all(|row| row.id >= next));
+    let _ = draft.update_luau(id, Action::Received(ticket, Answer::Info("late".into())));
+    let editor = draft.steps[0].script.as_ref().unwrap();
+    assert!(editor.assist.answer.is_none());
+    assert_eq!(editor.content.cursor(), cursor);
+    assert_eq!(
+        draft.steps[1].script.as_ref().unwrap().content.text(),
+        "return 42"
+    );
 }
 
 #[test]

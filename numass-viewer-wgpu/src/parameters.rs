@@ -2,14 +2,18 @@
 use iced::widget::text_editor;
 use numass_processing::preprocess::{Baseline, PreprocessStep};
 use numass_processing::{
-    histogram::MAX_BINS, postprocess::PostProcessStep, preprocess::PreprocessParams,
-    process::Algorithm, viewer::ViewerState,
+    histogram::{HistogramParams, MAX_BINS},
+    postprocess::PostProcessStep,
+    preprocess::PreprocessParams,
+    process::Algorithm,
+    viewer::ViewerState,
 };
 
 mod controls;
 mod editors;
 mod luau;
 mod preprocessing;
+use editors::JsonDraft;
 use preprocessing::StepEditor;
 #[cfg(test)]
 mod tests;
@@ -20,15 +24,16 @@ pub struct Parameters {
     max: String,
     bins: String,
     steps: Vec<StepEditor>,
+    expanded_script: Option<usize>,
     next_id: usize,
     luau: luau::Client,
-    json: Option<text_editor::Content>,
+    json: Option<JsonDraft>,
     json_error: Option<String>,
 }
 
 impl Default for Parameters {
     fn default() -> Self {
-        Self::from_state(ViewerState::default())
+        Self::from_state(ViewerState::default(), 0, Vec::new())
     }
 }
 
@@ -69,18 +74,52 @@ pub enum Message {
     CancelJson,
 }
 
+impl Message {
+    pub fn edits_frame(&self) -> bool {
+        match self {
+            Self::Luau(_, luau::Action::Edit(action)) | Self::Json(action) => action.is_edit(),
+            Self::Luau(_, luau::Action::Choose(..)) => true,
+            Self::Luau(..)
+            | Self::Step(_, StepAction::Toggle)
+            | Self::Min(_)
+            | Self::Max(_)
+            | Self::Bins(_)
+            | Self::OpenJson
+            | Self::UseJson => false,
+            _ => true,
+        }
+    }
+}
+
 impl Parameters {
-    fn from_state(mut state: ViewerState) -> Self {
+    fn from_state(
+        mut state: ViewerState,
+        mut next_id: usize,
+        mut previous: Vec<StepEditor>,
+    ) -> Self {
         // Keep the ordered drafts as the only source of waveform steps until Apply.
-        let steps = std::mem::take(&mut state.preprocess.steps);
+        let steps = std::mem::take(&mut state.preprocess.steps)
+            .into_iter()
+            .map(|step| {
+                let id = next_id;
+                next_id += 1;
+                // Consume each matching document once, even for duplicate scripts.
+                if matches!(step, PreprocessStep::Script { .. })
+                    && let Some(index) = previous.iter().position(|row| row.step == step)
+                {
+                    let mut row = previous.remove(index);
+                    row.id = id;
+                    row
+                } else {
+                    StepEditor::new(id, step)
+                }
+            })
+            .collect();
         Self {
-            next_id: steps.len(),
+            next_id,
+            expanded_script: None,
             luau: Default::default(),
-            steps: steps
-                .into_iter()
-                .enumerate()
-                .map(|(id, step)| StepEditor::new(id, step))
-                .collect(),
+            steps,
             json: None,
             json_error: None,
             min: state.histogram.range.start.to_string(),
@@ -88,6 +127,14 @@ impl Parameters {
             bins: state.histogram.bins.to_string(),
             state,
         }
+    }
+
+    /// Restore the caller's applied snapshot. Fresh row IDs fence off queued LSP replies.
+    pub fn reset(&mut self, state: ViewerState) {
+        *self = Self {
+            luau: std::mem::take(&mut self.luau),
+            ..Self::from_state(state, self.next_id, std::mem::take(&mut self.steps))
+        };
     }
 
     pub fn update(&mut self, msg: Message) -> iced::Task<Message> {
@@ -103,7 +150,7 @@ impl Parameters {
                     serde_json::to_string_pretty(&state).map_err(|e| e.to_string())
                 });
                 match result {
-                    Ok(source) => self.json = Some(text_editor::Content::with_text(&source)),
+                    Ok(source) => self.json = Some(JsonDraft::new(&source)),
                     Err(error) => self.json_error = Some(error),
                 }
             }
@@ -114,7 +161,7 @@ impl Parameters {
             }
             Message::CancelJson => self.json = None,
             Message::UseJson => match self.settings() {
-                Ok(state) => *self = Self::from_state(state),
+                Ok(state) => self.reset(state),
                 Err(error) => self.json_error = Some(error),
             },
 
@@ -125,6 +172,7 @@ impl Parameters {
             Message::Kev(value) => self.state.process.convert_to_kev = value,
             Message::Preprocess(value) => {
                 self.state.preprocess.timestamps = value.timestamps;
+                self.expanded_script = None;
                 self.steps.clear();
                 for step in value.steps {
                     self.add_step(step);
@@ -145,9 +193,24 @@ impl Parameters {
         iced::Task::none()
     }
 
-    fn fields(&self) -> Result<ViewerState, String> {
-        let mut state = self.state.clone();
-        state.preprocess.steps = self.steps.iter().map(|row| row.step.clone()).collect();
+    /// Compare the active draft without cloning scripts or running Apply validation.
+    pub fn differs_from(&self, applied: &ViewerState) -> bool {
+        if let Some(json) = &self.json {
+            return json.parsed().as_ref() != Ok(applied);
+        }
+        self.histogram().as_ref() != Ok(&applied.histogram)
+            || self.state.changed != applied.changed
+            || self.state.process != applied.process
+            || self.state.post_process != applied.post_process
+            || self.state.preprocess.timestamps != applied.preprocess.timestamps
+            || self
+                .steps
+                .iter()
+                .map(|row| &row.step)
+                .ne(&applied.preprocess.steps)
+    }
+
+    fn histogram(&self) -> Result<HistogramParams, &'static str> {
         let min = self
             .min
             .trim()
@@ -158,20 +221,57 @@ impl Parameters {
             .trim()
             .parse()
             .map_err(|_| "Invalid histogram maximum")?;
-        state.histogram.range = min..max;
-        state.histogram.bins = self
+        let bins = self
             .bins
             .trim()
             .parse()
             .map_err(|_| "Invalid histogram bin count")?;
+        Ok(HistogramParams {
+            range: min..max,
+            bins,
+        })
+    }
+
+    fn fields(&self) -> Result<ViewerState, String> {
+        let mut state = self.frame_fields();
+        state.histogram = self.histogram()?;
+        Ok(state)
+    }
+
+    pub fn has_luau(&self) -> bool {
+        if let Some(json) = &self.json {
+            return json.parsed().as_ref().is_ok_and(|state| {
+                state
+                    .preprocess
+                    .steps
+                    .iter()
+                    .any(|step| matches!(step, PreprocessStep::Script { .. }))
+            });
+        }
+        self.steps.iter().any(|row| row.script.is_some())
+    }
+
+    fn frame_fields(&self) -> ViewerState {
+        let mut state = self.state.clone();
+        state.preprocess.steps = self.steps.iter().map(|row| row.step.clone()).collect();
+        state
+    }
+
+    // Histogram inputs have no effect on a single frame. Type-check scripts only
+    // on explicit requests, not while editing or navigating.
+    pub fn frame_settings(&self, check_scripts: bool) -> Result<ViewerState, String> {
+        let state = if let Some(json) = &self.json {
+            json.parsed().clone()?
+        } else {
+            self.frame_fields()
+        };
+        Self::validate_steps(&state, check_scripts)?;
         Ok(state)
     }
 
     pub fn settings(&self) -> Result<ViewerState, String> {
         let state = match &self.json {
-            Some(content) => {
-                serde_json::from_str(&content.text()).map_err(|e| format!("Settings JSON: {e}"))?
-            }
+            Some(json) => json.parsed().clone()?,
             None => self.fields()?,
         };
         let range = &state.histogram.range;
@@ -181,6 +281,11 @@ impl Parameters {
         if !(1..=MAX_BINS).contains(&state.histogram.bins) {
             return Err(format!("Histogram bins must be in 1..={MAX_BINS}"));
         }
+        Self::validate_steps(&state, true)?;
+        Ok(state)
+    }
+
+    fn validate_steps(state: &ViewerState, check_scripts: bool) -> Result<(), String> {
         for (index, step) in state.preprocess.steps.iter().enumerate() {
             let number = index + 1;
             match step {
@@ -200,12 +305,12 @@ impl Parameters {
                         "Baseline step {number}: min < max and step > 0 required"
                     ));
                 }
-                PreprocessStep::Script { source } => {
+                PreprocessStep::Script { source } if check_scripts => {
                     luau::check(source).map_err(|error| format!("Luau step {number}: {error}"))?
                 }
                 _ => {}
             }
         }
-        Ok(state)
+        Ok(())
     }
 }

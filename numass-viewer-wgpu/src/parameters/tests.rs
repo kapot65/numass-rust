@@ -2,6 +2,34 @@ use super::luau::Action;
 use super::*;
 
 #[test]
+fn dirty_fields_compare_values_and_order_without_checking_luau() {
+    let mut applied = ViewerState::default();
+    applied.preprocess.steps = vec![
+        PreprocessStep::Script { source: ")".into() },
+        PreprocessStep::Invert {},
+    ];
+    let mut draft = Parameters::default();
+    draft.reset(applied.clone());
+    assert!(draft.settings().is_err());
+    assert!(!draft.differs_from(&applied));
+    let _ = draft.update(Message::Min(" -50.00 ".into()));
+    assert!(!draft.differs_from(&applied));
+    let _ = draft.update(Message::Bins("".into()));
+    assert!(draft.differs_from(&applied));
+    let _ = draft.update(Message::Bins(applied.histogram.bins.to_string()));
+    let id = draft.steps[0].id;
+    let _ = draft.update(Message::Step(id, StepAction::Down));
+    assert!(draft.differs_from(&applied));
+    applied.preprocess.steps.swap(0, 1);
+    assert!(!draft.differs_from(&applied));
+    let _ = draft.update(Message::Luau(
+        id,
+        Action::Edit(text_editor::Action::Edit(text_editor::Edit::Insert('('))),
+    ));
+    assert!(draft.differs_from(&applied));
+}
+
+#[test]
 fn histogram_requires_finite_ordered_bounds_and_bounded_bins() {
     let mut draft = Parameters::default();
     for (min, max) in [
@@ -131,6 +159,29 @@ fn script_is_optional_checked_and_appended_after_the_preset() {
 }
 
 #[test]
+fn dirty_json_tracks_the_active_text_and_context_until_discarded() {
+    let mut draft = Parameters::default();
+    let batch = draft.settings().unwrap();
+    let _ = draft.update(Message::OpenJson);
+    assert!(!draft.differs_from(&batch));
+    let _ = draft.update(Message::Json(text_editor::Action::Edit(
+        text_editor::Edit::Insert('!'),
+    )));
+    assert!(draft.differs_from(&batch));
+
+    let mut point = batch.clone();
+    point.histogram.bins += 1;
+    let _ = draft.update(Message::Json(text_editor::Action::SelectAll));
+    let _ = draft.update(Message::Json(text_editor::Action::Edit(
+        text_editor::Edit::Paste(serde_json::to_string(&point).unwrap().into()),
+    )));
+    assert!(draft.differs_from(&batch));
+    assert!(!draft.differs_from(&point));
+    let _ = draft.update(Message::CancelJson);
+    assert!(!draft.differs_from(&batch));
+}
+
+#[test]
 fn json_is_a_validated_snapshot_and_returns_to_fields_without_duplicate_scripts() {
     let mut draft = Parameters::default();
     let _ = draft.update(Message::AddStep(PreprocessStep::Script {
@@ -155,8 +206,7 @@ fn json_is_a_validated_snapshot_and_returns_to_fields_without_duplicate_scripts(
             channels: vec![0, 3],
         });
     custom.histogram.bins = 0;
-    let json =
-        |s: &ViewerState| text_editor::Content::with_text(&serde_json::to_string(s).unwrap());
+    let json = |s: &ViewerState| JsonDraft::new(&serde_json::to_string(s).unwrap());
     draft.json = Some(json(&custom));
     assert!(draft.settings().is_err());
     custom.histogram.bins = 42;
@@ -174,7 +224,7 @@ fn removed_postprocess_step_keeps_the_json_editor_open_with_an_error() {
     let original = draft.settings().unwrap();
     let mut json = serde_json::to_value(&original).unwrap();
     json["post_process"]["steps"] = serde_json::json!([{"GroupByTime": {"max_gap_ns": 5000}}]);
-    draft.json = Some(text_editor::Content::with_text(&json.to_string()));
+    draft.json = Some(JsonDraft::new(&json.to_string()));
     let _ = draft.update(Message::UseJson);
     assert!(draft.json.is_some());
     assert!(draft.json_error.as_deref().unwrap().contains("GroupByTime"));
@@ -197,22 +247,21 @@ fn json_round_trip_keeps_scripts_editable_in_place_and_snapshots_owned() {
         },
     ];
     let mut draft = Parameters {
-        json: Some(text_editor::Content::with_text(
-            &serde_json::to_string(&custom).unwrap(),
-        )),
+        json: Some(JsonDraft::new(&serde_json::to_string(&custom).unwrap())),
         ..Parameters::default()
     };
     let _ = draft.update(Message::UseJson);
     let applied = draft.settings().unwrap();
     assert_eq!(applied, custom);
 
+    let id = draft.steps[0].id;
     let _ = draft.update(Message::Luau(
-        0,
+        id,
         Action::Edit(text_editor::Action::SelectAll),
     ));
     let replacement = format!("-- first\n{source}");
     let _ = draft.update(Message::Luau(
-        0,
+        id,
         Action::Edit(text_editor::Action::Edit(text_editor::Edit::Paste(
             replacement.clone().into(),
         ))),

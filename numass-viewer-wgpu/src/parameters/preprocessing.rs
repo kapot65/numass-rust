@@ -74,7 +74,11 @@ impl StepEditor {
         let mut fields = column![header].spacing(5);
         if self.expanded {
             if let Some(script) = &self.script {
-                fields = fields.push(script.view(id).map(move |action| Message::Luau(id, action)));
+                fields = fields.push(
+                    script
+                        .view(id, false)
+                        .map(move |action| Message::Luau(id, action)),
+                );
             } else {
                 let detail = match self.step {
                     PreprocessStep::Fir { .. } => {
@@ -188,6 +192,17 @@ impl Parameters {
         else {
             return iced::Task::none();
         };
+        match action {
+            luau::Action::Expand => {
+                self.expanded_script = Some(id);
+                return iced::Task::none();
+            }
+            luau::Action::Collapse => {
+                self.expanded_script = None;
+                return iced::Task::none();
+            }
+            _ => {}
+        }
         let (task, changed) = editor.update(id, source, action, &mut self.luau);
         if changed {
             self.json_error = None;
@@ -218,6 +233,9 @@ impl Parameters {
                 }
             }
             StepAction::Remove => {
+                if self.expanded_script == Some(id) {
+                    self.expanded_script = None;
+                }
                 self.steps.remove(index);
             }
             edit => match (&mut row.step, edit) {
