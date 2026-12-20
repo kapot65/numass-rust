@@ -46,6 +46,7 @@ pub struct PlotState {
     pub(crate) y_link_version: u64,
     // UI / camera
     pub(crate) camera: Camera,
+    pub(crate) manual_camera: bool,
     pub(crate) bounds: Rectangle,
     pub(crate) x_ticks: Vec<PositionedTick>,
     pub(crate) y_ticks: Vec<PositionedTick>,
@@ -107,6 +108,7 @@ impl Default for PlotState {
             x_link_version: 0,
             y_link_version: 0,
             camera: Camera::new(1000, 600),
+            manual_camera: false,
             bounds: Rectangle::default(),
             grid_style: GridStyle::default(),
             cursor_position: Vec2::ZERO,
@@ -392,6 +394,7 @@ impl PlotState {
         }
 
         self.camera.set_bounds(min_v, max_v, 0.05);
+        self.manual_camera = false;
         if update_axis_links {
             self.update_axis_links();
         }
@@ -538,6 +541,7 @@ impl PlotState {
         // Only request redraws when something actually changes or when we need
         // to service a picking request for a new cursor position.
         let mut needs_redraw = false;
+        let previous = self.camera;
 
         let viewport: DVec2 = Vec2::new(self.bounds.width, self.bounds.height).into();
 
@@ -581,7 +585,7 @@ impl PlotState {
 
                     // Update camera position by applying the render space delta
                     self.camera.position = self.pan.start_camera_center - render_delta;
-                    self.update_axis_links();
+                    self.finish_navigation(previous);
                     needs_redraw = true;
                 }
 
@@ -727,7 +731,7 @@ impl PlotState {
                             max_v,
                             widget.controls.selection_padding(),
                         );
-                        self.update_axis_links();
+                        self.finish_navigation(previous);
                     }
                     // Clear selection overlay after release
                     self.selection.active = false;
@@ -777,7 +781,7 @@ impl PlotState {
                             y as f64 * (self.camera.half_extents.y / (viewport.y / 2.0));
                         self.camera.position.x += world_pan_x;
                         self.camera.position.y += world_pan_y;
-                        self.update_axis_links();
+                        self.finish_navigation(previous);
                         needs_redraw = true;
                     }
                     _ => {}
@@ -827,6 +831,11 @@ impl PlotState {
             }
             _ => false,
         }
+    }
+
+    fn finish_navigation(&mut self, previous: Camera) {
+        self.manual_camera |= self.camera != previous;
+        self.update_axis_links();
     }
 
     fn update_axis_links(&mut self) {
@@ -915,6 +924,7 @@ impl PlotState {
     }
 
     fn zoom_at_cursor(&mut self, scroll_y: f32, viewport: DVec2, zoom_x: bool, zoom_y: bool) {
+        let previous = self.camera;
         let zoom_factor = if scroll_y > 0.0 { 0.95 } else { 1.05 };
 
         let cursor_render_before = self.camera.screen_to_render(
@@ -942,7 +952,7 @@ impl PlotState {
         if zoom_y {
             self.camera.position.y += render_delta.y;
         }
-        self.update_axis_links();
+        self.finish_navigation(previous);
     }
 
     fn pan_by(&mut self, direction: PanDirection, fraction: f64) {
@@ -954,8 +964,9 @@ impl PlotState {
             PanDirection::Down => DVec2::new(0.0, -delta.y),
         };
 
+        let previous = self.camera;
         self.camera.position += pan_delta;
-        self.update_axis_links();
+        self.finish_navigation(previous);
     }
 
     fn cursor_world_data(&self, viewport: DVec2) -> Option<[f64; 2]> {

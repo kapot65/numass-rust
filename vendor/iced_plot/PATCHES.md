@@ -1,5 +1,7 @@
 # iced_plot 0.6.0 (MIT)
 
+`src/plot_state.rs`, `src/message.rs`, `src/plot_widget.rs`: distinguish pan/zoom from layout and autoscale, and let a replacement waveform restore the exact camera center and half extents. Axis limits would add padding and override double-click autoscale. Check the viewer's `charts::camera` headless tests before switching back to upstream.
+
 `src/axes_labels.rs`: with the `canvas` feature, draw Y titles bottom-to-top in a narrow strip for both plot renderers. Tick labels stay horizontal. Check `canvas_shading_tracks_zoom` and `gpu_shading_tracks_zoom` before switching back to upstream.
 
 `src/legend.rs`: use ↓ and → for the legend toggle. Iced's bundled Fira Sans lacks ▼ and ▶, and the browser build has no system font fallback. Check both states in WASM before switching back to upstream.

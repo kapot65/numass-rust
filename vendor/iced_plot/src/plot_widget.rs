@@ -115,6 +115,7 @@ pub struct PlotWidget {
     pub(crate) shape_overlays_enabled: AtomicBool,
     // Camera and bounds for coordinate conversion (updated when ticks are updated)
     pub(crate) camera_bounds: Option<(Camera, Rectangle)>,
+    manual_camera: Option<Camera>,
 }
 
 impl Default for PlotWidget {
@@ -177,6 +178,7 @@ impl PlotWidget {
             cursor_ui: None,
             shape_overlays_enabled: AtomicBool::new(false),
             camera_bounds: None,
+            manual_camera: None,
         }
     }
 
@@ -612,6 +614,24 @@ impl PlotWidget {
         }
         changed
     }
+
+    /// Center and half extents in plot coordinates after a user pan or zoom.
+    pub fn manual_camera(&self) -> Option<([f64; 2], [f64; 2])> {
+        let camera = self.manual_camera?;
+        Some((camera.position.into(), camera.half_extents.into()))
+    }
+
+    /// Restore a manual view once, leaving the data limits available for autoscale.
+    pub fn restore_camera(&mut self, center: [f64; 2], half_extents: [f64; 2]) {
+        self.manual_camera = Some(Camera {
+            position: center.into(),
+            half_extents: half_extents.into(),
+            render_offset: center.into(),
+        });
+        self.camera_bounds = None;
+        self.data_version = self.data_version.wrapping_add(1);
+    }
+
     /// Handle a message sent to the plot widget.
     pub fn update(&mut self, msg: PlotUiMessage) {
         match msg {
@@ -625,13 +645,12 @@ impl PlotWidget {
                 self.toggle_visibility(&id);
             }
             PlotUiMessage::RenderUpdate(payload) => {
-                // Update camera and bounds when ticks are updated (camera changed)
-                if let Some(camera_bounds) = payload.camera_bounds
-                    && self.camera_bounds != Some(*camera_bounds)
-                {
-                    self.camera_bounds = Some(*camera_bounds);
-                    // Update tooltip positions when camera/bounds change
-                    self.update_tooltip_positions();
+                if let Some(camera_bounds) = payload.camera_bounds {
+                    self.manual_camera = payload.manual_camera.then_some(camera_bounds.0);
+                    if self.camera_bounds != Some(*camera_bounds) {
+                        self.camera_bounds = Some(*camera_bounds);
+                        self.update_tooltip_positions();
+                    }
                 }
 
                 match payload.hover_pick {
@@ -1527,6 +1546,7 @@ fn update_plot_program<const IS_CANVAS: bool>(
     let mut effects = UpdateEffects::default();
     let mut invalidation = CanvasInvalidation::default();
     let prev_camera = state.camera;
+    let was_manual = state.manual_camera;
     let prev_bounds = state.bounds;
 
     // Keep these in sync early, since other phases depend on them.
@@ -1564,6 +1584,7 @@ fn update_plot_program<const IS_CANVAS: bool>(
 
         if instance_switched && let Some((camera, _)) = widget.camera_bounds {
             state.camera = camera;
+            state.manual_camera = widget.manual_camera.is_some();
         }
 
         // Refresh hover after data updates when appropriate.
@@ -1573,7 +1594,13 @@ fn update_plot_program<const IS_CANVAS: bool>(
         //
         // We do so on the first update, if autoscale_on_updates is enabled, or if
         // limits have been manually set.
-        if widget.autoscale_on_updates || limits_changed || first_time_widget_view {
+        if widget.camera_bounds.is_none()
+            && let Some(camera) = widget.manual_camera
+        {
+            state.camera = camera;
+            state.manual_camera = true;
+            effects.publish_camera_bounds = true;
+        } else if widget.autoscale_on_updates || limits_changed || first_time_widget_view {
             // Initial autoscale shouldn't update axis links.
             state.autoscale(!first_time_widget_view);
         } else if widget.autoscale_y_on_updates {
@@ -1711,7 +1738,10 @@ fn update_plot_program<const IS_CANVAS: bool>(
         invalidation.overlay_layer();
     }
 
-    if state.camera != prev_camera || state.bounds != prev_bounds {
+    if state.camera != prev_camera
+        || state.bounds != prev_bounds
+        || state.manual_camera != was_manual
+    {
         effects.needs_redraw = true;
         effects.publish_camera_bounds = true;
         invalidation.all();
@@ -1767,6 +1797,7 @@ fn update_plot_program<const IS_CANVAS: bool>(
                 x_ticks: publish_x_ticks,
                 y_ticks: publish_y_ticks,
                 camera_bounds: camera_bounds.map(Box::new),
+                manual_camera: state.manual_camera,
             },
         )))
     } else {

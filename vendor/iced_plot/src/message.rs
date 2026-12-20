@@ -81,6 +81,7 @@ pub struct PlotRenderUpdate {
     pub y_ticks: Option<Vec<PositionedTick>>,
     /// Internal: Camera and bounds for coordinate conversion (only used internally, not part of public API)
     pub(crate) camera_bounds: Option<Box<(Camera, Rectangle)>>,
+    pub(crate) manual_camera: bool,
 }
 
 /// Drag interaction event in data/world coordinates.
