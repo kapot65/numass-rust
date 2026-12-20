@@ -57,6 +57,7 @@ struct Tracks<'a> {
 #[derive(Default)]
 struct Gesture {
     pressed: Option<Point>,
+    click_revision: Option<u64>,
     dragging: bool,
 }
 
@@ -104,6 +105,8 @@ impl canvas::Program<Message> for Tracks<'_> {
             }
             Event::Mouse(ButtonPressed(Left)) => {
                 state.pressed = cursor.position_in(bounds);
+                // While loading, the revision belongs to the request, not the visible plot.
+                state.click_revision = self.panel.loading.is_none().then_some(self.panel.revision);
                 state.dragging = false;
                 state.pressed.map(|_| canvas::Action::capture())
             }
@@ -121,13 +124,12 @@ impl canvas::Program<Message> for Tracks<'_> {
             Event::Mouse(ButtonReleased(Left)) => {
                 let start = state.pressed.take()?;
                 let point = cursor.position_in(bounds)?;
-                if state.dragging || start.distance(point) > 4. {
+                let revision = state.click_revision.take()?;
+                if state.dragging || revision != self.panel.revision || start.distance(point) > 4. {
                     return None;
                 }
                 match plot::pick(self.data, bounds.size(), point, self.frames)? {
-                    plot::Target::Frame { index, .. } => {
-                        publish(Control::Pick(self.panel.revision, index))
-                    }
+                    plot::Target::Frame { index, .. } => publish(Control::Pick(revision, index)),
                     plot::Target::Density { .. } => publish(Control::Zoom(
                         f64::from((point.x - plot::LEFT) / width),
                         0.25,
@@ -167,4 +169,83 @@ impl canvas::Program<Message> for Tracks<'_> {
         }
         geometry
     }
+}
+
+#[test]
+fn click_requires_one_settled_projection() {
+    use crate::app::preview::Action::Timeline as TimelineAction;
+    use canvas::Program;
+    use mouse::{Button::Left, Event::*};
+    use numass_viewer_core::inspection::timeline::FrameMark;
+
+    let mut panel = Panel::default();
+    let mut data = Timeline {
+        domain: 0..100,
+        window: 0..100,
+        acquisition_ns: 100,
+        bad: vec![],
+        stats: Default::default(),
+        triggers: vec![],
+        frames: vec![FrameMark {
+            time_ns: 50,
+            frame: Some(1),
+            count: 1,
+        }],
+        events: vec![],
+        amplitude: 0.0..1.,
+        kev: false,
+    };
+    let bounds = Rectangle::with_size(iced::Size::new(plot::LEFT + 200. + plot::RIGHT, 200.));
+    let point = Point::new(plot::LEFT + 100., 164.);
+    let send = |state: &mut Gesture, panel: &Panel, data: &Timeline, event| {
+        let cursor = mouse::Cursor::Available(match event {
+            CursorMoved { position } => position,
+            _ => point,
+        });
+        Tracks {
+            panel,
+            data,
+            bin_ms: 10,
+            frames: true,
+            selected: None,
+        }
+        .update(state, &Event::Mouse(event), bounds, cursor)?
+        .into_inner()
+        .0
+    };
+
+    let mut drag = Gesture::default();
+    send(&mut drag, &panel, &data, ButtonPressed(Left));
+    let mut pan = |panel: &Panel, data: &Timeline, x| {
+        let position = Point::new(x, point.y);
+        let msg = send(&mut drag, panel, data, CursorMoved { position });
+        assert!(matches!(
+            msg,
+            Some(Message::Inspector(TimelineAction(Control::Pan(_))))
+        ));
+    };
+    let mut before = Gesture::default();
+    send(&mut before, &panel, &data, ButtonPressed(Left));
+    panel.revision += 1;
+    panel.window = Some(0..50);
+    let query = panel.query(&Options::default(), &None).unwrap();
+    panel.loading = Some((panel.revision, query));
+    let mut during = Gesture::default();
+    send(&mut during, &panel, &data, ButtonPressed(Left));
+    pan(&panel, &data, point.x + 10.);
+
+    panel.loading = None;
+    data.window = 0..50;
+    data.frames[0].time_ns = 25;
+    data.frames[0].frame = Some(0);
+    pan(&panel, &data, point.x + 11.);
+    let release = |state: &mut Gesture| send(state, &panel, &data, ButtonReleased(Left));
+    let mut fresh = Gesture::default();
+    send(&mut fresh, &panel, &data, ButtonPressed(Left));
+    assert!(matches!(
+        release(&mut fresh),
+        Some(Message::Inspector(TimelineAction(Control::Pick(1, 0))))
+    ));
+    assert!(release(&mut before).is_none());
+    assert!(release(&mut during).is_none());
 }
