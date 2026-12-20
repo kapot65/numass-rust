@@ -548,6 +548,21 @@ async fn applying_preserves_a_physical_frame_outside_the_band_and_clears_incompa
 }
 
 #[tokio::test]
+async fn timestamp_apply_waits_for_the_new_frame_identity_during_debounce() {
+    let (mut viewer, mut stream) = open_batch_point().await;
+    let repair = viewer.run.applied.preprocess.timestamps.repair;
+    let _ = viewer.update(Message::Parameters(parameters::Message::Repair(!repair)));
+    viewer.seek(7);
+    assert!(!preview(&viewer).can_apply());
+    let _ = viewer.update(Message::Inspector(Action::Apply));
+    flush_edits(&mut viewer);
+    let frame = preview_frame(&mut viewer, &mut stream).await;
+    assert_eq!(frame.index, 7);
+    let mut reopened = into_stream(viewer.update(Message::Inspector(Action::Apply))).unwrap();
+    reopened_frame(&mut viewer, &mut reopened, frame.origin).await;
+}
+
+#[tokio::test]
 async fn changed_timestamps_reopen_and_locate_the_original_frame() {
     let (mut viewer, mut stream) = open_batch_point().await;
     viewer.seek(7);

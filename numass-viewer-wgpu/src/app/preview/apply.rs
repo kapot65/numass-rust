@@ -49,11 +49,15 @@ impl Viewer {
 
 impl Preview {
     pub(super) fn can_apply(&self) -> bool {
-        self.error.is_some()
-            || matches!(
-                self.phase,
-                Phase::Idle | Phase::ConfirmScript | Phase::OfferRaw
-            )
+        if self.error.is_some() || matches!(self.phase, Phase::ConfirmScript | Phase::OfferRaw) {
+            return true;
+        }
+        // A seek during debounce changes the index before its source identity arrives.
+        self.phase == Phase::Idle
+            && (self.nav.current.is_none()
+                || self.restore_origin.is_some()
+                || self.frame.is_some()
+                || !self.trial.waiting())
     }
 
     pub(super) fn save_position(&mut self) {

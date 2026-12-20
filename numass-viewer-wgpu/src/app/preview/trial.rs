@@ -16,8 +16,12 @@ pub(super) struct Trial {
 }
 
 impl Trial {
+    pub(super) fn waiting(&self) -> bool {
+        self.due.is_some()
+    }
+
     pub(super) fn active(&self) -> bool {
-        self.due.is_some() || self.draft.is_some() || self.isolated()
+        self.waiting() || self.draft.is_some() || self.isolated()
     }
 
     pub(super) fn isolated(&self) -> bool {
