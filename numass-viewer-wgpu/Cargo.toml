@@ -59,5 +59,6 @@ wasm-streams = "0.5"
 web-sys = { version = "0.3", features = [
     "DedicatedWorkerGlobalScope", "WorkerGlobalScope", "Worker",
     "ErrorEvent", "Event", "MessageEvent", "Performance",
+    "Window", "Navigator", "Clipboard",
     "Headers", "ReadableStream", "RequestInit", "RequestMode", "RequestRedirect", "Response",
 ] }

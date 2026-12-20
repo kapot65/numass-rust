@@ -33,6 +33,7 @@ pub enum Message {
     Catalog(u64, catalog::Message),
     Parameters(parameters::Message),
     Apply,
+    Reset,
     Canvas(bool),
     FirstFrame,
     Sample,
@@ -70,6 +71,10 @@ pub struct Viewer {
     chart_id: u64,
     preview: Option<Preview>,
     spectrum_open: bool,
+    settings_open: bool,
+    inspection_panes: iced::widget::pane_grid::State<preview::Pane>,
+    waveform: preview::WaveformOptions,
+    timeline: preview::TimelineOptions,
     exporting: bool,
     pub(super) canvas: bool,
     first_frame: bool,
@@ -96,6 +101,10 @@ impl Viewer {
             chart_id: 0,
             preview: None,
             spectrum_open: false,
+            settings_open: false,
+            inspection_panes: preview::panes(),
+            waveform: Default::default(),
+            timeline: Default::default(),
             exporting: false,
             canvas: false,
             first_frame: false,
@@ -152,13 +161,19 @@ impl Viewer {
     pub fn subscription(&self) -> iced::Subscription<Message> {
         // iced_plot 0.6 resolves the theme during draw, but constructs tick labels
         // in view. Rebuild once after the first draw, even if the cursor is idle.
-        let refresh = if self.first_frame || self.scatter_dirty {
+        let refresh = if self.first_frame
+            || self.scatter_dirty
+            || self
+                .preview
+                .as_ref()
+                .is_some_and(|p| p.timeline_needed(&self.timeline))
+        {
             iced::window::frames().map(|_| Message::FirstFrame)
         } else {
             iced::Subscription::none()
         };
-        if self.preview.is_some() {
-            iced::Subscription::batch([refresh, preview::keyboard()])
+        if let Some(point) = &self.preview {
+            iced::Subscription::batch([refresh, preview::keyboard(), point.preview_timer()])
         } else {
             refresh
         }
@@ -169,6 +184,7 @@ impl Viewer {
             && !matches!(
                 &msg,
                 Message::Back
+                    | Message::Reset
                     | Message::Inspection(..)
                     | Message::Seek(_)
                     | Message::Inspector(_)
@@ -242,6 +258,9 @@ impl Viewer {
             Message::LegendScrolled(offset) => self.legend_offset = offset,
             Message::FirstFrame => {
                 self.first_frame = false;
+                if let Some(point) = &mut self.preview {
+                    point.request_timeline(&self.timeline);
+                }
                 if self.scatter_dirty && self.preview.is_none() {
                     self.redraw();
                 }
@@ -278,6 +297,15 @@ impl Viewer {
             }
             Message::Inspection(id, event) => self.inspection_event(id, event),
             Message::Seek(index) => self.seek(index),
+            Message::Inspector(preview::Action::Settings) if self.preview.is_some() => {
+                self.settings_open = !self.settings_open;
+                self.first_frame = true;
+            }
+            Message::Inspector(preview::Action::Resize(event)) if self.preview.is_some() => {
+                self.inspection_panes.resize(event.split, event.ratio);
+            }
+            Message::Inspector(preview::Action::Apply) => return self.apply_point(),
+            Message::Inspector(preview::Action::CopyLog) => return self.copy_log(),
             Message::Inspector(action) => self.inspector(action),
             Message::HistogramBand(id, band) => {
                 if id == self.chart_id && self.mode == Mode::Histogram {
@@ -308,7 +336,25 @@ impl Viewer {
                     self.notice = result.unwrap_or_else(|error| format!("Export failed: {error}"));
                 }
             }
-            Message::Parameters(m) => return self.parameters.update(m).map(Message::Parameters),
+            Message::Parameters(m) => {
+                let edit = self.preview.is_some() && m.edits_frame();
+                let task = self.parameters.update(m).map(Message::Parameters);
+                if edit {
+                    self.queue_preview();
+                }
+                return task;
+            }
+            Message::Reset => {
+                if let Some(p) = &self.preview {
+                    if let Some(applied) = &p.applied {
+                        self.parameters.reset(applied.as_ref().clone());
+                        self.reset_preview();
+                    }
+                } else if !self.run.files.is_empty() {
+                    self.parameters.reset(self.run.applied.as_ref().clone());
+                    self.notice.clear();
+                }
+            }
             Message::Apply => match self.apply() {
                 Ok(task) => return task,
                 Err(error) => self.notice = error,

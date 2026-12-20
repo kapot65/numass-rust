@@ -1,29 +1,56 @@
-use super::{Chart, Message, Viewer, navigation::Navigation};
+use super::{
+    Chart, Message, Viewer,
+    navigation::{FrameMode, Navigation},
+};
 use crate::{
-    charts::BandMessage,
+    charts::{BandMessage, Camera},
     inspection::{Event, Session},
 };
 use iced::Task;
 use numass_processing::{preprocess::PreprocessStep, viewer::ViewerState};
-use std::{ops::Range, path::PathBuf};
+use numass_viewer_core::inspection::FrameView;
+use std::{collections::BTreeSet, ops::Range, path::PathBuf, sync::Arc};
+
+mod apply;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
+mod timeline;
+pub(super) use timeline::Options as TimelineOptions;
+mod trial;
 mod view;
-pub(super) use view::keyboard;
+mod waveform;
+pub(super) use view::{Pane, keyboard, panes};
+pub use waveform::Layer;
+pub(super) use waveform::WaveformOptions;
 
 type Band = Option<Range<f32>>;
 
 #[derive(Debug, Clone)]
 pub enum Action {
+    Settings,
+    Resize(iced::widget::pane_grid::ResizeEvent),
+    Apply,
+    PreviewDue(iced::time::Instant),
+    RunOnFrame,
+    Timeline(timeline::Control),
     ToggleSpectrum,
+    ToggleLog,
+    CopyLog,
+    #[cfg(target_arch = "wasm32")]
+    Copied(u64, bool),
+    ToggleLayer(Layer),
+    ToggleChannel(u8),
     Spectrum(u64, Box<BandMessage>),
     EditMin(String),
     EditMax(String),
     Set,
     Clear,
-    All(bool),
-    Step { forward: bool, physical: bool },
+    Mode(FrameMode),
+    Step {
+        forward: bool,
+        physical: bool,
+    },
     Process,
     Raw,
 }
@@ -31,11 +58,13 @@ pub enum Action {
 #[derive(PartialEq)]
 enum Phase {
     Opening,
+    Locating,
     ConfirmScript,
     Processing,
     OfferRaw,
     Selecting,
     Frame(usize),
+    Preview(u64),
     Idle,
 }
 
@@ -47,9 +76,16 @@ pub(super) struct Preview {
     status: String,
     pub(super) error: Option<String>,
     phase: Phase,
-    settings: ViewerState,
+    trial: trial::Trial,
+    timeline: timeline::Panel,
+    settings: Arc<ViewerState>,
+    pub(super) applied: Option<Arc<ViewerState>>,
+    applying: bool,
+    restore_origin: Option<u64>,
     from_batch: bool,
-    draft_differs: bool,
+    spectrum_id: u64,
+    band_kev: bool,
+    notice: String,
     pub(super) spectrum: Option<Chart>,
     spectrum_error: Option<String>,
     pub(super) band: Band,
@@ -59,7 +95,11 @@ pub(super) struct Preview {
     // A new band supersedes both a pending frame and an older selection.
     pending_selection: bool,
     pub(super) nav: Navigation,
-    time_ns: Option<u64>,
+    frame: Option<Box<FrameView>>,
+    channels: BTreeSet<u8>,
+    camera: Option<Camera>,
+    log: String,
+    copy_status: &'static str,
 }
 
 impl Viewer {
@@ -76,13 +116,11 @@ impl Viewer {
             .files
             .values()
             .any(|f| f.path == path && f.result.is_some());
-        let draft = self.parameters.settings();
-        let draft_differs = from_batch && draft.as_ref().ok() != Some(&self.run.applied);
         let settings = if from_batch {
-            self.run.applied.as_ref().clone()
+            self.run.applied.clone()
         } else {
-            match draft {
-                Ok(draft) => draft,
+            match self.parameters.settings() {
+                Ok(draft) => Arc::new(draft),
                 Err(error) => {
                     self.notice = error;
                     return Task::none();
@@ -109,9 +147,16 @@ impl Viewer {
             status: "Opening point…".into(),
             error,
             phase: Phase::Opening,
+            trial: trial::Trial::default(),
+            timeline: timeline::Panel::default(),
+            band_kev: settings.process.convert_to_kev,
+            notice: String::new(),
             settings,
             from_batch,
-            draft_differs,
+            applied: None,
+            applying: false,
+            restore_origin: None,
+            spectrum_id: generation,
             spectrum: None,
             spectrum_error: None,
             band,
@@ -120,7 +165,11 @@ impl Viewer {
             events: None,
             pending_selection: false,
             nav: Navigation::default(),
-            time_ns: None,
+            frame: None,
+            channels: BTreeSet::new(),
+            camera: None,
+            log: String::new(),
+            copy_status: "Copy",
         });
         task.map(move |event| Message::Inspection(generation, event))
     }
@@ -157,9 +206,12 @@ impl Viewer {
         let Some(p) = self.preview.as_mut() else {
             return;
         };
-        self.chart_id += 1;
-        self.chart = None;
-        p.time_ns = None;
+        p.trial.invalidate();
+        if !p.applying {
+            p.restore_origin = None;
+        }
+        p.detach_chart(&mut self.chart, &mut self.chart_id);
+        p.clear_frame();
         p.dispatch();
     }
 
@@ -168,18 +220,43 @@ impl Viewer {
             return;
         };
         match action {
+            Action::PreviewDue(now) => self.preview_due(now),
+            Action::RunOnFrame => self.run_on_frame(),
+            Action::Timeline(control) => self.timeline_control(control),
+            Action::ToggleLog => {
+                self.waveform.log_open = !self.waveform.log_open;
+                self.first_frame = true;
+            }
+            #[cfg(target_arch = "wasm32")]
+            Action::Copied(id, ok) if id == self.chart_id => {
+                p.copy_status = if ok { "Copied" } else { "Copy failed" };
+            }
+            Action::ToggleLayer(layer) => {
+                self.waveform.toggle(layer);
+                self.redraw_waveform();
+            }
+            Action::ToggleChannel(id) if p.channels.contains(&id) => {
+                if !self.waveform.hidden.remove(&id) {
+                    self.waveform.hidden.insert(id);
+                }
+                self.redraw_waveform();
+            }
             Action::ToggleSpectrum => {
                 self.spectrum_open = !self.spectrum_open;
                 self.first_frame = true;
             }
-            Action::Spectrum(id, msg) if id == p.generation => match *msg {
-                BandMessage::Plot(msg) => {
-                    if let Some(chart) = &mut p.spectrum {
-                        chart.update(msg);
+            Action::Spectrum(id, msg)
+                if id == p.spectrum_id && p.spectrum.is_some() && !p.applying =>
+            {
+                match *msg {
+                    BandMessage::Plot(msg) => {
+                        if let Some(chart) = &mut p.spectrum {
+                            chart.update(msg);
+                        }
                     }
+                    BandMessage::Select(range) => self.change_band(Some(range)),
                 }
-                BandMessage::Select(range) => self.change_band(Some(range)),
-            },
+            }
             Action::EditMin(s) => p.min = s,
             Action::EditMax(s) => p.max = s,
             Action::Set => {
@@ -188,10 +265,10 @@ impl Viewer {
                 }
             }
             Action::Clear => self.change_band(None),
-            Action::All(all) if p.navigable() && p.events.is_some() => {
+            Action::Mode(mode) if p.navigable() && p.events.is_some() && mode != p.nav.mode => {
                 let previous = p.nav.current;
-                p.nav.set_all(all);
-                if previous != p.nav.current {
+                p.nav.set_mode(mode);
+                if previous != p.nav.current || p.nav.current.is_none() {
                     self.refresh_frame();
                 }
             }
@@ -202,8 +279,9 @@ impl Viewer {
             }
             Action::Process if p.phase == Phase::ConfirmScript => p.process(),
             Action::Raw if matches!(p.phase, Phase::ConfirmScript | Phase::OfferRaw) => {
+                p.trial.reset();
                 p.phase = Phase::Idle;
-                p.nav.set_all(true);
+                p.nav.set_mode(FrameMode::All);
                 self.refresh_frame();
             }
             _ => {}
@@ -214,6 +292,10 @@ impl Viewer {
         let Some(p) = self.preview.as_mut() else {
             return;
         };
+        if p.applying || (p.spectrum.is_none() && p.spectrum_error.is_none()) {
+            return;
+        }
+        p.notice.clear();
         (p.min, p.max) = fields(&band);
         if p.band == band {
             return;
@@ -222,6 +304,7 @@ impl Viewer {
             chart.set_band(band.clone());
         }
         p.band = band;
+        p.timeline.clear_hover();
         p.pending_selection = true;
         p.events = None;
         self.refresh_frame();
@@ -242,7 +325,9 @@ impl Viewer {
             }
             Event::Ready(count) if p.phase == Phase::Opening => {
                 p.nav.count = count;
-                if !p.from_batch
+                if p.applying {
+                    p.resume_after_reload();
+                } else if !p.from_batch
                     && p.settings
                         .preprocess
                         .steps
@@ -255,14 +340,27 @@ impl Viewer {
                     p.process();
                 }
             }
+            Event::Located(index) if p.phase == Phase::Locating => {
+                p.nav.current = index;
+                if index.is_none() {
+                    p.notice
+                        .push_str("Previous frame removed during timestamp preparation. ");
+                }
+                p.process();
+            }
             Event::Processed(result) if p.phase == Phase::Processing => match result {
                 Err(error) => {
+                    p.trial.reset();
+                    p.applying = false;
                     p.phase = Phase::OfferRaw;
                     p.status = format!("Processing failed: {error}");
                 }
-                Ok(hist) => {
-                    match Chart::channels(&hist, &p.settings) {
+                Ok(processed) => {
+                    p.nav.empty = processed.empty_frames;
+                    p.sync_units();
+                    match Chart::channels(&processed.histogram, &p.settings) {
                         Ok(mut chart) => {
+                            chart.reserve_navigation_keys();
                             chart.set_canvas(self.canvas);
                             chart.set_band(p.band.clone());
                             p.spectrum = Some(chart);
@@ -279,22 +377,44 @@ impl Viewer {
                 p.phase = Phase::Idle;
                 if !p.pending_selection {
                     p.events = Some(selection.events);
-                    p.nav.select(selection.frames);
+                    if p.applying && p.nav.current.is_some() {
+                        // Apply preserves the physical frame even if its last event disappeared.
+                        p.nav.matches = selection.frames;
+                    } else {
+                        p.nav.select(selection.frames);
+                    }
+                    if p.nav.current.is_none() {
+                        p.finish_apply();
+                    }
                 }
                 self.refresh_frame();
             }
+            Event::Thumbnail {
+                revision,
+                index,
+                result,
+            } => {
+                p.thumbnail_reply(revision, index, result);
+            }
+            Event::Timeline { revision, result } => {
+                p.timeline_reply(&self.timeline, revision, result);
+            }
+            Event::Preview { revision, result } => self.preview_reply(revision, result),
             Event::Frame(frame) if p.phase == Phase::Frame(frame.index) => {
                 p.phase = Phase::Idle;
                 if p.pending_selection || p.nav.current != Some(frame.index) {
                     p.dispatch();
                     return;
                 }
-                p.time_ns = Some(frame.time_ns);
-                p.status.clear();
-                match Chart::curves(frame.trace) {
-                    Ok(chart) => self.show(chart),
-                    Err(error) => p.status = error,
+                p.finish_apply();
+                if p.trial.active() {
+                    p.restore_origin = Some(frame.origin);
+                    p.dispatch();
+                    return;
                 }
+                p.restore_origin = None;
+                p.set_frame(frame);
+                self.redraw_waveform();
             }
             #[cfg(target_arch = "wasm32")]
             Event::Download { received, total } if p.phase == Phase::Opening => {
@@ -334,14 +454,25 @@ impl Preview {
 
     fn navigable(&self) -> bool {
         self.session.is_some()
+            && self.error.is_none()
+            && !self.applying
             && !self.pending_selection
-            && matches!(self.phase, Phase::Idle | Phase::Frame(_))
+            && matches!(
+                self.phase,
+                Phase::Idle | Phase::Frame(_) | Phase::Preview(_)
+            )
     }
 
     fn fail(&mut self, reason: String) {
+        self.save_position();
+        self.trial.reset();
+        self.timeline.reset();
+        self.applying = false;
         self.error = Some(reason);
         self.session = None;
         self.spectrum = None;
+        self.spectrum_error = None;
+        self.pending_selection = false;
         self.events = None;
     }
 
@@ -366,11 +497,14 @@ impl Preview {
             self.status = "Selecting matching frames…".into();
             session.select(self.band.clone())
         } else if let Some(index) = self.nav.current {
-            self.phase = Phase::Frame(index);
-            self.status = "Loading frame…".into();
-            session.request(index)
+            self.request_frame(index)
         } else {
-            self.status = "No matching frames".into();
+            self.status = match self.nav.mode {
+                FrameMode::Empty => "No empty frames",
+                FrameMode::Matches => "No matching frames",
+                FrameMode::All => "No frames",
+            }
+            .into();
             return;
         };
         if let Err(error) = result {

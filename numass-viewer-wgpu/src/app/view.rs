@@ -7,7 +7,7 @@ use iced::{
 };
 use iced_cube::tree::Event;
 
-fn divider() -> Element<'static, Message> {
+pub(super) fn divider() -> Element<'static, Message> {
     rule::vertical(2)
         .style(|theme: &iced::Theme| rule::Style {
             color: theme.palette().text.scale_alpha(0.42),
@@ -187,10 +187,30 @@ impl Viewer {
                     .spacing(5)
                     .height(Fill)
                     .into(),
-                Panel::Parameters => scrollable(self.parameters.view().map(Message::Parameters))
-                    .width(Fill)
-                    .height(Fill)
-                    .into(),
+                Panel::Parameters => {
+                    let draft = self.parameters.panel().map(Message::Parameters);
+                    if self.run.files.is_empty() {
+                        draft
+                    } else {
+                        let dirty = self.parameters.differs_from(&self.run.applied);
+                        column![
+                            draft,
+                            row![
+                                button("Reset").on_press_maybe(dirty.then_some(Message::Reset)),
+                                text(if dirty {
+                                    "Draft differs from batch"
+                                } else {
+                                    "Batch applied"
+                                })
+                                .size(13),
+                            ]
+                            .align_y(iced::Center)
+                            .spacing(10),
+                        ]
+                        .spacing(8)
+                        .into()
+                    }
+                }
             };
             pane_grid::Content::new(content)
         })

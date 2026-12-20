@@ -17,7 +17,8 @@ impl Session {
         timestamps: TimestampParams,
         output: UnboundedSender<Event>,
     ) -> Self {
-        let (tx, mut requests) = mpsc::channel(1);
+        // At most one command each for navigation, projection and hover.
+        let (tx, mut requests) = mpsc::channel(3);
         let task = tokio::spawn(async move {
             let slot = limits::acquire().await;
             let replies = output.clone();

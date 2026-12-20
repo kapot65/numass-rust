@@ -43,9 +43,7 @@ fn render(viewer: &mut Viewer, renderer: &mut Renderer, cache: &mut Cache) -> Ve
     renderer.screenshot(size, 1., Color::BLACK)
 }
 
-#[tokio::test]
-#[ignore = "Requires a wgpu adapter (hardware or software)"]
-async fn replacing_batch_releases_gpu_resources() {
+async fn tracked_renderer() -> (iced::wgpu::Instance, Renderer) {
     use iced::wgpu;
     use iced_wgpu::graphics::{Antialiasing, Shell};
 
@@ -61,8 +59,14 @@ async fn replacing_batch_releases_gpu_resources() {
         Some(Antialiasing::MSAAx4),
         Shell::headless(),
     );
-    let mut renderer =
-        Renderer::Primary(iced_wgpu::Renderer::new(engine, Font::DEFAULT, Pixels(16.)));
+    let renderer = Renderer::Primary(iced_wgpu::Renderer::new(engine, Font::DEFAULT, Pixels(16.)));
+    (instance, renderer)
+}
+
+#[tokio::test]
+#[ignore = "Requires a wgpu adapter (hardware or software)"]
+async fn replacing_batch_releases_gpu_resources() {
+    let (instance, mut renderer) = tracked_renderer().await;
     let mut viewer = super::tests::cached_batch(4).await;
     let mut cache = Cache::default();
     let mut sample = |viewer: &mut Viewer| {
@@ -83,6 +87,58 @@ async fn replacing_batch_releases_gpu_resources() {
     assert_eq!(counts, [initial; 4]);
     viewer.clear_chart();
     assert!(sample(&mut viewer).1 < initial.1);
+}
+
+#[tokio::test]
+#[ignore = "Requires a wgpu adapter (hardware or software)"]
+async fn repeated_inspect_back_keeps_live_gpu_handles_stable() {
+    use crate::inspection::Event as Reply;
+    use iced::futures::StreamExt;
+    use iced_runtime::{Action, task::into_stream};
+
+    let (instance, mut renderer) = tracked_renderer().await;
+    let mut viewer = selected_point().await;
+    let task = viewer.update(Message::Apply);
+    deliver(&mut viewer, task).await;
+    viewer.spectrum_open = true;
+    let mut cache = Cache::default();
+    let mut counts = Vec::new();
+    for _ in 0..5 {
+        let mut stream = into_stream(viewer.update(Message::Sample)).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (mut frame, mut timeline) = (false, false);
+            while !frame || !timeline {
+                let Some(Action::Output(message)) = stream.next().await else {
+                    panic!("inspection stopped")
+                };
+                match &message {
+                    Message::Inspection(_, Reply::Frame(_)) => frame = true,
+                    Message::Inspection(_, Reply::Timeline { result: Ok(_), .. }) => {
+                        timeline = true
+                    }
+                    Message::Inspection(_, Reply::Failed(reason)) => panic!("{reason}"),
+                    _ => {}
+                }
+                let _ = viewer.update(message);
+                let _ = viewer.update(Message::FirstFrame);
+            }
+        })
+        .await
+        .unwrap();
+        render(&mut viewer, &mut renderer, &mut cache);
+        let _ = viewer.update(Message::Back);
+        drop(stream);
+        assert!(viewer.preview.is_none() && viewer.chart.is_some());
+        render(&mut viewer, &mut renderer, &mut cache);
+        let hub = instance.generate_report().unwrap().hub;
+        counts.push((
+            hub.buffers.num_kept_from_user,
+            hub.textures.num_kept_from_user,
+            hub.render_pipelines.num_kept_from_user,
+        ));
+    }
+    // Retained renderer caches are fine; growth on each return is not.
+    assert_eq!(counts[1..], [counts[1]; 4], "after Back: {counts:?}");
 }
 
 #[tokio::test]

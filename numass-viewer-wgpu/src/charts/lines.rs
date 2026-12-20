@@ -3,10 +3,7 @@ use iced_plot::{
     default_tick_producer,
 };
 use numass_processing::{
-    debug_trace::{DebugTrace, TraceColor, TraceStyle},
-    histogram::PointHistogram,
-    palette::palette,
-    print_mode,
+    debug_trace::TraceColor, histogram::PointHistogram, palette::palette, print_mode,
     viewer::ViewerState,
 };
 
@@ -73,35 +70,6 @@ impl Chart {
             Default::default(),
             72.0,
         )
-    }
-
-    /// Raw waveforms without event overlays or logs.
-    pub fn curves(trace: DebugTrace) -> Result<Self, String> {
-        let mut builder = lines("Time (ns)", "Amplitude (ADC)");
-        let mut curves = trace
-            .curves
-            .into_iter()
-            .flatten()
-            .filter(|c| !c.points.is_empty())
-            .peekable();
-        if curves.peek().is_none() {
-            return Err("No waveform samples in this frame".into());
-        }
-        for (index, curve) in curves.enumerate() {
-            let id = curve.channel.map(usize::from).unwrap_or(index);
-            let label = curve
-                .name
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| format!("ch #{}", id + 1));
-            let tint = curve.color.unwrap_or_else(|| palette().channels.color(id));
-            let style = match curve.style.unwrap_or(TraceStyle::Solid) {
-                TraceStyle::Solid => LineStyle::solid(),
-                TraceStyle::Dashed => LineStyle::dashed(6.0),
-                TraceStyle::Dotted => LineStyle::dotted(4.0),
-            };
-            builder = builder.add_series(line(curve.points, label, tint, style));
-        }
-        Self::build(builder, Default::default(), 72.0)
     }
 
     fn histogram(applied: &ViewerState) -> PlotWidgetBuilder {

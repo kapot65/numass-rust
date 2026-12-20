@@ -1,14 +1,40 @@
 //! Inspection protocol shared by both binaries. Native sends these types
 //! directly; the browser serializes them between the GUI and its worker.
 use numass_processing::{histogram::PointHistogram, viewer::ViewerState};
-use numass_viewer_core::inspection::{FrameView, Inspection, Selection};
+use numass_viewer_core::inspection::{
+    FramePreview, FrameView, Inspection, Selection,
+    timeline::{Thumbnail, Timeline, TimelineQuery},
+};
 use std::ops::Range;
 
 #[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub(super) enum Command {
+    Locate(u64),
+    Timeline {
+        revision: u64,
+        query: TimelineQuery,
+    },
+    Thumbnail {
+        revision: u64,
+        index: usize,
+    },
     Frame(usize),
+    Preview {
+        revision: u64,
+        index: usize,
+        draft: Box<ViewerState>,
+        run_luau: bool,
+    },
     Process(Box<ViewerState>),
     Select(Option<Range<f32>>),
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
+pub struct Processed {
+    pub histogram: PointHistogram,
+    // Sent once per applied point, not on every spectrum selection.
+    pub empty_frames: Vec<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -22,9 +48,23 @@ pub enum Event {
     Decode,
     Prepare,
     Ready(usize),
-    Processed(Result<Box<PointHistogram>, String>),
+    Located(Option<usize>),
+    Timeline {
+        revision: u64,
+        result: Result<Box<Timeline>, String>,
+    },
+    Thumbnail {
+        revision: u64,
+        index: usize,
+        result: Result<Thumbnail, String>,
+    },
+    Processed(Result<Box<Processed>, String>),
     Selected(Selection),
     Frame(Box<FrameView>),
+    Preview {
+        revision: u64,
+        result: Result<Box<FramePreview>, String>,
+    },
     Failed(String),
 }
 
@@ -35,9 +75,35 @@ impl Command {
     )]
     pub(super) fn execute(self, point: &mut Inspection) -> Result<Event, String> {
         Ok(match self {
+            Self::Locate(origin) => Event::Located(point.locate(origin)),
+            Self::Timeline { revision, query } => Event::Timeline {
+                revision,
+                result: point.timeline(&query).map(Box::new),
+            },
+            Self::Thumbnail { revision, index } => Event::Thumbnail {
+                revision,
+                index,
+                result: point.thumbnail(index),
+            },
             Self::Frame(index) => Event::Frame(Box::new(point.frame(index)?)),
+            Self::Preview {
+                revision,
+                index,
+                draft,
+                run_luau,
+            } => Event::Preview {
+                revision,
+                result: point.preview(index, &draft, run_luau).map(Box::new),
+            },
             // A pipeline error is a reply, not a reason to drop the raw point.
-            Self::Process(settings) => Event::Processed(point.process(&settings).map(Box::new)),
+            Self::Process(settings) => {
+                Event::Processed(point.process(&settings).map(|histogram| {
+                    Box::new(Processed {
+                        histogram,
+                        empty_frames: point.empty_frames(),
+                    })
+                }))
+            }
             Self::Select(band) => Event::Selected(point.select(band)),
         })
     }

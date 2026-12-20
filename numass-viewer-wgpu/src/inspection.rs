@@ -1,5 +1,5 @@
 //! One executor and one event stream per open point. Dropping the session
-//! stops its worker; the GUI schedules each command after the previous reply.
+//! stops its worker. Navigation, projection and hover each have one slot.
 use crate::source::Source;
 use iced::{Task, futures::channel::mpsc};
 use numass_processing::{preprocess::TimestampParams, viewer::ViewerState};
@@ -46,8 +46,39 @@ impl Session {
         ))
     }
 
+    pub fn locate(&self, origin: u64) -> Result<(), String> {
+        self.worker.send(Command::Locate(origin))
+    }
+
+    pub fn thumbnail(&self, revision: u64, index: usize) -> Result<(), String> {
+        self.worker.send(Command::Thumbnail { revision, index })
+    }
+
+    pub fn timeline(
+        &self,
+        revision: u64,
+        query: numass_viewer_core::inspection::timeline::TimelineQuery,
+    ) -> Result<(), String> {
+        self.worker.send(Command::Timeline { revision, query })
+    }
+
     pub fn request(&self, index: usize) -> Result<(), String> {
         self.worker.send(Command::Frame(index))
+    }
+
+    pub fn preview(
+        &self,
+        revision: u64,
+        index: usize,
+        draft: &ViewerState,
+        run_luau: bool,
+    ) -> Result<(), String> {
+        self.worker.send(Command::Preview {
+            revision,
+            index,
+            draft: Box::new(draft.clone()),
+            run_luau,
+        })
     }
 
     pub fn process(&self, settings: &ViewerState) -> Result<(), String> {
