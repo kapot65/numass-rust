@@ -15,11 +15,15 @@ use numass_processing::viewer::ViewerState;
 use numass_processing::{debug_trace::TraceColor, query::PointHistogramResult};
 
 mod band;
+mod camera;
 mod lines;
 mod scatter;
+mod waveform;
 
 #[cfg(test)]
 mod tests;
+
+pub use camera::Camera;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -48,6 +52,7 @@ pub struct Chart {
     pub batch_lines: BTreeMap<usize, BatchLine>,
     peak: f32,
     plot: PlotWidget,
+    annotations: waveform::Annotations,
     x: AxisLink,
     band: Option<Range<f32>>,
     paths: Paths,
@@ -55,7 +60,7 @@ pub struct Chart {
     picked: Option<PointId>,
 }
 
-fn color(c: TraceColor) -> Color {
+pub(crate) fn color(c: TraceColor) -> Color {
     Color::from_linear_rgba(c.r, c.g, c.b, 1.0)
 }
 
@@ -81,6 +86,7 @@ impl Chart {
             batch_lines: BTreeMap::new(),
             peak: 1.0,
             plot,
+            annotations: Default::default(),
             x,
             band: None,
             paths,
@@ -121,8 +127,12 @@ impl Chart {
         });
     }
 
+    pub fn reserve_navigation_keys(&mut self) {
+        self.plot.get_controls_mut().unbind_arrow_pan();
+    }
+
     pub fn view(&self) -> Element<'_, PlotUiMessage> {
-        self.plot.view()
+        self.annotations.view(self)
     }
 
     pub fn set_band(&mut self, band: Option<Range<f32>>) {

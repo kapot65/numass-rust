@@ -12,7 +12,12 @@ use numass_processing::{
 
 use super::{BatchLine, Chart, color};
 
-fn line(points: Vec<[f64; 2]>, label: String, tint: TraceColor, style: LineStyle) -> Series {
+pub(super) fn line(
+    points: Vec<[f64; 2]>,
+    label: String,
+    tint: TraceColor,
+    style: LineStyle,
+) -> Series {
     let series = if points.len() == 1 {
         Series::circles(points, print_mode::radius(3.0))
     } else {
@@ -31,7 +36,7 @@ fn steps(hist: &PointHistogram, counts: &[f32]) -> Vec<[f64; 2]> {
     positions
 }
 
-fn lines(x: &str, y: &str) -> PlotWidgetBuilder {
+pub(super) fn lines(x: &str, y: &str) -> PlotWidgetBuilder {
     PlotWidgetBuilder::new()
         .with_x_label(x)
         .with_y_label(y)

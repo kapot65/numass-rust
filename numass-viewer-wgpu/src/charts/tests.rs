@@ -1,6 +1,9 @@
 use super::*;
+use iced::{Event, Rectangle, Size, mouse, widget::shader::Program};
 use iced_plot::Series;
-use numass_processing::debug_trace::{DebugTrace, trace_raw_frame};
+use numass_processing::debug_trace::{
+    DebugTrace, TraceCurve, TraceHLine, TraceMarkers, TraceVLine, trace_raw_frame,
+};
 use numass_processing::{
     histogram::PointHistogram,
     preprocess::StaticPointParams,
@@ -39,6 +42,8 @@ fn histogram_band_is_explicit_and_independent_of_the_viewport() {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod band;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) mod view;
 
 #[test]
 fn empty_inputs_do_not_build_empty_series() {
@@ -52,7 +57,9 @@ fn empty_inputs_do_not_build_empty_series() {
         assert!(Chart::scatter(mode, &skipped, &state).is_err());
     }
     assert_eq!(
-        Chart::curves(DebugTrace::default()).err().as_deref(),
+        Chart::waveform(DebugTrace::default(), vec![], vec![], false, None)
+            .err()
+            .as_deref(),
         Some("No waveform samples in this frame")
     );
     assert!(Chart::stress(0).is_err());
@@ -79,12 +86,221 @@ fn stress_construction() {
 }
 
 #[test]
+fn waveform_fits_reference_lines_without_samples_but_rejects_logs_alone() {
+    let mut trace = DebugTrace::default();
+    trace.log("No pulse", None);
+    assert!(Chart::waveform(trace.clone(), vec![], vec![], false, None).is_err());
+    trace.hline(TraceHLine::new(-120.).named("threshold"));
+    assert!(Chart::waveform(trace.clone(), vec![], vec![], false, None).is_ok());
+    trace.vline(TraceVLine::new(1200.).named("reset"));
+    trace.vline(TraceVLine::new(1800.).named("reset"));
+    let chart = Chart::waveform(trace, vec![], vec![], false, None).unwrap();
+    let bounds = Rectangle::with_size(Size::new(800., 500.));
+    let _ = Program::update(
+        &chart.plot,
+        &mut Default::default(),
+        &Event::Mouse(mouse::Event::CursorMoved {
+            position: bounds.center(),
+        }),
+        bounds,
+        mouse::Cursor::Available(bounds.center()),
+    );
+    let range = chart.x_range().unwrap();
+    assert!(range.contains(&1200.) && range.contains(&1800.));
+}
+
+#[test]
+fn waveform_accepts_post_or_links_alone_and_skips_empty_groups() {
+    for kev in [false, true] {
+        let build = |post, links| Chart::waveform(DebugTrace::default(), post, links, kev, None);
+        assert!(
+            build(
+                vec![TraceMarkers::new(vec![])],
+                vec![TraceCurve::new(vec![])]
+            )
+            .is_err()
+        );
+        let event = TraceMarkers::new(vec![[30., 1.5]]).filled(false);
+        let mut chart = build(vec![event], vec![]).unwrap();
+        for canvas in [true, false] {
+            chart.set_canvas(canvas);
+            let _: Element<'_, PlotUiMessage> = chart.view();
+        }
+        let link = TraceCurve::new(vec![[10., 1.5], [20., 0.25]]);
+        assert!(build(vec![], vec![link]).is_ok());
+    }
+}
+
+#[test]
+fn waveform_adc_keeps_merge_coordinates_and_highlights_every_matching_final_event() {
+    let trace = serde_json::from_str::<DebugTrace>(
+        r#"{
+        "markers": [{"shape":"diamond","filled":false,"channel":1,"points":[[40,5]]}]
+    }"#,
+    )
+    .unwrap();
+    let extraction = Chart::waveform(trace.clone(), vec![], vec![], false, None).unwrap();
+    let events = vec![[10., 4.], [20., 5.], [30., 6.]];
+    let merge = vec![[10., 4.], [12., -3.]];
+    let make = |band| {
+        Chart::waveform(
+            trace.clone(),
+            vec![TraceMarkers::new(events.clone()).channel(3)],
+            vec![TraceCurve::new(merge.clone()).channel(2)],
+            false,
+            band,
+        )
+        .unwrap()
+    };
+    let positions = |chart: &Chart| {
+        chart
+            .plot
+            .series_ids()
+            .into_iter()
+            .map(|series_id| {
+                (0..)
+                    .map_while(|point_index| {
+                        chart.plot.point_position(PointId {
+                            series_id,
+                            point_index,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(positions(&extraction), [vec![[40., 5.]]]);
+    let plain = positions(&make(None));
+    assert!(plain.contains(&merge));
+    assert!(plain.contains(&events));
+    let selected = positions(&make(Some(4.0..6.0)));
+    assert_eq!(selected.len(), plain.len() + 1);
+    assert!(selected.contains(&events[..2].to_vec()));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn waveform_strip(canvas: bool, backend: &str) {
+    use iced::{
+        Point,
+        mouse::{Button::Right, Cursor, Event::*},
+    };
+    use numass_processing::debug_trace::{TraceMarker, TraceStyle};
+    use view::View;
+
+    let mut trace = DebugTrace::default();
+    trace.curve(TraceCurve::new(vec![[0., -90.], [100., -10.]]).style(TraceStyle::Dashed));
+    trace.hline(
+        TraceHLine::new(-50.)
+            .named("pulse threshold")
+            .color(TraceColor::new(1., 0., 0.)),
+    );
+    trace.markers(
+        TraceMarkers::new(vec![[50., -30.]])
+            .shape(TraceMarker::Diamond)
+            .filled(false)
+            .color(TraceColor::new(0., 0., 1.)),
+    );
+    let post = TraceMarkers::new(vec![[40., 5.25]]).color(TraceColor::new(0., 1., 0.));
+    let merge = TraceCurve::new(vec![[40., 5.25], [60., 1.]])
+        .style(TraceStyle::Dotted)
+        .color(TraceColor::new(1., 0., 1.));
+    let mut chart = Chart::waveform(trace, vec![post], vec![merge], true, Some(5.0..6.0)).unwrap();
+    chart.set_canvas(canvas);
+    let y = AxisLink::new();
+    let axis = y.clone();
+    chart
+        .plot
+        .set_y_tick_producer(Arc::new(move |min, max, height| {
+            axis.set((min + max) / 2., (max - min) / 2.);
+            default_tick_producer(min, max, height)
+        }));
+    let mut view = View::new(backend).await;
+    view.redraw(&mut chart);
+    let (center, half, _) = y.get();
+    assert!(
+        center + half < 0. && center - half <= -90.,
+        "keV changed ADC limits: {center} ± {half}"
+    );
+    let before = view.render(&mut chart, Cursor::Unavailable);
+    // The guide name should appear along the line, not just at its two endpoints.
+    let red = |image: &[u8]| {
+        image
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &[r, g, b, _])| (r > 155 && g < 65 && b < 65).then_some(i / 800))
+            .collect::<Vec<_>>()
+    };
+    let line = red(&before);
+    let position = Point::new(220., line[line.len() / 2] as f32);
+    view.mouse(&mut chart, CursorMoved { position }, position);
+    let hover = view.render(&mut chart, Cursor::Available(position));
+    assert!(red(&hover).len() > line.len() + 30, "missing guide tooltip");
+    view.mouse(&mut chart, ButtonPressed(Right), Point::new(300., 100.));
+    view.mouse(&mut chart, ButtonReleased(Right), Point::new(660., 420.));
+    let after = view.render(&mut chart, Cursor::Unavailable);
+    let strip = |image: &[u8]| {
+        let mut label = Vec::new();
+        let mut marker = Vec::new();
+        let mut link = Vec::new();
+        for (i, &[r, g, b, _]) in image.as_chunks::<4>().0.iter().enumerate() {
+            let x = i % 800;
+            let y = i / 800;
+            if g > 140 && r < 80 && b < 80 {
+                assert!(y < 110);
+                if y < 32 {
+                    label.push(x);
+                } else {
+                    marker.push(x);
+                }
+            }
+            if r > 140 && b > 140 && g < 80 {
+                assert!(y < 110);
+                link.push(x);
+            }
+        }
+        assert!(
+            !label.is_empty() && !marker.is_empty() && !link.is_empty(),
+            "missing keV label, event or link"
+        );
+        let mean = |xs: &[usize]| xs.iter().sum::<usize>() / xs.len();
+        assert!(mean(&label).abs_diff(mean(&marker)) < 12);
+        (mean(&marker), mean(&link))
+    };
+    let (x, link) = strip(&before);
+    let (zoom_x, zoom_link) = strip(&after);
+    assert!(zoom_x + 80 < x && zoom_link - zoom_x > link - x);
+    assert!(
+        before
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|&[r, g, b, _]| b > 150 && r < 70 && g < 70),
+        "missing extraction diamond"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn waveform_canvas_strip_tracks_zoom() {
+    waveform_strip(true, "tiny-skia").await;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+#[ignore = "Requires a wgpu adapter (hardware or software)"]
+async fn waveform_shader_strip_tracks_zoom() {
+    waveform_strip(false, "wgpu").await;
+}
+
+#[test]
 fn raw_trace_uses_original_nanosecond_coordinates() {
     let mut trace = DebugTrace::default();
     let waveform = [12_i16, -20, 32];
     trace_raw_frame(&BTreeMap::from([(3, waveform.as_slice())]), &mut trace);
     let original = trace.curves.as_ref().unwrap()[0].points[1];
-    let chart = Chart::curves(trace).unwrap();
+    let chart = Chart::waveform(trace, vec![], vec![], false, None).unwrap();
     let id = PointId {
         series_id: chart.plot.series_ids()[0],
         point_index: 1,
@@ -132,10 +348,24 @@ fn histogram_steps_follow_bin_edges_and_merge_only_within_each_file() {
     }
 }
 
+fn shader_mouse(bounds: Rectangle) -> impl FnMut(&mut Chart, mouse::Event) {
+    let mut state = Default::default();
+    move |chart, event| {
+        let action = Program::update(
+            &chart.plot,
+            &mut state,
+            &Event::Mouse(event),
+            bounds,
+            mouse::Cursor::Available(bounds.center()),
+        );
+        if let Some(msg) = action.and_then(|action| action.into_inner().0) {
+            chart.update(msg);
+        }
+    }
+}
+
 #[test]
 fn widget_events_publish_initial_range_pick_and_pan() {
-    use iced::{Event, Rectangle, Size, mouse, widget::shader::Program};
-
     let points = BTreeMap::from([
         ("a/skipped".into(), point(0.0, 0, 0.0)),
         ("b/actual".into(), point(15_000.0, 0, 1.0)),
@@ -143,19 +373,7 @@ fn widget_events_publish_initial_range_pick_and_pan() {
     let mut chart = Chart::scatter(Mode::Ppv, &points, &ViewerState::default()).unwrap();
     let bounds = Rectangle::with_size(Size::new(800.0, 500.0));
     let position = bounds.center();
-    let mut state = Default::default();
-    let mut send = |chart: &mut Chart, event| {
-        let action = Program::update(
-            &chart.plot,
-            &mut state,
-            &Event::Mouse(event),
-            bounds,
-            mouse::Cursor::Available(position),
-        );
-        if let Some(msg) = action.and_then(|action| action.into_inner().0) {
-            chart.update(msg);
-        }
-    };
+    let mut send = shader_mouse(bounds);
     assert_eq!(chart.x_range(), None);
     send(&mut chart, mouse::Event::CursorMoved { position });
     let range = chart.x_range().unwrap();
@@ -215,7 +433,6 @@ fn ppt_orders_real_paths_and_preserves_milliseconds_at_large_epochs() {
 
 #[test]
 fn reload_preserves_panned_time_axis_and_remaps_the_picked_file() {
-    use iced::{Event, Rectangle, Size, mouse, widget::shader::Program};
     let mut points = Points::from([
         ("early".into(), point(10.0, 1000, 1.0)),
         ("picked".into(), point(20.0, 3000, 1.0)),
@@ -223,20 +440,7 @@ fn reload_preserves_panned_time_axis_and_remaps_the_picked_file() {
     ]);
     let mut chart = Chart::scatter(Mode::Ppt, &points, &ViewerState::default()).unwrap();
     let bounds = Rectangle::with_size(Size::new(800.0, 500.0));
-    let mut state = Default::default();
-    let mut send = |chart: &mut Chart, event| {
-        if let Some(msg) = Program::update(
-            &chart.plot,
-            &mut state,
-            &Event::Mouse(event),
-            bounds,
-            mouse::Cursor::Available(bounds.center()),
-        )
-        .and_then(|action| action.into_inner().0)
-        {
-            chart.update(msg);
-        }
-    };
+    let mut send = shader_mouse(bounds);
     let motion = mouse::Event::CursorMoved {
         position: bounds.center(),
     };

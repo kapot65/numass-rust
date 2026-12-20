@@ -1,22 +1,18 @@
 use std::ops::Range;
 
 use iced::{
-    Color, Event, Font, Pixels, Point, Renderer, Size, Theme,
+    Event, Point,
     mouse::{self, Button::*, Cursor, Event::*},
-    window,
-};
-use iced_runtime::{
-    UserInterface,
-    core::{clipboard, renderer::Headless},
-    user_interface::Cache,
 };
 
-use super::{BandMessage, Chart, ViewerState, point};
+use super::{
+    BandMessage, Chart, ViewerState, point,
+    view::{View, redraw_event},
+};
 
 struct Histogram {
     chart: Chart,
-    renderer: Renderer,
-    cache: Cache,
+    view: View,
 }
 
 impl Histogram {
@@ -24,13 +20,9 @@ impl Histogram {
         let mut chart =
             Chart::channels(&point(1., 0, 1.).histogram, &ViewerState::default()).unwrap();
         chart.set_canvas(canvas);
-        let renderer = Renderer::new(Font::DEFAULT, Pixels(16.), Some(backend))
-            .await
-            .unwrap();
         let mut hist = Self {
             chart,
-            renderer,
-            cache: Cache::default(),
+            view: View::new(backend).await,
         };
         // Let iced_plot publish its first camera and layout before the overlay is built.
         hist.redraw();
@@ -38,21 +30,9 @@ impl Histogram {
     }
 
     fn send(&mut self, event: Event, cursor: Cursor) -> Vec<Range<f32>> {
-        let mut ui = UserInterface::build(
-            self.chart.band_view(),
-            Size::new(800., 500.),
-            std::mem::take(&mut self.cache),
-            &mut self.renderer,
-        );
-        let mut messages = Vec::new();
-        let _ = ui.update(
-            &[event],
-            cursor,
-            &mut self.renderer,
-            &mut clipboard::Null,
-            &mut messages,
-        );
-        self.cache = ui.into_cache();
+        let messages = self
+            .view
+            .frame(self.chart.band_view(), Some(event), cursor, false);
         let mut selections = Vec::new();
         for message in messages {
             match message {
@@ -68,30 +48,14 @@ impl Histogram {
     }
 
     fn redraw(&mut self) {
-        let event = window::Event::RedrawRequested(iced::time::Instant::now());
-        assert!(
-            self.send(Event::Window(event), Cursor::Unavailable)
-                .is_empty()
-        );
+        assert!(self.send(redraw_event(), Cursor::Unavailable).is_empty());
     }
 
     fn render(&mut self) -> Vec<u8> {
         self.redraw();
-        let mut ui = UserInterface::build(
-            self.chart.band_view(),
-            Size::new(800., 500.),
-            std::mem::take(&mut self.cache),
-            &mut self.renderer,
-        );
-        ui.draw(
-            &mut self.renderer,
-            &Theme::Dark,
-            &Default::default(),
-            Cursor::Unavailable,
-        );
-        self.cache = ui.into_cache();
-        self.renderer
-            .screenshot(Size::new(800, 500), 1., Color::BLACK)
+        self.view
+            .frame(self.chart.band_view(), None, Cursor::Unavailable, true);
+        self.view.screenshot()
     }
 }
 
