@@ -253,6 +253,7 @@ mod tests {
         assert_eq!(actual.point.hv, expected.point.hv);
         let remote = source.clone();
         let remote_path = path.to_owned();
+        let inspection_settings = settings.clone();
         tokio::task::spawn_blocking(move || {
             let open = |source: Source, path| {
                 let reader = source.reader(path).unwrap();
@@ -262,13 +263,23 @@ mod tests {
                 numass_viewer_core::inspection::Inspection::open(meta, point, Default::default())
                     .unwrap()
             };
-            let disk = open(Source::default(), local);
-            let dav = open(remote, remote_path);
-            for i in 0..disk.frame(0).unwrap().count {
+            let mut disk = open(Source::default(), local);
+            let mut dav = open(remote, remote_path);
+            disk.process(&inspection_settings).unwrap();
+            dav.process(&inspection_settings).unwrap();
+            assert_eq!(dav.count(), disk.count());
+            assert_eq!(dav.empty_frames(), disk.empty_frames());
+            assert_eq!(dav.select(Some(0.0..10.0)), disk.select(Some(0.0..10.0)));
+            for i in 0..disk.count() {
                 let expected = disk.frame(i).unwrap();
                 let actual = dav.frame(i).unwrap();
                 assert_eq!(actual.time_ns, expected.time_ns);
                 assert_eq!(actual.trace, expected.trace);
+                let expected = expected.details.unwrap();
+                let actual = actual.details.unwrap();
+                assert_eq!(actual.processed, expected.processed);
+                assert_eq!(actual.final_events, expected.final_events);
+                assert_eq!(actual.diagnostics, expected.diagnostics);
             }
         })
         .await

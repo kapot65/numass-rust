@@ -1,14 +1,18 @@
 //! Raw frame access and optional event extraction for one prepared point.
+mod details;
+mod preview;
+
 use std::ops::Range;
 
 use numass_processing::{
-    debug_trace::{DebugTrace, trace_raw_frame},
+    debug_trace::{DebugTrace, TraceCurve, TraceMarkers, trace_raw_frame},
     histogram::PointHistogram,
     numass::{NumassMeta, protos::rsb_event},
     postprocess::post_process,
-    prepare::prepare_point,
+    prepare::prepare_point_with_origins,
     preprocess::{
-        Baseline, PreprocessStep, StaticPointParams, TimestampParams, apply_waveforms_borrowed,
+        Baseline, PreprocessStep, ProcessedPoint, StaticPointParams, TimestampParams,
+        apply_waveforms_borrowed,
     },
     process::{detect_frame, extract_processed},
     types::{FrameEvent, NumassEvents, NumassFrameFast, NumassWaveformsFast},
@@ -24,9 +28,32 @@ const BATCH_BYTES: usize = 16 << 20;
 pub struct FrameView {
     /// Zero-based position in chronological order.
     pub index: usize,
+    /// Zero-based input ordinal of the first retained member in channel/block/frame order.
+    pub origin: u64,
     pub count: usize,
     pub time_ns: u64,
     pub trace: DebugTrace,
+    pub details: Option<FrameDetails>,
+}
+
+/// A draft waveform, or just the raw frame when exact processing is unavailable.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FramePreview {
+    pub frame: FrameView,
+    /// Present only for raw-only previews (`frame.details == None`), without a UI prefix.
+    pub requires_apply: Option<String>,
+}
+
+/// Waveform and diagnostics for one frame. Times are frame-relative ns.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FrameDetails {
+    pub processed: Vec<TraceCurve>,
+    /// Script and extraction geometry in ADC, with the combined frame log.
+    pub diagnostics: DebugTrace,
+    pub final_events: Vec<TraceMarkers>,
+    pub links: Vec<TraceCurve>,
+    /// Only final events and merge links use keV when enabled.
+    pub kev: bool,
 }
 
 /// Matches in chronological order, with each physical frame listed only once.
@@ -37,9 +64,32 @@ pub struct Selection {
 }
 
 struct RawChannel {
+    origin: u64,
     time_ns: u64,
     id: u8,
     data: Vec<u8>,
+}
+
+struct Hit {
+    frame: u32,
+    position: u64,
+    channel: u8,
+    amplitude: f32,
+    // Marker labels use the record index, including resets and overflows.
+    ordinal: u32,
+}
+
+impl Hit {
+    fn matches(&self, band: Option<&Range<f32>>) -> bool {
+        band.is_none_or(|range| range.contains(&self.amplitude))
+    }
+}
+
+struct Applied {
+    settings: ViewerState,
+    hits: Vec<Hit>,
+    // Only point-wide pipelines need the applied samples after extraction.
+    point: Option<ProcessedPoint>,
 }
 
 /// Owns the original sample buffers. Offsets index runs of equal timestamps
@@ -47,8 +97,9 @@ struct RawChannel {
 pub struct Inspection {
     channels: Vec<RawChannel>,
     starts: Vec<usize>,
+    timestamps: TimestampParams,
     params: Result<StaticPointParams, String>,
-    hits: Vec<(u32, f32)>,
+    applied: Option<Applied>,
 }
 
 impl Inspection {
@@ -57,11 +108,15 @@ impl Inspection {
         point: rsb_event::Point,
         timestamps: TimestampParams,
     ) -> Result<Self, String> {
-        let prepared = prepare_point(Some(&meta), point, timestamps).map_err(|e| e.to_string())?;
+        let mut origins = Vec::new();
+        let prepared = prepare_point_with_origins(Some(&meta), point, timestamps, |origin| {
+            origins.push(origin)
+        })
+        .map_err(|e| e.to_string())?;
         // Metadata needs the original block layout. Its failure must not block raw access.
         let params = StaticPointParams::from_prepared_point(Some(meta), &prepared.point)
             .map_err(|e| e.to_string());
-        let mut channels = Vec::new();
+        let mut channels = Vec::with_capacity(origins.len());
         for channel in prepared.point.channels {
             // trace_raw_frame uses a one-based u8 channel label.
             if channel.id >= u64::from(u8::MAX) {
@@ -70,6 +125,7 @@ impl Inspection {
             for block in channel.blocks {
                 for frame in block.frames {
                     channels.push(RawChannel {
+                        origin: origins[channels.len()],
                         time_ns: frame.time,
                         id: channel.id as u8,
                         data: frame.data,
@@ -77,10 +133,12 @@ impl Inspection {
                 }
             }
         }
+        drop(origins);
         if channels.is_empty() {
             return Err("point has no frames after timestamp preparation".into());
         }
-        channels.sort_unstable_by_key(|channel| channel.time_ns);
+        // Keep the first input member as the deterministic representative of a trigger.
+        channels.sort_unstable_by_key(|channel| (channel.time_ns, channel.origin));
         let mut starts = vec![0];
         for i in 1..channels.len() {
             if channels[i].time_ns != channels[i - 1].time_ns {
@@ -90,8 +148,9 @@ impl Inspection {
         Ok(Self {
             channels,
             starts,
+            timestamps,
             params,
-            hits: Vec::new(),
+            applied: None,
         })
     }
 
@@ -100,45 +159,84 @@ impl Inspection {
         self.starts.len()
     }
 
+    /// Find the physical frame containing any retained member after reopening the same source.
+    /// Dropped or unknown ordinals return `None`.
+    pub fn locate(&self, origin: u64) -> Option<usize> {
+        // Only needed once per reload, so scan instead of keeping a reverse index.
+        let member = self.channels.iter().position(|c| c.origin == origin)?;
+        Some(self.starts.partition_point(|&start| start <= member) - 1)
+    }
+
     /// Run the batch pipeline on the timestamps already prepared by `open`.
     pub fn process(&mut self, settings: &ViewerState) -> Result<PointHistogram, String> {
-        self.hits = Vec::new();
+        self.applied = None;
+        let count = u32::try_from(self.count()).map_err(|_| "too many frames for selection")?;
         let params = self.params.clone()?;
-        let events = self.extract(settings, &params)?;
+        let (events, point) = self.extract(settings, &params)?;
         let (events, _) =
             post_process((events, params), &settings.post_process).map_err(|e| e.to_string())?;
         let mut histogram = PointHistogram::from(settings.histogram.clone());
         let mut hits = Vec::new();
         // Both sequences are chronological, but DropBadBlocks can remove entire frames.
-        let mut physical = 0..self.count();
+        let mut physical = 0..count;
         for (time, records) in events {
             let index = physical
-                .find(|&i| self.channels[self.starts[i]].time_ns == time)
+                .find(|&i| self.channels[self.starts[i as usize]].time_ns == time)
                 .ok_or_else(|| format!("no physical frame at {time} ns"))?;
-            let index = u32::try_from(index).map_err(|_| "too many frames for selection")?;
-            for (_, event) in records {
+            for (ordinal, (position, event)) in records.into_iter().enumerate() {
                 if let FrameEvent::Event {
                     channel, amplitude, ..
                 } = event
                 {
                     histogram.add(channel, amplitude);
-                    hits.push((index, amplitude));
+                    hits.push(Hit {
+                        frame: index,
+                        position,
+                        channel,
+                        amplitude,
+                        ordinal: u32::try_from(ordinal).map_err(|_| "too many records in frame")?,
+                    });
                 }
             }
         }
-        self.hits = hits;
+        self.applied = Some(Applied {
+            settings: settings.clone(),
+            hits,
+            point,
+        });
         Ok(histogram)
+    }
+
+    /// Physical frames without a final event on any channel, independent of the band.
+    pub fn empty_frames(&self) -> Vec<u32> {
+        let Some(applied) = &self.applied else {
+            return Vec::new();
+        };
+        // Hits are chronological. Emit the gaps once, even for multi-hit frames.
+        let mut empty = Vec::new();
+        let mut next = 0;
+        for hit in &applied.hits {
+            if hit.frame >= next {
+                empty.extend(next..hit.frame);
+                next = hit.frame + 1;
+            }
+        }
+        empty.extend(next..self.count() as u32);
+        empty
     }
 
     /// Match final events in `[min, max)`, or all events regardless of histogram limits.
     /// Empty before processing or after a failed run.
     pub fn select(&self, band: Option<Range<f32>>) -> Selection {
         let mut selection = Selection::default();
-        for &(index, amplitude) in &self.hits {
-            if band.as_ref().is_none_or(|range| range.contains(&amplitude)) {
+        let Some(applied) = &self.applied else {
+            return selection;
+        };
+        for hit in &applied.hits {
+            if hit.matches(band.as_ref()) {
                 selection.events += 1;
-                if selection.frames.last() != Some(&index) {
-                    selection.frames.push(index);
+                if selection.frames.last() != Some(&hit.frame) {
+                    selection.frames.push(hit.frame);
                 }
             }
         }
@@ -164,7 +262,7 @@ impl Inspection {
         &self,
         settings: &ViewerState,
         params: &StaticPointParams,
-    ) -> Result<NumassEvents, String> {
+    ) -> Result<(NumassEvents, Option<ProcessedPoint>), String> {
         if !settings.preprocess.steps.iter().all(frame_local) {
             #[cfg(target_arch = "wasm32")]
             check_wasm_budget(
@@ -172,17 +270,19 @@ impl Inspection {
                 self.channels.len(),
                 self.count(),
             )?;
-            return self.extract_frames(0..self.count(), settings, params);
+            let (events, point) = self.extract_frames(0..self.count(), settings, params)?;
+            return Ok((events, Some(point)));
         }
 
         let mut events = NumassEvents::new();
         let mut start = 0;
         while start < self.count() {
             let end = self.batch_end(start);
-            events.extend(self.extract_frames(start..end, settings, params)?);
+            let (batch, _) = self.extract_frames(start..end, settings, params)?;
+            events.extend(batch);
             start = end;
         }
-        Ok(events)
+        Ok((events, None))
     }
 
     fn extract_frames(
@@ -190,7 +290,7 @@ impl Inspection {
         frames: Range<usize>,
         settings: &ViewerState,
         params: &StaticPointParams,
-    ) -> Result<NumassEvents, String> {
+    ) -> Result<(NumassEvents, ProcessedPoint), String> {
         let raw = frames
             .map(|index| self.raw_frame(index))
             .collect::<Result<NumassWaveformsFast<'_>, _>>()?;
@@ -204,20 +304,34 @@ impl Inspection {
                 (found.reset.is_some() || !found.overflow.is_empty()).then_some((time, found))
             })
             .collect();
-        extract_processed(&processed, &detection, &settings.process).map_err(|e| e.to_string())
+        let events = extract_processed(&processed, &detection, &settings.process)
+            .map_err(|e| e.to_string())?;
+        Ok((events, processed))
     }
 
-    /// Trace only the requested frame. No processing steps or scripts run.
+    /// Trace only the requested frame, with details from the last successful run.
     pub fn frame(&self, index: usize) -> Result<FrameView, String> {
         let (time_ns, raw) = self.raw_frame(index)?;
+        let mut frame = self.raw_view(index, time_ns, &raw);
+        frame.details = self
+            .applied
+            .as_ref()
+            .zip(self.params.as_ref().ok())
+            .map(|(applied, params)| applied.details(index, time_ns, &raw, params));
+        Ok(frame)
+    }
+
+    fn raw_view(&self, index: usize, time_ns: u64, raw: &NumassFrameFast<'_>) -> FrameView {
         let mut trace = DebugTrace::default();
-        trace_raw_frame(&raw, &mut trace);
-        Ok(FrameView {
+        trace_raw_frame(raw, &mut trace);
+        FrameView {
             index,
+            origin: self.channels[self.starts[index]].origin,
             count: self.count(),
             time_ns,
             trace,
-        })
+            details: None,
+        }
     }
 
     fn frame_channels(&self, index: usize) -> &[RawChannel] {

@@ -1,8 +1,12 @@
+mod preview;
+
 use super::*;
 use numass_processing::numass::{
     Reply, ReplyStatus,
     protos::rsb_event::point::{Channel, channel::Block, channel::block::Frame},
 };
+#[cfg(not(target_arch = "wasm32"))]
+use numass_processing::prepare::prepare_point;
 
 fn meta() -> NumassMeta {
     NumassMeta::Reply(Reply::AcquirePoint {
@@ -54,6 +58,67 @@ fn indexes_physical_frames_across_blocks_without_events() {
     assert_eq!(inspection.frame(1).unwrap().trace, last.trace);
 }
 
+#[test]
+fn locates_original_frame_after_underflow_repair_reorders_it() {
+    let wrapped = 100_u64.wrapping_sub(10_000_000_000);
+    let point = rsb_event::Point {
+        channels: vec![channel(0, &[(0, 7), (wrapped, 7), (200, 7)])],
+        ..Default::default()
+    };
+    let raw = Inspection::open(meta(), point.clone(), TimestampParams::empty()).unwrap();
+    let selected = raw.frame(2).unwrap();
+    assert_eq!(selected.time_ns, wrapped);
+    assert_eq!(selected.origin, 1);
+
+    let repaired = Inspection::open(meta(), point, TimestampParams::default()).unwrap();
+    assert_eq!(repaired.locate(selected.origin), Some(1));
+    let restored = repaired.frame(1).unwrap();
+    assert_eq!(restored.time_ns, 100);
+    assert_eq!(raw.locate(restored.origin), Some(2));
+}
+
+#[test]
+fn repair_drops_origins_without_renumbering_survivors() {
+    // The 20 s segment anchors at 200 ns (a duplicate) and exceeds the 11 s bound at 32 s.
+    let records = [0, 200, 20_000_000_000, 30_000_000_000, 32_000_000_000, 100];
+    let point = rsb_event::Point {
+        channels: vec![channel(0, &records.map(|time| (time, 7)))],
+        ..Default::default()
+    };
+    let raw = Inspection::open(meta(), point.clone(), TimestampParams::empty()).unwrap();
+    let timestamps = TimestampParams {
+        repair: true,
+        drop_duplicates: true,
+    };
+    let repaired = Inspection::open(meta(), point, timestamps).unwrap();
+    assert_eq!(repaired.count(), 4);
+    assert_eq!(repaired.locate(raw.frame(3).unwrap().origin), None);
+    assert_eq!(repaired.locate(raw.frame(5).unwrap().origin), None);
+    assert_eq!(repaired.locate(raw.frame(4).unwrap().origin), Some(3));
+    assert_eq!(repaired.frame(1).unwrap().origin, 5);
+}
+
+#[test]
+fn locate_accepts_every_member_of_a_repaired_trigger() {
+    let wrapped = 100_u64.wrapping_sub(10_000_000_000);
+    let point = rsb_event::Point {
+        channels: vec![
+            channel(4, &[(0, 7), (100, 7)]),
+            channel(1, &[(wrapped, 7), (200, 7)]),
+        ],
+        ..Default::default()
+    };
+    let raw = Inspection::open(meta(), point.clone(), TimestampParams::empty()).unwrap();
+    let repaired = Inspection::open(meta(), point, TimestampParams::default()).unwrap();
+    assert_eq!((raw.count(), repaired.count()), (4, 3));
+    let grouped = repaired.frame(1).unwrap();
+    assert_eq!((grouped.time_ns, grouped.origin), (100, 1));
+    assert_eq!(repaired.locate(raw.frame(1).unwrap().origin), Some(1));
+    assert_eq!(repaired.locate(raw.frame(3).unwrap().origin), Some(1));
+    assert_eq!(repaired.locate(raw.frame(2).unwrap().origin), Some(2));
+    assert_eq!(repaired.locate(u64::MAX), None);
+}
+
 fn max_settings() -> ViewerState {
     use numass_processing::{
         preprocess::PreprocessParams,
@@ -68,6 +133,32 @@ fn max_settings() -> ViewerState {
         },
         ..Default::default()
     }
+}
+
+#[test]
+fn empty_frames_use_final_events_on_any_channel_before_band_filtering() {
+    use numass_processing::postprocess::PostProcessStep;
+
+    let point = rsb_event::Point {
+        channels: vec![
+            channel(0, &[(10, 1), (20, 1), (30, 10), (40, 2), (50, 11), (60, 1)]),
+            channel(1, &[(20, 110), (30, 20)]),
+        ],
+        ..Default::default()
+    };
+    let mut inspection = Inspection::open(meta(), point, TimestampParams::empty()).unwrap();
+    assert!(inspection.empty_frames().is_empty());
+    let mut settings = max_settings();
+    settings
+        .post_process
+        .steps
+        .push(PostProcessStep::SuppressBelowAmplitude { threshold: 5.0 });
+    inspection.process(&settings).unwrap();
+    assert_eq!(inspection.select(Some(10.0..20.0)).frames, [2, 4]);
+    assert_eq!(inspection.empty_frames(), [0, 3, 5]);
+    settings.post_process.steps.clear();
+    inspection.process(&settings).unwrap();
+    assert!(inspection.empty_frames().is_empty());
 }
 
 #[test]
@@ -139,6 +230,13 @@ fn merged_frames_on_both_sides_of_a_batch_boundary_match_whole_point() {
     let expected = utils::events_to_histogram(events, settings.histogram.clone());
     let actual = inspection.process(&settings).unwrap();
     assert_eq!(actual.channels, expected.channels);
+    assert!(inspection.applied.as_ref().unwrap().point.is_none());
+    for (index, amplitude) in [(BATCH_FRAMES - 1, 11.0), (BATCH_FRAMES, 21.0)] {
+        let details = inspection.frame(index).unwrap().details.unwrap();
+        assert_eq!(details.processed.len(), 1);
+        assert_eq!(details.processed[0].points, [[0.0, amplitude]]);
+        assert_eq!(details.final_events[0].points, [[0.0, amplitude]]);
+    }
     assert_eq!(
         inspection.select(None),
         Selection {
@@ -173,6 +271,162 @@ fn scripts_keep_one_closure_across_batch_boundaries() {
     });
     inspection.process(&settings).unwrap();
     assert_eq!(inspection.select(Some(1.0..2.0)).frames, [0]);
+    let tail = inspection.frame(BATCH_FRAMES).unwrap().details.unwrap();
+    assert_eq!(tail.processed[0].points, [[0.0, 0.0]]);
+    assert_eq!(tail.final_events[0].points, [[0.0, 0.0]]);
+}
+
+#[test]
+fn script_trace_is_frame_only_with_metadata_and_cannot_replace_applied_data() {
+    let point = rsb_event::Point {
+        channels: vec![channel(0, &[(100, 1), (200, 7)])],
+        ..Default::default()
+    };
+    let mut inspection = Inspection::open(meta(), point, TimestampParams::empty()).unwrap();
+    let mut settings = max_settings();
+    settings.preprocess.steps = vec![PreprocessStep::Invert {}, PreprocessStep::Script {
+        source: r#"
+            local seen = false
+            return function(frame, trace)
+                local c = frame[0]
+                c.delay = 9000
+                if trace then
+                    assert(not seen, 'replayed previous frames')
+                    assert(static_params.acquisition_time == 10 and static_params.bad_blocks[1] == 0)
+                    host.hline(trace, {y = c.samples[1], name = 'input'})
+                    for i = 1, 2 do host.log(trace, {message = 'input ' .. c.samples[1], timestamp = '42'}) end
+                    c.samples[1] = 999
+                    c.delay = 0
+                end
+                seen = true
+            end
+        "#.into(),
+    }];
+    inspection.process(&settings).unwrap();
+    settings.preprocess.steps.clear();
+    let details = inspection.frame(1).unwrap().details.unwrap();
+    assert_eq!(details.processed[0].points, [[72_000.0, -7.0]]);
+    assert_eq!(details.final_events[0].points, [[72_000.0, -7.0]]);
+    let trace = details.diagnostics;
+    assert_eq!(
+        trace.markers.as_ref().unwrap()[0].points,
+        [[72_000.0, -7.0]]
+    );
+    assert_eq!(trace.hlines.as_ref().expect("script geometry")[0].y, -7.0);
+    let log = trace.stdout.as_ref().unwrap();
+    assert_eq!(
+        log.iter().filter(|line| line.message == "input -7").count(),
+        2,
+        "preserve deliberate repetitions within a single script run"
+    );
+    assert_eq!(log[0].timestamp.as_deref(), Some("42"));
+    assert!(log.iter().any(|line| line.message.contains("Max")));
+    assert!(
+        log.iter()
+            .any(|line| line.message.contains("Final") && line.message.contains("-7 ADC"))
+    );
+    assert_eq!(
+        inspection.frame(1).unwrap().details.unwrap().diagnostics,
+        trace
+    );
+    assert_eq!(inspection.select(Some(-7.0..-6.0)).frames, [1]);
+}
+
+#[test]
+fn script_after_point_baseline_warns_instead_of_using_one_frame_statistics() {
+    let point = rsb_event::Point {
+        channels: vec![channel(0, &[(10, 10), (20, 10), (30, 20)])],
+        ..Default::default()
+    };
+    let mut inspection = Inspection::open(meta(), point, TimestampParams::empty()).unwrap();
+    let mut settings = max_settings();
+    settings.preprocess.steps = vec![
+        PreprocessStep::Script {
+            source: "return function(frame, trace) host.log(trace, {message = 'before'}) end"
+                .into(),
+        },
+        PreprocessStep::Baseline(Baseline::Point {
+            min: 0.0,
+            max: 30.0,
+            step: 1.0,
+        }),
+        PreprocessStep::Script {
+            source: r#"return function(frame, trace)
+                host.log(trace, {message = 'after'})
+                frame[0].samples[1] *= 2
+            end"#
+                .into(),
+        },
+    ];
+    inspection.process(&settings).unwrap();
+    let details = inspection.frame(2).unwrap().details.unwrap();
+    assert_eq!(details.processed[0].points, [[0.0, 19.0]]);
+    assert_eq!(details.final_events[0].points, [[0.0, 19.0]]);
+    let log = details.diagnostics.stdout.unwrap();
+    assert_eq!(log[0].message, "before");
+    assert!(!log.iter().any(|line| line.message == "after"));
+    assert!(
+        log.iter()
+            .any(|line| line.message.contains("Luau") && line.message.contains("Baseline::Point"))
+    );
+}
+
+#[test]
+fn single_frame_point_has_complete_baseline_context_for_luau() {
+    let point = rsb_event::Point {
+        channels: vec![channel(0, &[(10, 10)])],
+        ..Default::default()
+    };
+    let mut inspection = Inspection::open(meta(), point, TimestampParams::empty()).unwrap();
+    let mut settings = max_settings();
+    settings.preprocess.steps = vec![
+        PreprocessStep::Baseline(Baseline::Point {
+            min: 0.0,
+            max: 30.0,
+            step: 1.0,
+        }),
+        PreprocessStep::Script {
+            source:
+                "return function(frame, trace) host.log(trace, {message = frame[0].samples[1]}) end"
+                    .into(),
+        },
+    ];
+    inspection.process(&settings).unwrap();
+    let details = inspection.frame(0).unwrap().details.unwrap();
+    assert_eq!(details.diagnostics.stdout.unwrap()[0].message, "-0.5");
+}
+
+#[test]
+fn failed_script_diagnostics_do_not_discard_extraction_or_poison_next_frame() {
+    let point = rsb_event::Point {
+        channels: vec![channel(0, &[(10, 3), (20, 4)])],
+        ..Default::default()
+    };
+    let mut inspection = Inspection::open(meta(), point, TimestampParams::empty()).unwrap();
+    let mut settings = max_settings();
+    settings.preprocess.steps.push(PreprocessStep::Script {
+        source: r#"return function(frame, trace)
+            if trace and frame[0].samples[1] == 3 then error('diagnostic failure') end
+            host.log(trace, {message = 'ok'})
+        end"#
+            .into(),
+    });
+    inspection.process(&settings).unwrap();
+    let first = inspection.frame(0).unwrap().details.unwrap();
+    assert_eq!(first.processed[0].points, [[0.0, 3.0]]);
+    assert_eq!(first.final_events[0].points, [[0.0, 3.0]]);
+    assert_eq!(first.diagnostics.markers.unwrap()[0].points, [[0.0, 3.0]]);
+    assert!(
+        first
+            .diagnostics
+            .stdout
+            .unwrap()
+            .iter()
+            .any(|line| line.message.contains("diagnostic failure"))
+    );
+    let second = inspection.frame(1).unwrap().details.unwrap();
+    assert_eq!(second.diagnostics.stdout.unwrap()[0].message, "ok");
+    assert_eq!(inspection.select(None).events, 2);
 }
 
 #[test]
@@ -195,6 +449,9 @@ fn point_baseline_uses_the_same_peak_across_batch_boundaries() {
         }));
     inspection.process(&settings).unwrap();
     // The global peak is 10.5, not the tail's own 20.5.
+    let tail = inspection.frame(BATCH_FRAMES).unwrap().details.unwrap();
+    assert_eq!(tail.processed[0].points, [[0.0, 9.5]]);
+    assert_eq!(tail.final_events[0].points, [[0.0, 9.5]]);
     assert_eq!(
         inspection.select(Some(9.5..10.0)).frames,
         [BATCH_FRAMES as u32]
@@ -243,6 +500,66 @@ fn dropping_bad_blocks_preserves_physical_indices() {
 }
 
 #[test]
+fn merge_links_use_calibrated_events_and_respect_bad_blocks() {
+    use numass_processing::{
+        postprocess::{MergeChannelRule, PostProcessStep},
+        process::convert_to_kev,
+    };
+
+    let records: Vec<_> = std::iter::once((0, 10))
+        .chain((100..200).map(|bin| (bin * 10_000_000, 10)))
+        .collect();
+    let point = rsb_event::Point {
+        channels: vec![
+            channel(0, &records),
+            channel(1, &[(0, 20), (1_000_000_000, 20)]),
+        ],
+        ..Default::default()
+    };
+    let mut inspection = Inspection::open(meta(), point, TimestampParams::empty()).unwrap();
+    let mut settings = max_settings();
+    settings.process.convert_to_kev = true;
+    settings.post_process.steps = vec![
+        PostProcessStep::MergeEvents {
+            channel_rule: MergeChannelRule::AllChannels,
+        },
+        PostProcessStep::DropBadBlocks {},
+    ];
+    inspection.process(&settings).unwrap();
+    let kept = inspection.frame(1).unwrap().details.unwrap();
+    let absorbed = convert_to_kev(20.0, 1, &settings.process.algorithm).unwrap();
+    let total = convert_to_kev(10.0, 0, &settings.process.algorithm).unwrap() + absorbed;
+    assert_eq!(kept.diagnostics.markers.unwrap()[1].points, [[0.0, 20.0]]);
+    assert_eq!(kept.final_events.len(), 1);
+    assert_eq!(kept.final_events[0].points, [[0.0, total as f64]]);
+    assert_eq!(kept.links.len(), 1);
+    assert_eq!(kept.links[0].channel, Some(1));
+    assert_eq!(
+        kept.links[0].points,
+        [[0.0, total as f64], [0.0, absorbed as f64]]
+    );
+    assert!(
+        kept.diagnostics
+            .stdout
+            .unwrap()
+            .iter()
+            .any(|line| line.message.contains(&format!("{total} keV")))
+    );
+    let dropped = inspection.frame(0).unwrap().details.unwrap();
+    assert_eq!(dropped.diagnostics.markers.unwrap().len(), 2);
+    assert!(dropped.final_events.is_empty());
+    assert!(dropped.links.is_empty());
+    assert!(
+        dropped
+            .diagnostics
+            .stdout
+            .unwrap()
+            .iter()
+            .any(|line| line.message.contains("DropBadBlocks"))
+    );
+}
+
+#[test]
 fn failed_reprocessing_keeps_raw_but_not_stale_matches() {
     let point = rsb_event::Point {
         channels: vec![channel(7, &[(123, 5)])],
@@ -250,13 +567,22 @@ fn failed_reprocessing_keeps_raw_but_not_stale_matches() {
     };
     let mut inspection = Inspection::open(meta(), point, TimestampParams::empty()).unwrap();
     let raw = inspection.frame(0).unwrap();
+    assert!(raw.details.is_none());
     let mut settings = max_settings();
     inspection.process(&settings).unwrap();
     assert_eq!(inspection.select(None).events, 1);
+    let applied = inspection.frame(0).unwrap();
+    assert_eq!(applied.trace, raw.trace);
+    let details = applied.details.expect("successful processing");
+    assert!(!details.kev);
+    assert_eq!(details.final_events[0].channel, Some(7));
+    assert_eq!(details.final_events[0].points, [[0.0, 5.0]]);
     settings.process.convert_to_kev = true;
     let error = inspection.process(&settings).unwrap_err();
     assert!(error.contains("calibration"), "{error}");
-    assert_eq!(inspection.frame(0).unwrap().trace, raw.trace);
+    let failed = inspection.frame(0).unwrap();
+    assert_eq!(failed.trace, raw.trace);
+    assert!(failed.details.is_none());
     assert_eq!(inspection.select(None), Selection::default());
 }
 
@@ -351,6 +677,70 @@ fn spectrum_matches_calibrated_batch_on_real_point() {
             );
         }
         assert_eq!(inspection.frame(0).unwrap().trace, raw.trace);
+    }
+}
+
+#[test]
+fn real_frame_details_match_delayed_waveforms_adc_extraction_and_calibrated_hits() {
+    use numass_processing::{
+        debug_trace::{trace_postprocess_events, trace_processed_frame},
+        preprocess::{PreprocessParams, extract_waveforms},
+        process::{Algorithm, TRAPEZOID_DEFAULT, extract_events, extract_frame},
+    };
+
+    let (meta, point) = real_point();
+    let timestamps = TimestampParams::default();
+    let reference = prepare_point(Some(&meta), point.clone(), timestamps).unwrap();
+    let raw = extract_waveforms(&reference.point);
+    let mut inspection = Inspection::open(meta.clone(), point.clone(), timestamps).unwrap();
+    for (preprocess, algorithm) in [
+        (PreprocessParams::average(), Algorithm::Average {}),
+        (PreprocessParams::trapezoid(), TRAPEZOID_DEFAULT),
+    ] {
+        let mut settings = ViewerState {
+            preprocess,
+            ..Default::default()
+        };
+        settings.process.algorithm = algorithm;
+        settings.process.convert_to_kev = true;
+        let (events, params) = extract_events(
+            Some(meta.clone()),
+            point.clone(),
+            &settings.preprocess,
+            &settings.process,
+        )
+        .unwrap();
+        let processed =
+            apply_waveforms_borrowed(&raw, &settings.preprocess.steps, Some(&params)).unwrap();
+        inspection.process(&settings).unwrap();
+        assert_eq!(inspection.count(), 31);
+        for (index, (&time, frame)) in processed.iter().enumerate() {
+            let details = inspection.frame(index).unwrap().details.unwrap();
+            assert!(details.kev);
+            let mut waveform = DebugTrace::default();
+            trace_processed_frame(frame, &mut waveform);
+            assert_eq!(details.processed.len(), frame.len());
+            assert_eq!(
+                details.processed,
+                waveform.curves.unwrap_or_default(),
+                "frame {index}"
+            );
+            let algorithm = &settings.process.algorithm;
+            let detection = detect_frame(&raw[&time], algorithm.reset_detection());
+            let mut expected = DebugTrace::default();
+            extract_frame(frame, &detection, algorithm, Some(&mut expected)).unwrap();
+            let mut actual = details.diagnostics;
+            assert!(actual.stdout.take().is_some_and(|log| !log.is_empty()));
+            assert_eq!(actual, expected, "frame {index}");
+            let mut post = DebugTrace::default();
+            trace_postprocess_events(&events[&time], &mut post);
+            assert_eq!(
+                details.final_events,
+                post.markers.unwrap_or_default(),
+                "frame {index}"
+            );
+            assert!(details.links.is_empty());
+        }
     }
 }
 
