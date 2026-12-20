@@ -1,15 +1,16 @@
 //! Raw frame access and optional event extraction for one prepared point.
 mod details;
 mod preview;
+pub mod timeline;
 
-use std::ops::Range;
+use std::{ops::Range, sync::OnceLock};
 
 use numass_processing::{
     debug_trace::{DebugTrace, TraceCurve, TraceMarkers, trace_raw_frame},
     histogram::PointHistogram,
     numass::{NumassMeta, protos::rsb_event},
     postprocess::post_process,
-    prepare::prepare_point_with_origins,
+    prepare::{RepairStats, prepare_point_with_origins},
     preprocess::{
         Baseline, PreprocessStep, ProcessedPoint, StaticPointParams, TimestampParams,
         apply_waveforms_borrowed,
@@ -88,6 +89,7 @@ impl Hit {
 struct Applied {
     settings: ViewerState,
     hits: Vec<Hit>,
+    timeline_bounds: OnceLock<timeline::Bounds>,
     // Only point-wide pipelines need the applied samples after extraction.
     point: Option<ProcessedPoint>,
 }
@@ -98,6 +100,7 @@ pub struct Inspection {
     channels: Vec<RawChannel>,
     starts: Vec<usize>,
     timestamps: TimestampParams,
+    stats: RepairStats,
     params: Result<StaticPointParams, String>,
     applied: Option<Applied>,
 }
@@ -149,6 +152,7 @@ impl Inspection {
             channels,
             starts,
             timestamps,
+            stats: prepared.stats,
             params,
             applied: None,
         })
@@ -202,6 +206,7 @@ impl Inspection {
         self.applied = Some(Applied {
             settings: settings.clone(),
             hits,
+            timeline_bounds: OnceLock::new(),
             point,
         });
         Ok(histogram)
