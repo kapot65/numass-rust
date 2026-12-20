@@ -275,7 +275,7 @@ impl Viewer {
                     self.seek(index);
                 }
             }
-            Action::Process if p.phase == Phase::ConfirmScript => p.process(),
+            Action::Process if p.can_confirm(&self.parameters) => p.process(),
             Action::Raw if matches!(p.phase, Phase::ConfirmScript | Phase::OfferRaw) => {
                 p.trial.reset();
                 p.phase = Phase::Idle;
@@ -480,6 +480,10 @@ impl Preview {
         self.applying = false;
         self.error = Some(reason);
         self.session = None;
+    }
+
+    fn can_confirm(&self, draft: &crate::parameters::Parameters) -> bool {
+        self.phase == Phase::ConfirmScript && !draft.differs_from(&self.settings)
     }
 
     fn process(&mut self) {

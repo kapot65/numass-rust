@@ -221,8 +221,14 @@ impl Preview {
                 .view()
                 .map(|msg| Message::Plot(viewer.chart_id, Box::new(msg))),
             _ => {
-                let mut prompt = column![text(&self.status)].align_x(Center).spacing(12);
-                if self.phase == Phase::ConfirmScript {
+                let confirm = self.can_confirm(&viewer.parameters);
+                let status = if self.phase == Phase::ConfirmScript && !confirm {
+                    "Draft changed. Use Settings → Apply to point to run the current draft."
+                } else {
+                    &self.status
+                };
+                let mut prompt = column![text(status)].align_x(Center).spacing(12);
+                if confirm {
                     prompt = prompt
                         .push(button("Process with Luau").on_press(Inspector(Action::Process)));
                 }

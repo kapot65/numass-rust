@@ -781,6 +781,20 @@ async fn pending_confirmation(
 }
 
 #[tokio::test]
+async fn removing_a_script_invalidates_its_pending_confirmation() {
+    let mut viewer = selected_point().await;
+    let original = viewer.parameters.settings().unwrap().preprocess;
+    let mut stream = pending_confirmation(&mut viewer).await;
+    let _ = viewer.update(Message::Parameters(parameters::Message::Preprocess(
+        original,
+    )));
+    viewer.inspector(Action::Process);
+    viewer.inspector(Action::Raw);
+    let raw = next_frame(&mut viewer, &mut stream).await;
+    assert!(raw.details.is_none());
+}
+
+#[tokio::test]
 async fn draft_script_needs_confirmation_and_failure_still_allows_raw_navigation() {
     let mut viewer = selected_point().await;
     let mut stream = pending_confirmation(&mut viewer).await;
