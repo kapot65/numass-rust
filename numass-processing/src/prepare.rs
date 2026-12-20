@@ -133,8 +133,19 @@ pub struct PreparedPoint {
 ///    удаляются и считаются в [`RepairStats::duplicates`].
 pub fn prepare_point(
     meta: Option<&NumassMeta>,
+    point: rsb_event::Point,
+    timestamps: TimestampParams,
+) -> Result<PreparedPoint, NumassError> {
+    prepare_point_with_origins(meta, point, timestamps, |_| {})
+}
+
+/// Like [`prepare_point`], reporting each retained frame's zero-based input ordinal
+/// in channel/block/frame order. Discard any reported ordinals on error.
+pub fn prepare_point_with_origins(
+    meta: Option<&NumassMeta>,
     mut point: rsb_event::Point,
     timestamps: TimestampParams,
+    mut on_keep: impl FnMut(u64),
 ) -> Result<PreparedPoint, NumassError> {
     let enabled = timestamps.repair;
     let timeline = if enabled {
@@ -179,6 +190,7 @@ pub fn prepare_point(
             let frames = std::mem::take(&mut block.frames);
             let mut kept = Vec::with_capacity(frames.len());
             for mut frame in frames {
+                let origin = idx as u64;
                 let time = times[idx];
                 idx += 1;
 
@@ -189,6 +201,7 @@ pub fn prepare_point(
                 frame.time = time;
 
                 if seen.insert((channel.id, time)) {
+                    on_keep(origin);
                     kept.push(frame);
                 } else if drop_duplicates {
                     stats.duplicates += 1;

@@ -515,8 +515,19 @@ pub fn apply_frame(
     steps: &[PreprocessStep],
     trace: Option<&mut DebugTrace>,
 ) -> Result<ProcessedFrame, NumassError> {
-    let mut buffers = ProcessedPoint::from([(0u64, materialize(frame))]);
-    apply_steps(&mut buffers, steps, None, trace.map(|trace| (0, trace)))?;
+    apply_frame_steps(materialize(frame), steps, None, trace)
+}
+
+/// Run steps on one owned frame, with point metadata available to traced scripts.
+/// `Baseline::Point` still sees only this frame, not the source point.
+pub fn apply_frame_steps(
+    frame: ProcessedFrame,
+    steps: &[PreprocessStep],
+    point: Option<&StaticPointParams>,
+    trace: Option<&mut DebugTrace>,
+) -> Result<ProcessedFrame, NumassError> {
+    let mut buffers = ProcessedPoint::from([(0u64, frame)]);
+    apply_steps(&mut buffers, steps, point, trace.map(|trace| (0, trace)))?;
     Ok(buffers.remove(&0).expect("single frame buffer"))
 }
 

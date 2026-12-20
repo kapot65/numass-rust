@@ -320,16 +320,7 @@ pub fn extract_processed(
         .map(|(time, frame)| {
             let detection = detection.get(time).unwrap_or(&no_detection);
             let mut events = extract_frame(frame, detection, &process.algorithm, None)?;
-            if process.convert_to_kev {
-                for (_, event) in events.iter_mut() {
-                    if let FrameEvent::Event {
-                        amplitude, channel, ..
-                    } = event
-                    {
-                        *amplitude = process.algorithm.to_kev(*amplitude, *channel)?;
-                    }
-                }
-            }
+            process.calibrate_events(&mut events)?;
             Ok((*time, events))
         })
         .collect()
@@ -355,6 +346,25 @@ pub fn extract_frame(
     }
 
     Ok(events)
+}
+
+impl ProcessParams {
+    /// Convert extracted ADC amplitudes in place when keV output is enabled.
+    #[inline]
+    pub fn calibrate_events(&self, events: &mut [NumassEvent]) -> Result<(), NumassError> {
+        if !self.convert_to_kev {
+            return Ok(());
+        }
+        for (_, event) in events {
+            if let FrameEvent::Event {
+                amplitude, channel, ..
+            } = event
+            {
+                *amplitude = self.algorithm.to_kev(*amplitude, *channel)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Built-in keV convertion (according to crate::constants).
