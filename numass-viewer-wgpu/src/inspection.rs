@@ -2,11 +2,11 @@
 //! stops its worker. Navigation, projection and hover each have one slot.
 use crate::source::Source;
 use iced::{Task, futures::channel::mpsc};
-use numass_processing::{preprocess::TimestampParams, viewer::ViewerState};
-use std::{ops::Range, path::PathBuf};
+use numass_processing::preprocess::TimestampParams;
+use std::path::PathBuf;
 
 mod protocol;
-use protocol::Command;
+pub(crate) use protocol::Command;
 pub use protocol::Event;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -46,48 +46,8 @@ impl Session {
         ))
     }
 
-    pub fn locate(&self, origin: u64) -> Result<(), String> {
-        self.worker.send(Command::Locate(origin))
-    }
-
-    pub fn thumbnail(&self, revision: u64, index: usize) -> Result<(), String> {
-        self.worker.send(Command::Thumbnail { revision, index })
-    }
-
-    pub fn timeline(
-        &self,
-        revision: u64,
-        query: numass_viewer_core::inspection::timeline::TimelineQuery,
-    ) -> Result<(), String> {
-        self.worker.send(Command::Timeline { revision, query })
-    }
-
-    pub fn request(&self, index: usize) -> Result<(), String> {
-        self.worker.send(Command::Frame(index))
-    }
-
-    pub fn preview(
-        &self,
-        revision: u64,
-        index: usize,
-        draft: &ViewerState,
-        run_luau: bool,
-    ) -> Result<(), String> {
-        self.worker.send(Command::Preview {
-            revision,
-            index,
-            draft: Box::new(draft.clone()),
-            run_luau,
-        })
-    }
-
-    pub fn process(&self, settings: &ViewerState) -> Result<(), String> {
-        self.worker
-            .send(Command::Process(Box::new(settings.clone())))
-    }
-
-    pub fn select(&self, band: Option<Range<f32>>) -> Result<(), String> {
-        self.worker.send(Command::Select(band))
+    pub fn send(&self, command: Command) -> Result<(), String> {
+        self.worker.send(command)
     }
 }
 
@@ -99,7 +59,7 @@ mod web;
 async fn processing_failure_keeps_the_prepared_point_for_explicit_requests() {
     use iced::futures::StreamExt;
     use iced_runtime::{Action, task::into_stream};
-    use numass_processing::postprocess::PostProcessStep;
+    use numass_processing::{postprocess::PostProcessStep, viewer::ViewerState};
 
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../numass-processing/resources/test/p1(10s)(HV1=5000)+overflow.df");
@@ -126,22 +86,22 @@ async fn processing_failure_keeps_the_prepared_point_for_explicit_requests() {
         .push(PostProcessStep::SuppressBelowAmplitude {
             threshold: f32::NAN,
         });
-    session.process(&settings).unwrap();
+    session.send(Command::Process(Box::new(settings))).unwrap();
     assert!(matches!(
         events.next().await,
         Some(Action::Output(Event::Processed(Err(_))))
     ));
-    session.request(30).unwrap();
+    session.send(Command::Frame(30)).unwrap();
     assert!(
         matches!(events.next().await, Some(Action::Output(Event::Frame(frame))) if frame.index == 30)
     );
 
-    session.process(&ViewerState::default()).unwrap();
+    session.send(Command::Process(Box::default())).unwrap();
     assert!(matches!(
         events.next().await,
         Some(Action::Output(Event::Processed(Ok(_))))
     ));
-    session.select(Some(0.0..0.0)).unwrap();
+    session.send(Command::Select(Some(0.0..0.0))).unwrap();
     assert!(
         matches!(events.next().await, Some(Action::Output(Event::Selected(s))) if s.events == 0 && s.frames.is_empty())
     );

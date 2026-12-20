@@ -36,8 +36,8 @@ pub enum Message {
     Reset,
     Canvas(bool),
     FirstFrame,
-    Sample,
-    SampleFile(u64, usize),
+    Inspect,
+    InspectFile(u64, usize),
     Inspection(u64, crate::inspection::Event),
     Seek(usize),
     Inspector(preview::Action),
@@ -125,7 +125,7 @@ impl Viewer {
             && self.run.visible(&self.catalog).next().is_some()
     }
 
-    fn sample_path(&self) -> Option<&std::path::Path> {
+    fn inspect_path(&self) -> Option<&std::path::Path> {
         let chart = self.chart.as_ref()?;
         if self.preview.is_some() || self.run.loading.is_some() {
             return None;
@@ -272,22 +272,22 @@ impl Viewer {
             }
             Message::Canvas(enabled) => {
                 self.canvas = enabled;
-                if let Some(chart) = self.preview.as_mut().and_then(|p| p.spectrum.as_mut()) {
+                if let Some(chart) = self.preview.as_mut().and_then(Preview::spectrum_mut) {
                     chart.set_canvas(enabled);
                 }
                 for chart in self.chart.iter_mut().chain(&mut self.saved_batch) {
                     chart.set_canvas(enabled);
                 }
             }
-            Message::Sample | Message::SampleFile(..) => {
+            Message::Inspect | Message::InspectFile(..) => {
                 let path = match msg {
-                    Message::SampleFile(id, index) if id == self.run.id => self
+                    Message::InspectFile(id, index) if id == self.run.id => self
                         .run
                         .files
                         .get(&index)
                         .filter(|file| file.result.is_some())
                         .map(|file| file.path.clone()),
-                    Message::Sample => self.sample_path().map(ToOwned::to_owned),
+                    Message::Inspect => self.inspect_path().map(ToOwned::to_owned),
                     _ => None,
                 };
                 if let Some(path) = path {

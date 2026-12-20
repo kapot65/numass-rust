@@ -1,6 +1,6 @@
 //! Only the latest hovered physical frame matters. Highlighting a different
 //! channel of the same frame does not require new samples.
-use super::{Panel, Preview, Target};
+use super::{Command, Panel, Preview, Target};
 use numass_viewer_core::inspection::timeline::Thumbnail;
 
 #[derive(Default)]
@@ -54,7 +54,7 @@ impl Preview {
             return;
         }
         let revision = self.timeline.revision;
-        match session.thumbnail(revision, index) {
+        match session.send(Command::Thumbnail { revision, index }) {
             Ok(()) => hover.loading = Some((revision, index)),
             Err(error) => self.fail(error),
         }

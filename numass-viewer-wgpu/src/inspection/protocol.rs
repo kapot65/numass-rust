@@ -8,7 +8,7 @@ use numass_viewer_core::inspection::{
 use std::ops::Range;
 
 #[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
-pub(super) enum Command {
+pub(crate) enum Command {
     Locate(u64),
     Timeline {
         revision: u64,

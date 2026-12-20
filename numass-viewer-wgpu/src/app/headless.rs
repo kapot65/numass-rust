@@ -104,7 +104,7 @@ async fn repeated_inspect_back_keeps_live_gpu_handles_stable() {
     let mut cache = Cache::default();
     let mut counts = Vec::new();
     for _ in 0..5 {
-        let mut stream = into_stream(viewer.update(Message::Sample)).unwrap();
+        let mut stream = into_stream(viewer.update(Message::Inspect)).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let (mut frame, mut timeline) = (false, false);
             while !frame || !timeline {

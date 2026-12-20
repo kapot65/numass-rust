@@ -112,7 +112,7 @@ impl Viewer {
                             self.run
                                 .loading
                                 .is_none()
-                                .then_some(Message::SampleFile(self.run.id, index)),
+                                .then_some(Message::InspectFile(self.run.id, index)),
                         );
                     row![frame, swatch, toggle]
                         .align_y(iced::Center)
@@ -161,7 +161,7 @@ impl Viewer {
                     button("Export TSV")
                         .on_press_maybe(self.can_export().then_some(Message::Export)),
                     button("Inspect point")
-                        .on_press_maybe(self.sample_path().map(|_| Message::Sample)),
+                        .on_press_maybe(self.inspect_path().map(|_| Message::Inspect)),
                     text(format!(
                         "{} / {} · {} failed",
                         self.run.finished(),
@@ -219,7 +219,7 @@ impl Viewer {
         .on_resize(6, Message::Resize);
         let detail = if !self.notice.is_empty() {
             self.notice.clone()
-        } else if let Some(path) = self.sample_path() {
+        } else if let Some(path) = self.inspect_path() {
             path.display().to_string()
         } else if let Some(range) = self.chart.as_ref().and_then(|chart| chart.x_range()) {
             let axis = match self.mode {

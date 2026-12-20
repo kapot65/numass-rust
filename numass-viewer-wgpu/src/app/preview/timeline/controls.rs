@@ -1,5 +1,8 @@
 use super::{Layout, Options, Panel, Viewer, camera};
-use crate::app::{Message, preview::Action};
+use crate::app::{
+    Message,
+    preview::{Action, view::toggle},
+};
 use iced::{
     Center, Element, Fill,
     widget::{button, checkbox, column, container, row, scrollable, text, text_input, tooltip},
@@ -87,12 +90,7 @@ impl Options {
             (Layout::Split, "Split"),
         ] {
             modes = modes.push(
-                button(text(name).size(14))
-                    .style(if self.layout == layout {
-                        button::primary
-                    } else {
-                        button::secondary
-                    })
+                toggle(text(name).size(14), self.layout == layout)
                     .on_press(Control::Show(layout).message()),
             );
         }
@@ -109,14 +107,9 @@ impl Panel {
         &'a self,
         options: &'a Options,
     ) -> Element<'a, Message> {
-        let toggle = |each: bool, label: &'static str| {
-            button(text(label).size(13))
+        let group = |each: bool, label: &'static str| {
+            toggle(text(label).size(13), options.each == each)
                 .padding([3, 7])
-                .style(if options.each == each {
-                    button::primary
-                } else {
-                    button::secondary
-                })
                 .on_press(Control::Each(each).message())
         };
         let hint = |control: Element<'a, Message>, description: String| {
@@ -125,7 +118,7 @@ impl Panel {
         };
         let modes = row![
             hint(
-                row![toggle(false, "Sum"), toggle(true, "Each")]
+                row![group(false, "Sum"), group(true, "Each")]
                     .spacing(2)
                     .into(),
                 "Hardware frames per bin · sum or separate channels".into()

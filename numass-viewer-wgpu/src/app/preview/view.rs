@@ -10,6 +10,17 @@ use iced::{
 };
 use numass_processing::palette::palette;
 
+pub(super) fn toggle<'a>(
+    content: impl Into<Element<'a, Message>>,
+    selected: bool,
+) -> iced::widget::Button<'a, Message> {
+    button(content).style(if selected {
+        button::primary
+    } else {
+        button::secondary
+    })
+}
+
 pub(in crate::app) enum Pane {
     Plots,
     Settings,
@@ -59,13 +70,7 @@ impl Preview {
             checkbox(viewer.canvas)
                 .label("Canvas fallback")
                 .on_toggle(Message::Canvas),
-            button("Settings")
-                .style(if viewer.settings_open {
-                    button::primary
-                } else {
-                    button::secondary
-                })
-                .on_press(Inspector(Action::Settings)),
+            toggle("Settings", viewer.settings_open).on_press(Inspector(Action::Settings)),
         ]
         .align_y(Center)
         .spacing(16);
@@ -137,7 +142,7 @@ impl Preview {
         if self.has_timeline() {
             content = content.push(self.spectrum_bar(viewer.spectrum_open));
             if viewer.spectrum_open {
-                if let Some(chart) = &self.spectrum {
+                if let Some(Ok(chart)) = &self.spectrum {
                     content =
                         content.push(
                             container(chart.band_view().map(|m| {
@@ -146,7 +151,7 @@ impl Preview {
                             .width(Fill)
                             .height(FillPortion(3)),
                         );
-                } else if let Some(error) = &self.spectrum_error {
+                } else if let Some(Err(error)) = &self.spectrum {
                     content = content.push(text(error));
                 }
             }
@@ -404,12 +409,7 @@ impl Preview {
             ),
         ] {
             modes = modes.push(tooltip(
-                button(text(label).size(14))
-                    .style(if self.nav.mode == mode {
-                        button::primary
-                    } else {
-                        button::secondary
-                    })
+                toggle(text(label).size(14), self.nav.mode == mode)
                     .on_press(Inspector(Action::Mode(mode))),
                 text(hint).size(13),
                 tooltip::Position::Top,

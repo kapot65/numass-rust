@@ -43,8 +43,27 @@ impl WaveformOptions {
         *visible = !*visible;
     }
 
+    fn visible(&self, channel: Option<u8>) -> bool {
+        channel.is_none_or(|id| !self.hidden.contains(&id))
+    }
+
+    fn add_diagnostics(&self, trace: &mut DebugTrace, geometry: &DebugTrace) {
+        macro_rules! append {
+            ($items:ident, $push:ident) => {
+                for item in geometry.$items.iter().flatten() {
+                    if self.visible(item.channel) {
+                        trace.$push(item.clone());
+                    }
+                }
+            };
+        }
+        append!(curves, curve);
+        append!(hlines, hline);
+        append!(vlines, vline);
+        append!(markers, markers);
+    }
+
     pub(super) fn chart(&self, frame: &FrameView, band: Band) -> Result<Chart, String> {
-        let visible = |channel: Option<u8>| channel.is_none_or(|id| !self.hidden.contains(&id));
         let mut trace = DebugTrace::default();
         let mut post = Vec::new();
         let mut links = Vec::new();
@@ -54,7 +73,7 @@ impl WaveformOptions {
                 .curves
                 .iter()
                 .flatten()
-                .filter(|c| visible(c.channel))
+                .filter(|c| self.visible(c.channel))
             {
                 let mut raw = curve.clone();
                 raw.name = Some(format!("Raw {}", raw.name.as_deref().unwrap_or_default()));
@@ -63,53 +82,21 @@ impl WaveformOptions {
         }
         if let Some(d) = &frame.details {
             if self.pre {
-                for curve in d.processed.iter().filter(|c| visible(c.channel)) {
+                for curve in d.processed.iter().filter(|c| self.visible(c.channel)) {
                     trace.curve(curve.clone());
                 }
             }
             if self.process {
-                let geometry = &d.diagnostics;
-                for c in geometry
-                    .curves
-                    .iter()
-                    .flatten()
-                    .filter(|c| visible(c.channel))
-                {
-                    trace.curve(c.clone());
-                }
-                for h in geometry
-                    .hlines
-                    .iter()
-                    .flatten()
-                    .filter(|h| visible(h.channel))
-                {
-                    trace.hline(h.clone());
-                }
-                for v in geometry
-                    .vlines
-                    .iter()
-                    .flatten()
-                    .filter(|v| visible(v.channel))
-                {
-                    trace.vline(v.clone());
-                }
-                for m in geometry
-                    .markers
-                    .iter()
-                    .flatten()
-                    .filter(|m| visible(m.channel))
-                {
-                    trace.markers(m.clone());
-                }
+                self.add_diagnostics(&mut trace, &d.diagnostics);
             }
             if self.post {
                 post.extend(
                     d.final_events
                         .iter()
-                        .filter(|m| visible(m.channel))
+                        .filter(|m| self.visible(m.channel))
                         .cloned(),
                 );
-                links.extend(d.links.iter().filter(|l| visible(l.channel)).cloned());
+                links.extend(d.links.iter().filter(|l| self.visible(l.channel)).cloned());
             }
         }
         if trace.is_empty() && post.is_empty() && links.is_empty() {

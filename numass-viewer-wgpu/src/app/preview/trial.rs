@@ -1,5 +1,5 @@
 //! One replaceable waveform request. Point results and navigation stay applied.
-use super::{Action, Message, Phase, Preview, Viewer, ViewerState};
+use super::{Action, Command, Message, Phase, Preview, Viewer, ViewerState};
 use iced::{
     Subscription,
     time::{Duration, Instant},
@@ -80,7 +80,12 @@ impl Preview {
             Some(Ok(draft)) => {
                 self.phase = Phase::Preview(self.trial.revision);
                 self.status = "Computing preview…".into();
-                session.preview(self.trial.revision, index, draft, self.trial.isolated())
+                session.send(Command::Preview {
+                    revision: self.trial.revision,
+                    index,
+                    draft: draft.clone(),
+                    run_luau: self.trial.isolated(),
+                })
             }
             Some(Err(error)) => {
                 self.status = format!("Preview failed: {error}");
@@ -89,7 +94,7 @@ impl Preview {
             None => {
                 self.phase = Phase::Frame(index);
                 self.status = "Loading frame…".into();
-                session.request(index)
+                session.send(Command::Frame(index))
             }
         }
     }
@@ -102,9 +107,7 @@ impl Viewer {
             p.phase,
             Phase::Opening | Phase::ConfirmScript | Phase::Processing
         );
-        if p.error.is_some()
-            || (!preparing && !p.applying && p.spectrum.is_none() && p.spectrum_error.is_none())
-        {
+        if p.error.is_some() || (!preparing && !p.applying && p.spectrum.is_none()) {
             if p.trial.isolated() {
                 self.reset_preview();
             }

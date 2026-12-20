@@ -8,7 +8,7 @@ mod plot;
 mod widget;
 pub use controls::Control;
 
-use super::{Band, Preview, Viewer};
+use super::{Band, Command, Preview, Viewer};
 use iced::widget::canvas;
 use numass_viewer_core::inspection::timeline::{Timeline, TimelineQuery};
 use std::ops::Range;
@@ -93,7 +93,7 @@ impl Panel {
 
 impl Preview {
     pub(super) fn has_timeline(&self) -> bool {
-        !self.applying && (self.spectrum.is_some() || self.spectrum_error.is_some())
+        !self.applying && self.spectrum.is_some()
     }
 
     pub(in crate::app) fn timeline_needed(&self, options: &Options) -> bool {
@@ -123,7 +123,10 @@ impl Preview {
         self.timeline.clear_hover();
         self.timeline.revision += 1;
         let revision = self.timeline.revision;
-        match session.timeline(revision, query.clone()) {
+        match session.send(Command::Timeline {
+            revision,
+            query: query.clone(),
+        }) {
             Ok(()) => self.timeline.loading = Some((revision, query)),
             Err(error) => self.fail(error),
         }

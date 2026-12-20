@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     charts::{BandMessage, Camera},
-    inspection::{Event, Session},
+    inspection::{Command, Event, Session},
 };
 use iced::Task;
 use numass_processing::{preprocess::PreprocessStep, viewer::ViewerState};
@@ -86,8 +86,7 @@ pub(super) struct Preview {
     spectrum_id: u64,
     band_kev: bool,
     notice: String,
-    pub(super) spectrum: Option<Chart>,
-    spectrum_error: Option<String>,
+    spectrum: Option<Result<Chart, String>>,
     pub(super) band: Band,
     min: String,
     max: String,
@@ -158,7 +157,6 @@ impl Viewer {
             restore_origin: None,
             spectrum_id: generation,
             spectrum: None,
-            spectrum_error: None,
             band,
             min,
             max,
@@ -246,11 +244,11 @@ impl Viewer {
                 self.first_frame = true;
             }
             Action::Spectrum(id, msg)
-                if id == p.spectrum_id && p.spectrum.is_some() && !p.applying =>
+                if id == p.spectrum_id && matches!(p.spectrum, Some(Ok(_))) && !p.applying =>
             {
                 match *msg {
                     BandMessage::Plot(msg) => {
-                        if let Some(chart) = &mut p.spectrum {
+                        if let Some(chart) = p.spectrum_mut() {
                             chart.update(msg);
                         }
                     }
@@ -292,7 +290,7 @@ impl Viewer {
         let Some(p) = self.preview.as_mut() else {
             return;
         };
-        if p.applying || (p.spectrum.is_none() && p.spectrum_error.is_none()) {
+        if p.applying || p.spectrum.is_none() {
             return;
         }
         p.notice.clear();
@@ -300,7 +298,7 @@ impl Viewer {
         if p.band == band {
             return;
         }
-        if let Some(chart) = &mut p.spectrum {
+        if let Some(chart) = p.spectrum_mut() {
             chart.set_band(band.clone());
         }
         p.band = band;
@@ -358,16 +356,15 @@ impl Viewer {
                 Ok(processed) => {
                     p.nav.empty = processed.empty_frames;
                     p.sync_units();
-                    match Chart::channels(&processed.histogram, &p.settings) {
-                        Ok(mut chart) => {
+                    p.spectrum = Some(Chart::channels(&processed.histogram, &p.settings).map(
+                        |mut chart| {
                             chart.reserve_navigation_keys();
                             chart.set_canvas(self.canvas);
                             chart.set_band(p.band.clone());
-                            p.spectrum = Some(chart);
-                            self.first_frame = true;
-                        }
-                        Err(error) => p.spectrum_error = Some(error),
-                    }
+                            chart
+                        },
+                    ));
+                    self.first_frame = true;
                     p.pending_selection = true;
                     p.phase = Phase::Idle;
                     p.dispatch();
@@ -463,24 +460,33 @@ impl Preview {
             )
     }
 
-    fn fail(&mut self, reason: String) {
+    pub(super) fn spectrum_mut(&mut self) -> Option<&mut Chart> {
+        self.spectrum.as_mut()?.as_mut().ok()
+    }
+
+    fn invalidate_results(&mut self) {
         self.save_position();
         self.trial.reset();
         self.timeline.reset();
+        self.spectrum = None;
+        self.pending_selection = false;
+        self.events = None;
+        self.nav.matches.clear();
+        self.nav.empty.clear();
+    }
+
+    fn fail(&mut self, reason: String) {
+        self.invalidate_results();
         self.applying = false;
         self.error = Some(reason);
         self.session = None;
-        self.spectrum = None;
-        self.spectrum_error = None;
-        self.pending_selection = false;
-        self.events = None;
     }
 
     fn process(&mut self) {
         self.phase = Phase::Processing;
         self.status = "Processing point…".into();
         if let Some(session) = &self.session
-            && let Err(error) = session.process(&self.settings)
+            && let Err(error) = session.send(Command::Process(Box::new((*self.settings).clone())))
         {
             self.fail(error);
         }
@@ -495,7 +501,7 @@ impl Preview {
             self.pending_selection = false;
             self.phase = Phase::Selecting;
             self.status = "Selecting matching frames…".into();
-            session.select(self.band.clone())
+            session.send(Command::Select(self.band.clone()))
         } else if let Some(index) = self.nav.current {
             self.request_frame(index)
         } else {

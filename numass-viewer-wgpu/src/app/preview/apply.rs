@@ -1,4 +1,4 @@
-use super::{Arc, Message, Phase, Preview, Session, Task, Viewer};
+use super::{Arc, Command, Message, Phase, Preview, Session, Task, Viewer};
 
 impl Viewer {
     pub(in crate::app) fn apply_point(&mut self) -> Task<Message> {
@@ -7,14 +7,7 @@ impl Viewer {
         };
         p.detach_chart(&mut self.chart, &mut self.chart_id);
         p.spectrum_id = self.chart_id;
-        p.save_position();
-        p.trial.reset();
-        p.timeline.reset();
-        p.spectrum = None;
-        p.spectrum_error = None;
-        p.events = None;
-        p.nav.matches.clear();
-        p.nav.empty.clear();
+        p.invalidate_results();
         p.error = None;
         p.notice.clear();
         let settings = match self.parameters.settings() {
@@ -81,7 +74,7 @@ impl Preview {
         if let (Some(origin), Some(session)) = (self.restore_origin, &self.session) {
             self.phase = Phase::Locating;
             self.status = "Locating original frame…".into();
-            if let Err(error) = session.locate(origin) {
+            if let Err(error) = session.send(Command::Locate(origin)) {
                 self.fail(error);
             }
         } else {

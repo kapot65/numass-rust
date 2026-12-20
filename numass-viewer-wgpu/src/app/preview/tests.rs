@@ -5,11 +5,16 @@ use crate::app::{
 };
 use iced::futures::{Stream, StreamExt};
 use iced_runtime::task::into_stream;
+use numass_processing::histogram::PointHistogram;
+use numass_viewer_core::inspection::timeline::Timeline;
 
-async fn reply(
-    viewer: &mut Viewer,
-    stream: &mut (impl Stream<Item = iced_runtime::Action<Message>> + Unpin),
-) -> Event {
+type Replies = dyn Stream<Item = iced_runtime::Action<Message>> + Unpin;
+
+fn preview(viewer: &Viewer) -> &Preview {
+    viewer.preview.as_ref().unwrap()
+}
+
+async fn reply(viewer: &mut Viewer, stream: &mut Replies) -> Event {
     let next = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
         .await
         .unwrap();
@@ -20,53 +25,86 @@ async fn reply(
     event
 }
 
-async fn ready(
-    viewer: &mut Viewer,
-    stream: &mut (impl Stream<Item = iced_runtime::Action<Message>> + Unpin),
-) {
+async fn ready(viewer: &mut Viewer, stream: &mut Replies) {
     assert!(matches!(reply(viewer, stream).await, Event::Decode));
     assert!(matches!(reply(viewer, stream).await, Event::Prepare));
     assert!(matches!(reply(viewer, stream).await, Event::Ready(31)));
 }
 
-async fn open_batch_point(
-    viewer: &mut Viewer,
-) -> impl Stream<Item = iced_runtime::Action<Message>> + Unpin + use<> {
+async fn processed(viewer: &mut Viewer, stream: &mut Replies) -> PointHistogram {
+    let Event::Processed(result) = reply(viewer, stream).await else {
+        panic!("expected Processed");
+    };
+    result.unwrap().histogram
+}
+
+async fn selected_events(viewer: &mut Viewer, stream: &mut Replies) -> usize {
+    let Event::Selected(selection) = reply(viewer, stream).await else {
+        panic!("expected Selected");
+    };
+    selection.events
+}
+
+async fn next_frame(viewer: &mut Viewer, stream: &mut Replies) -> Box<FrameView> {
+    let Event::Frame(frame) = reply(viewer, stream).await else {
+        panic!("expected Frame");
+    };
+    frame
+}
+
+async fn processed_frame(viewer: &mut Viewer, stream: &mut Replies) -> Box<FrameView> {
+    processed(viewer, stream).await;
+    selected_events(viewer, stream).await;
+    next_frame(viewer, stream).await
+}
+
+async fn reopened_frame(viewer: &mut Viewer, stream: &mut Replies, origin: u64) -> usize {
+    ready(viewer, stream).await;
+    let Event::Located(Some(index)) = reply(viewer, stream).await else {
+        panic!("expected the original frame to be located");
+    };
+    assert_eq!(processed_frame(viewer, stream).await.origin, origin);
+    index
+}
+
+async fn request_timeline(viewer: &mut Viewer, stream: &mut Replies) -> (u64, Box<Timeline>) {
+    let _ = viewer.update(Message::FirstFrame);
+    let Event::Timeline { revision, result } = reply(viewer, stream).await else {
+        panic!("expected a timeline, not a new processing pass");
+    };
+    (revision, result.unwrap())
+}
+
+async fn applied_point() -> Viewer {
+    let mut viewer = selected_point().await;
     let batch = viewer.update(Message::Apply);
-    deliver(viewer, batch).await;
-    let mut stream = into_stream(viewer.update(Message::Sample)).unwrap();
-    ready(viewer, &mut stream).await;
-    assert!(matches!(
-        reply(viewer, &mut stream).await,
-        Event::Processed(Ok(_))
-    ));
-    assert!(matches!(
-        reply(viewer, &mut stream).await,
-        Event::Selected(_)
-    ));
-    assert!(matches!(reply(viewer, &mut stream).await, Event::Frame(_)));
-    stream
+    deliver(&mut viewer, batch).await;
+    viewer
+}
+
+async fn open_batch_point() -> (
+    Viewer,
+    impl Stream<Item = iced_runtime::Action<Message>> + Unpin,
+) {
+    let mut viewer = applied_point().await;
+    let mut stream = into_stream(viewer.update(Message::Inspect)).unwrap();
+    ready(&mut viewer, &mut stream).await;
+    processed_frame(&mut viewer, &mut stream).await;
+    (viewer, stream)
 }
 
 #[tokio::test]
 async fn split_projects_applied_data_without_requesting_a_second_frame() {
-    let mut viewer = selected_point().await;
-    let mut stream = open_batch_point(&mut viewer).await;
+    let (mut viewer, mut stream) = open_batch_point().await;
     let chart = viewer.chart_id;
     let _ = viewer.update(Message::FirstFrame);
-    let _ = viewer.update(Message::FirstFrame);
-    let Event::Timeline {
-        result: Ok(data), ..
-    } = reply(&mut viewer, &mut stream).await
-    else {
-        panic!("expected a timeline, not a new processing pass");
-    };
-    let p = viewer.preview.as_ref().unwrap();
+    let (_, data) = request_timeline(&mut viewer, &mut stream).await;
+    let p = preview(&viewer);
     assert_eq!(Some(data.events.len()), p.events);
     assert_eq!(data.domain, data.window);
     assert_eq!(viewer.chart_id, chart);
     viewer.seek(1);
-    assert!(matches!(reply(&mut viewer, &mut stream).await, Event::Frame(f) if f.index == 1));
+    assert_eq!(next_frame(&mut viewer, &mut stream).await.index, 1);
 }
 
 #[tokio::test]
@@ -76,15 +114,8 @@ async fn narrow_split_keeps_physical_frames_interactive_with_spectrum_and_log() 
         UserInterface,
         core::{clipboard, renderer::Headless},
     };
-    let mut viewer = selected_point().await;
-    let mut stream = open_batch_point(&mut viewer).await;
-    let _ = viewer.update(Message::FirstFrame);
-    let Event::Timeline {
-        result: Ok(data), ..
-    } = reply(&mut viewer, &mut stream).await
-    else {
-        panic!()
-    };
+    let (mut viewer, mut stream) = open_batch_point().await;
+    let (_, data) = request_timeline(&mut viewer, &mut stream).await;
     assert!(!data.frames.is_empty());
     viewer.settings_open = true;
     viewer.spectrum_open = true;
@@ -130,37 +161,22 @@ async fn narrow_split_keeps_physical_frames_interactive_with_spectrum_and_log() 
 #[tokio::test]
 async fn timeline_context_can_select_outside_an_empty_band_without_changing_it() {
     use timeline::Control::*;
-    let mut viewer = selected_point().await;
-    let mut stream = open_batch_point(&mut viewer).await;
+    let (mut viewer, mut stream) = open_batch_point().await;
     let band = Some(1e20..2e20);
     viewer.change_band(band.clone());
-    assert!(matches!(reply(&mut viewer, &mut stream).await, Event::Selected(s) if s.events == 0));
-    assert!(viewer.preview.as_ref().unwrap().nav.current.is_none());
-    let _ = viewer.update(Message::FirstFrame);
-    let Event::Timeline {
-        revision,
-        result: Ok(data),
-    } = reply(&mut viewer, &mut stream).await
-    else {
-        panic!()
-    };
+    assert_eq!(selected_events(&mut viewer, &mut stream).await, 0);
+    assert!(preview(&viewer).nav.current.is_none());
+    let (revision, data) = request_timeline(&mut viewer, &mut stream).await;
     let index = data.events[0].frame.unwrap() as usize;
     assert!(!data.events[0].matched);
     viewer.inspector(Action::Timeline(Pick(revision, index)));
-    assert_eq!(viewer.preview.as_ref().unwrap().nav.current, Some(index));
-    assert!(matches!(reply(&mut viewer, &mut stream).await, Event::Frame(f) if f.index == index));
+    assert_eq!(preview(&viewer).nav.current, Some(index));
+    assert_eq!(next_frame(&mut viewer, &mut stream).await.index, index);
     viewer.inspector(Action::Timeline(Context(false)));
-    let _ = viewer.update(Message::FirstFrame);
-    let Event::Timeline {
-        result: Ok(filtered),
-        ..
-    } = reply(&mut viewer, &mut stream).await
-    else {
-        panic!()
-    };
+    let (_, filtered) = request_timeline(&mut viewer, &mut stream).await;
     assert!(filtered.events.is_empty());
     assert_eq!(filtered.triggers.len(), data.triggers.len());
-    let p = viewer.preview.as_ref().unwrap();
+    let p = preview(&viewer);
     assert_eq!(p.nav.target_position(), None);
     assert_eq!(p.band, band);
     assert_eq!(p.events, Some(0));
@@ -169,63 +185,39 @@ async fn timeline_context_can_select_outside_an_empty_band_without_changing_it()
 #[tokio::test]
 async fn timeline_coalesces_zoom_and_keeps_the_camera_across_layouts() {
     use timeline::{Control::*, Layout};
-    let mut viewer = selected_point().await;
-    let mut stream = open_batch_point(&mut viewer).await;
-    let _ = viewer.update(Message::FirstFrame);
-    let Event::Timeline {
-        result: Ok(full), ..
-    } = reply(&mut viewer, &mut stream).await
-    else {
-        panic!()
-    };
+    let (mut viewer, mut stream) = open_batch_point().await;
+    let (_, full) = request_timeline(&mut viewer, &mut stream).await;
     for _ in 0..3 {
         viewer.inspector(Action::Timeline(Zoom(0.5, 0.5)));
         let _ = viewer.update(Message::FirstFrame);
     }
-    assert!(viewer.preview.as_ref().unwrap().timeline.zoomed());
+    assert!(preview(&viewer).timeline.zoomed());
     assert!(matches!(
         reply(&mut viewer, &mut stream).await,
         Event::Timeline { .. }
     ));
-    let _ = viewer.update(Message::FirstFrame);
-    let Event::Timeline {
-        result: Ok(last), ..
-    } = reply(&mut viewer, &mut stream).await
-    else {
-        panic!()
-    };
+    let (_, last) = request_timeline(&mut viewer, &mut stream).await;
     assert!(
         ((last.window.end - last.window.start) * 8 - (full.domain.end - full.domain.start)).abs()
             < 8
     );
     for layout in [Layout::Frame, Layout::Timeline, Layout::Split] {
         viewer.inspector(Action::Timeline(Show(layout)));
-        let p = viewer.preview.as_ref().unwrap();
+        let p = preview(&viewer);
         assert!(!p.timeline_needed(&viewer.timeline));
         assert!(p.timeline.zoomed());
     }
     viewer.seek(1);
-    assert!(matches!(
-        reply(&mut viewer, &mut stream).await,
-        Event::Frame(_)
-    ));
+    next_frame(&mut viewer, &mut stream).await;
 }
 
 #[tokio::test]
 async fn hover_coalesces_requests_and_never_changes_selection_or_diagnostics() {
     use timeline::{Control::*, Target};
-    let mut viewer = selected_point().await;
-    let mut stream = open_batch_point(&mut viewer).await;
-    let _ = viewer.update(Message::FirstFrame);
-    let Event::Timeline {
-        revision,
-        result: Ok(data),
-    } = reply(&mut viewer, &mut stream).await
-    else {
-        panic!()
-    };
+    let (mut viewer, mut stream) = open_batch_point().await;
+    let (revision, data) = request_timeline(&mut viewer, &mut stream).await;
     assert_eq!(data.frames.len(), 31);
-    let p = viewer.preview.as_ref().unwrap();
+    let p = preview(&viewer);
     let initial = (p.nav.current, p.log.clone(), viewer.chart_id);
     let hover = |index| {
         Action::Timeline(Hover(
@@ -243,20 +235,12 @@ async fn hover_coalesces_requests_and_never_changes_selection_or_diagnostics() {
         reply(&mut viewer, &mut stream).await,
         Event::Thumbnail { index: 1, .. }
     ));
-    assert!(
-        viewer
-            .preview
-            .as_ref()
-            .unwrap()
-            .timeline
-            .thumbnail()
-            .is_none()
-    );
+    assert!(preview(&viewer).timeline.thumbnail().is_none());
     assert!(matches!(
         reply(&mut viewer, &mut stream).await,
         Event::Thumbnail { index: 3, .. }
     ));
-    let p = viewer.preview.as_ref().unwrap();
+    let p = preview(&viewer);
     assert_eq!(p.timeline.thumbnail().unwrap().index, 3);
     assert_eq!((p.nav.current, p.log.clone(), viewer.chart_id), initial);
     viewer.inspector(Action::Timeline(Hover(
@@ -272,32 +256,20 @@ async fn hover_coalesces_requests_and_never_changes_selection_or_diagnostics() {
         reply(&mut viewer, &mut stream).await,
         Event::Thumbnail { index: 5, .. }
     ));
-    assert!(
-        viewer
-            .preview
-            .as_ref()
-            .unwrap()
-            .timeline
-            .thumbnail()
-            .is_none()
-    );
+    assert!(preview(&viewer).timeline.thumbnail().is_none());
     viewer.inspector(Action::Timeline(Hover(
         revision,
         Some(Target::Density { count: 42 }),
     )));
     viewer.inspector(Action::Timeline(Pick(revision, 3)));
-    assert!(matches!(reply(&mut viewer, &mut stream).await, Event::Frame(f) if f.index == 3));
+    assert_eq!(next_frame(&mut viewer, &mut stream).await.index, 3);
 }
 
 #[tokio::test]
 async fn zoom_discards_in_flight_thumbnails_and_old_pointer_events() {
     use timeline::{Control::*, Target};
-    let mut viewer = selected_point().await;
-    let mut stream = open_batch_point(&mut viewer).await;
-    let _ = viewer.update(Message::FirstFrame);
-    let Event::Timeline { revision, .. } = reply(&mut viewer, &mut stream).await else {
-        panic!()
-    };
+    let (mut viewer, mut stream) = open_batch_point().await;
+    let (revision, _) = request_timeline(&mut viewer, &mut stream).await;
     let mark = Some(Target::Frame {
         index: 1,
         channel: None,
@@ -309,8 +281,7 @@ async fn zoom_discards_in_flight_thumbnails_and_old_pointer_events() {
         reply(&mut viewer, &mut stream).await,
         Event::Thumbnail { index: 1, .. }
     ));
-    let p = viewer.preview.as_ref().unwrap();
-    assert!(p.timeline.thumbnail().is_none());
+    assert!(preview(&viewer).timeline.thumbnail().is_none());
     let Event::Timeline { revision: new, .. } = reply(&mut viewer, &mut stream).await else {
         panic!()
     };
@@ -318,7 +289,22 @@ async fn zoom_discards_in_flight_thumbnails_and_old_pointer_events() {
     viewer.inspector(Action::Timeline(Hover(revision, mark)));
     viewer.inspector(Action::Timeline(Pick(revision, 1)));
     viewer.inspector(Action::Timeline(Pick(new, 2)));
-    assert!(matches!(reply(&mut viewer, &mut stream).await, Event::Frame(f) if f.index == 2));
+    assert_eq!(next_frame(&mut viewer, &mut stream).await.index, 2);
+}
+
+fn add_script(viewer: &mut Viewer, source: &str) {
+    let _ = viewer.update(Message::Parameters(parameters::Message::AddStep(
+        PreprocessStep::Script {
+            source: source.into(),
+        },
+    )));
+}
+
+async fn preview_frame(viewer: &mut Viewer, stream: &mut Replies) -> FrameView {
+    let Event::Preview { result, .. } = reply(viewer, stream).await else {
+        panic!("expected Preview");
+    };
+    result.unwrap().frame
 }
 
 fn flush_edits(viewer: &mut Viewer) {
@@ -330,9 +316,8 @@ fn flush_edits(viewer: &mut Viewer) {
 #[tokio::test]
 async fn edits_preview_only_the_latest_draft_across_navigation_and_reset() {
     use numass_processing::process::Algorithm;
-    let mut viewer = selected_point().await;
-    let mut stream = open_batch_point(&mut viewer).await;
-    let p = viewer.preview.as_ref().unwrap();
+    let (mut viewer, mut stream) = open_batch_point().await;
+    let p = preview(&viewer);
     let applied = p.applied.clone();
     let counts = (p.events, p.nav.matches.clone(), p.nav.empty.clone());
     let edit = |threshold| {
@@ -347,13 +332,9 @@ async fn edits_preview_only_the_latest_draft_across_navigation_and_reset() {
         viewer.chart.is_none(),
         "never leave the previous waveform under a new draft"
     );
-    assert!(viewer.preview.as_ref().unwrap().phase == Phase::Idle);
     flush_edits(&mut viewer);
-    assert!(matches!(
-        reply(&mut viewer, &mut stream).await,
-        Event::Preview { result: Ok(_), .. }
-    ));
-    let p = viewer.preview.as_ref().unwrap();
+    preview_frame(&mut viewer, &mut stream).await;
+    let p = preview(&viewer);
     assert!(p.log.contains("threshold: 12"), "{}", p.log);
     assert_eq!(p.applied, applied);
     assert_eq!(
@@ -362,44 +343,24 @@ async fn edits_preview_only_the_latest_draft_across_navigation_and_reset() {
     );
     assert!(p.spectrum.is_some());
     viewer.seek(1);
-    assert!(
-        matches!(reply(&mut viewer, &mut stream).await, Event::Preview { result: Ok(f), .. } if f.frame.index == 1)
-    );
-    assert!(
-        viewer
-            .preview
-            .as_ref()
-            .unwrap()
-            .log
-            .contains("threshold: 12")
-    );
+    assert_eq!(preview_frame(&mut viewer, &mut stream).await.index, 1);
+    assert!(preview(&viewer).log.contains("threshold: 12"));
     let _ = viewer.update(Message::Reset);
-    assert!(matches!(reply(&mut viewer, &mut stream).await, Event::Frame(f) if f.index == 1));
-    assert!(
-        !viewer
-            .preview
-            .as_ref()
-            .unwrap()
-            .log
-            .contains("threshold: 12")
-    );
+    assert_eq!(next_frame(&mut viewer, &mut stream).await.index, 1);
+    assert!(!preview(&viewer).log.contains("threshold: 12"));
 }
 
 #[tokio::test]
 async fn changed_script_runs_only_on_explicit_request_and_only_on_this_frame() {
-    let mut viewer = selected_point().await;
-    let mut stream = open_batch_point(&mut viewer).await;
-    let _ = viewer.update(Message::Parameters(parameters::Message::AddStep(
-        PreprocessStep::Script {
-            source: "return function(frame, trace) host.log(trace, {message = 'one frame'}) end"
-                .into(),
-        },
-    )));
-    flush_edits(&mut viewer);
-    assert!(
-        matches!(reply(&mut viewer, &mut stream).await, Event::Preview { result: Ok(f), .. } if f.frame.details.is_none())
+    let (mut viewer, mut stream) = open_batch_point().await;
+    add_script(
+        &mut viewer,
+        "return function(frame, trace) host.log(trace, {message = 'one frame'}) end",
     );
-    let p = viewer.preview.as_ref().unwrap();
+    flush_edits(&mut viewer);
+    let raw = preview_frame(&mut viewer, &mut stream).await;
+    assert!(raw.details.is_none());
+    let p = preview(&viewer);
     assert!(
         p.trial
             .requires_apply
@@ -409,132 +370,71 @@ async fn changed_script_runs_only_on_explicit_request_and_only_on_this_frame() {
     );
     assert!(p.log.is_empty() && viewer.chart.is_some());
     viewer.inspector(Action::RunOnFrame);
-    assert!(
-        !viewer.preview.as_ref().unwrap().can_apply(),
-        "isolated request in flight"
-    );
-    assert!(
-        matches!(reply(&mut viewer, &mut stream).await, Event::Preview { result: Ok(f), .. } if f.frame.details.is_some())
-    );
-    assert!(viewer.preview.as_ref().unwrap().log.contains("one frame"));
+    assert!(!preview(&viewer).can_apply(), "isolated request in flight");
+    let trial = preview_frame(&mut viewer, &mut stream).await;
+    assert!(trial.details.is_some());
+    assert!(preview(&viewer).log.contains("one frame"));
     viewer.inspector(Action::ToggleLog);
     viewer.seek(1);
-    assert!(
-        matches!(reply(&mut viewer, &mut stream).await, Event::Preview { result: Ok(f), .. } if f.frame.index == 1 && f.frame.details.is_none())
-    );
-    assert!(viewer.preview.as_ref().unwrap().log.is_empty());
+    let next = preview_frame(&mut viewer, &mut stream).await;
+    assert_eq!(next.index, 1);
+    assert!(next.details.is_none());
+    assert!(preview(&viewer).log.is_empty());
     let _ = viewer.update(Message::Inspector(Action::Apply));
-    assert!(matches!(
-        reply(&mut viewer, &mut stream).await,
-        Event::Processed(Ok(_))
-    ));
-    assert!(matches!(
-        reply(&mut viewer, &mut stream).await,
-        Event::Selected(_)
-    ));
-    assert!(matches!(
-        reply(&mut viewer, &mut stream).await,
-        Event::Frame(_)
-    ));
+    processed_frame(&mut viewer, &mut stream).await;
     viewer.seek(2);
-    assert!(matches!(
-        reply(&mut viewer, &mut stream).await,
-        Event::Frame(_)
-    ));
-    assert_eq!(
-        viewer
-            .preview
-            .as_ref()
-            .unwrap()
-            .log
-            .matches("one frame")
-            .count(),
-        1
-    );
+    next_frame(&mut viewer, &mut stream).await;
+    assert_eq!(preview(&viewer).log.matches("one frame").count(), 1);
 }
 
 #[tokio::test]
-async fn edits_while_opening_are_previewed_after_the_first_applied_frame() {
-    let mut viewer = selected_point().await;
-    let batch = viewer.update(Message::Apply);
-    deliver(&mut viewer, batch).await;
-    let mut stream = into_stream(viewer.update(Message::Sample)).unwrap();
-    let kev = !viewer.run.applied.process.convert_to_kev;
-    let _ = viewer.update(Message::Parameters(parameters::Message::Kev(kev)));
-    flush_edits(&mut viewer);
-    ready(&mut viewer, &mut stream).await;
-    assert!(matches!(
-        reply(&mut viewer, &mut stream).await,
-        Event::Processed(Ok(_))
-    ));
-    assert!(matches!(
-        reply(&mut viewer, &mut stream).await,
-        Event::Selected(_)
-    ));
-    assert!(matches!(
-        reply(&mut viewer, &mut stream).await,
-        Event::Frame(_)
-    ));
-    let p = viewer.preview.as_ref().unwrap();
-    assert_eq!(p.applied.as_ref(), Some(&viewer.run.applied));
-    assert!(matches!(p.phase, Phase::Preview(_)));
-    assert!(
-        matches!(reply(&mut viewer, &mut stream).await, Event::Preview { result: Ok(f), .. }
-        if f.frame.details.as_ref().is_some_and(|d| d.kev == kev))
-    );
-}
-
-#[tokio::test]
-async fn edits_during_first_selection_do_not_replace_the_applied_snapshot() {
-    let mut viewer = selected_point().await;
-    let batch = viewer.update(Message::Apply);
-    deliver(&mut viewer, batch).await;
-    let mut stream = into_stream(viewer.update(Message::Sample)).unwrap();
-    ready(&mut viewer, &mut stream).await;
-    assert!(matches!(
-        reply(&mut viewer, &mut stream).await,
-        Event::Processed(Ok(_))
-    ));
-    let applied = viewer.run.applied.clone();
-    let _ = viewer.update(Message::Parameters(parameters::Message::Kev(
-        !applied.process.convert_to_kev,
-    )));
-    flush_edits(&mut viewer);
-    assert!(matches!(
-        reply(&mut viewer, &mut stream).await,
-        Event::Selected(_)
-    ));
-    assert!(matches!(
-        reply(&mut viewer, &mut stream).await,
-        Event::Frame(_)
-    ));
-    assert!(matches!(
-        reply(&mut viewer, &mut stream).await,
-        Event::Preview { result: Ok(_), .. }
-    ));
-    let p = viewer.preview.as_ref().unwrap();
-    assert_eq!(p.applied.as_ref(), Some(&applied));
-    assert_ne!(
-        p.frame.as_ref().unwrap().details.as_ref().unwrap().kev,
-        p.band_kev
-    );
+async fn edits_during_opening_or_first_selection_preview_without_replacing_the_snapshot() {
+    for edit_while_opening in [true, false] {
+        let mut viewer = applied_point().await;
+        let mut stream = into_stream(viewer.update(Message::Inspect)).unwrap();
+        let applied = viewer.run.applied.clone();
+        let kev = !applied.process.convert_to_kev;
+        let edit = |viewer: &mut Viewer| {
+            let _ = viewer.update(Message::Parameters(parameters::Message::Kev(kev)));
+            flush_edits(viewer);
+        };
+        if edit_while_opening {
+            edit(&mut viewer);
+        }
+        ready(&mut viewer, &mut stream).await;
+        processed(&mut viewer, &mut stream).await;
+        if !edit_while_opening {
+            edit(&mut viewer);
+        }
+        selected_events(&mut viewer, &mut stream).await;
+        next_frame(&mut viewer, &mut stream).await;
+        let p = preview(&viewer);
+        assert_eq!(p.applied.as_ref(), Some(&viewer.run.applied));
+        assert!(matches!(p.phase, Phase::Preview(_)));
+        let draft = preview_frame(&mut viewer, &mut stream).await;
+        assert_eq!(draft.details.unwrap().kev, kev);
+        let p = preview(&viewer);
+        assert_eq!(p.applied.as_ref(), Some(&applied));
+        assert_ne!(
+            p.frame.as_ref().unwrap().details.as_ref().unwrap().kev,
+            p.band_kev
+        );
+    }
 }
 
 #[tokio::test]
 async fn experimental_failure_is_local_and_superseded_errors_are_discarded() {
-    let mut viewer = selected_point().await;
-    let mut stream = open_batch_point(&mut viewer).await;
-    let _ = viewer.update(Message::Parameters(parameters::Message::AddStep(
-        PreprocessStep::Script {
-            source: "return function(frame) error('frame failure') end".into(),
-        },
-    )));
+    let (mut viewer, mut stream) = open_batch_point().await;
+    add_script(
+        &mut viewer,
+        "return function(frame) error('frame failure') end",
+    );
     viewer.inspector(Action::RunOnFrame);
     assert!(matches!(
         reply(&mut viewer, &mut stream).await,
         Event::Preview { result: Err(_), .. }
     ));
-    let p = viewer.preview.as_ref().unwrap();
+    let p = preview(&viewer);
     assert!(p.status.contains("frame failure"));
     assert!(p.error.is_none() && p.spectrum.is_some() && p.navigable());
     assert!(p.log.is_empty() && viewer.chart.is_none());
@@ -545,24 +445,16 @@ async fn experimental_failure_is_local_and_superseded_errors_are_discarded() {
         reply(&mut viewer, &mut stream).await,
         Event::Preview { result: Err(_), .. }
     ));
-    assert!(
-        !viewer
-            .preview
-            .as_ref()
-            .unwrap()
-            .status
-            .contains("frame failure")
-    );
-    assert!(
-        matches!(reply(&mut viewer, &mut stream).await, Event::Preview { result: Ok(f), .. } if f.frame.index == 2 && f.frame.details.is_none())
-    );
+    assert!(!preview(&viewer).status.contains("frame failure"));
+    let latest = preview_frame(&mut viewer, &mut stream).await;
+    assert_eq!(latest.index, 2);
+    assert!(latest.details.is_none());
     assert!(viewer.chart.is_some());
 }
 
 #[tokio::test]
 async fn point_apply_snapshots_the_draft_and_reset_targets_the_current_screen() {
-    let mut viewer = selected_point().await;
-    let mut stream = open_batch_point(&mut viewer).await;
+    let (mut viewer, mut stream) = open_batch_point().await;
     let batch = viewer.run.applied.clone();
     let result = viewer.run.files[&0].result.clone().unwrap();
     let _ = viewer.update(Message::Parameters(parameters::Message::Bins("113".into())));
@@ -573,20 +465,12 @@ async fn point_apply_snapshots_the_draft_and_reset_targets_the_current_screen() 
         viewer.chart.is_none(),
         "must hide stale waveforms during Apply"
     );
-    assert!(viewer.preview.as_ref().unwrap().spectrum.is_none());
+    assert!(preview(&viewer).spectrum.is_none());
     let _ = viewer.update(Message::Parameters(parameters::Message::Bins("129".into())));
     let _ = viewer.update(Message::Inspector(Action::Apply));
-    assert!(
-        matches!(reply(&mut viewer, &mut stream).await, Event::Processed(Ok(p)) if p.histogram.x.len() == 113)
-    );
-    assert!(matches!(
-        reply(&mut viewer, &mut stream).await,
-        Event::Selected(_)
-    ));
-    assert!(matches!(
-        reply(&mut viewer, &mut stream).await,
-        Event::Frame(_)
-    ));
+    assert_eq!(processed(&mut viewer, &mut stream).await.x.len(), 113);
+    selected_events(&mut viewer, &mut stream).await;
+    next_frame(&mut viewer, &mut stream).await;
     assert_eq!(viewer.parameters.settings().unwrap().histogram.bins, 129);
     let _ = viewer.update(Message::Reset);
     assert_eq!(viewer.parameters.settings().unwrap(), draft);
@@ -605,73 +489,59 @@ async fn point_apply_snapshots_the_draft_and_reset_targets_the_current_screen() 
 async fn empty_frames_follow_applied_processing_not_the_spectrum_band() {
     use numass_processing::postprocess::PostProcessStep;
 
-    let mut viewer = selected_point().await;
-    let mut stream = open_batch_point(&mut viewer).await;
+    let (mut viewer, mut stream) = open_batch_point().await;
     let band = Some(1e20..2e20);
     viewer.change_band(band.clone());
-    assert!(matches!(reply(&mut viewer, &mut stream).await, Event::Selected(s) if s.events == 0));
+    assert_eq!(selected_events(&mut viewer, &mut stream).await, 0);
     let _ = viewer.update(Message::Parameters(parameters::Message::Append(
         PostProcessStep::SuppressBelowAmplitude { threshold: 1e10 },
     )));
     let _ = viewer.update(Message::Inspector(Action::Apply));
-    assert!(matches!(
-        reply(&mut viewer, &mut stream).await,
-        Event::Processed(Ok(_))
-    ));
-    assert!(matches!(reply(&mut viewer, &mut stream).await, Event::Selected(s) if s.events == 0));
+    processed(&mut viewer, &mut stream).await;
+    assert_eq!(selected_events(&mut viewer, &mut stream).await, 0);
     viewer.inspector(Action::Mode(FrameMode::Empty));
-    let p = viewer.preview.as_ref().unwrap();
+    let p = preview(&viewer);
     assert_eq!(p.nav.slider_len(), 31);
     assert_eq!(p.band, band);
-    assert!(matches!(reply(&mut viewer, &mut stream).await, Event::Frame(f) if f.index == 0));
+    assert_eq!(next_frame(&mut viewer, &mut stream).await.index, 0);
     viewer.inspector(Action::Step {
         forward: true,
         physical: false,
     });
-    assert!(matches!(reply(&mut viewer, &mut stream).await, Event::Frame(f) if f.index == 1));
+    assert_eq!(next_frame(&mut viewer, &mut stream).await.index, 1);
     viewer.inspector(Action::Clear);
-    assert!(matches!(reply(&mut viewer, &mut stream).await, Event::Selected(s) if s.events == 0));
-    assert!(matches!(reply(&mut viewer, &mut stream).await, Event::Frame(f) if f.index == 1));
+    assert_eq!(selected_events(&mut viewer, &mut stream).await, 0);
+    assert_eq!(next_frame(&mut viewer, &mut stream).await.index, 1);
     let chart_id = viewer.chart_id;
     viewer.inspector(Action::Mode(FrameMode::All));
     assert_eq!(viewer.chart_id, chart_id);
     viewer.inspector(Action::Mode(FrameMode::Matches));
-    let p = viewer.preview.as_ref().unwrap();
+    let p = preview(&viewer);
     assert_eq!(p.nav.current, None);
     assert_eq!(p.status, "No matching frames");
 }
 
 #[tokio::test]
 async fn applying_preserves_a_physical_frame_outside_the_band_and_clears_incompatible_units() {
-    let mut viewer = selected_point().await;
-    let mut stream = open_batch_point(&mut viewer).await;
+    let (mut viewer, mut stream) = open_batch_point().await;
     viewer.change_band(Some(1e20..2e20));
-    assert!(matches!(reply(&mut viewer, &mut stream).await, Event::Selected(s) if s.events == 0));
+    assert_eq!(selected_events(&mut viewer, &mut stream).await, 0);
     viewer.inspector(Action::Mode(FrameMode::All));
-    assert!(matches!(
-        reply(&mut viewer, &mut stream).await,
-        Event::Frame(_)
-    ));
+    next_frame(&mut viewer, &mut stream).await;
     viewer.seek(9);
-    assert!(matches!(reply(&mut viewer, &mut stream).await, Event::Frame(f) if f.index == 9));
+    assert_eq!(next_frame(&mut viewer, &mut stream).await.index, 9);
     let _ = viewer.update(Message::Inspector(Action::Apply));
-    assert!(matches!(
-        reply(&mut viewer, &mut stream).await,
-        Event::Processed(Ok(_))
-    ));
-    assert!(matches!(reply(&mut viewer, &mut stream).await, Event::Selected(s) if s.events == 0));
-    assert_eq!(viewer.preview.as_ref().unwrap().nav.current, Some(9));
-    assert!(matches!(reply(&mut viewer, &mut stream).await, Event::Frame(f) if f.index == 9));
+    processed(&mut viewer, &mut stream).await;
+    assert_eq!(selected_events(&mut viewer, &mut stream).await, 0);
+    assert_eq!(preview(&viewer).nav.current, Some(9));
+    assert_eq!(next_frame(&mut viewer, &mut stream).await.index, 9);
     let kev = viewer.run.applied.process.convert_to_kev;
     let _ = viewer.update(Message::Parameters(parameters::Message::Kev(!kev)));
     let _ = viewer.update(Message::Inspector(Action::Apply));
-    assert!(matches!(
-        reply(&mut viewer, &mut stream).await,
-        Event::Processed(Ok(_))
-    ));
-    assert!(matches!(reply(&mut viewer, &mut stream).await, Event::Selected(s) if s.events > 0));
-    assert!(matches!(reply(&mut viewer, &mut stream).await, Event::Frame(f) if f.index == 9));
-    let p = viewer.preview.as_ref().unwrap();
+    processed(&mut viewer, &mut stream).await;
+    assert!(selected_events(&mut viewer, &mut stream).await > 0);
+    assert_eq!(next_frame(&mut viewer, &mut stream).await.index, 9);
+    let p = preview(&viewer);
     assert!(p.band.is_none() && p.min.is_empty() && p.max.is_empty());
     assert_eq!(p.nav.mode, FrameMode::All);
     assert!(p.notice.contains("units changed"));
@@ -679,164 +549,103 @@ async fn applying_preserves_a_physical_frame_outside_the_band_and_clears_incompa
 
 #[tokio::test]
 async fn changed_timestamps_reopen_and_locate_the_original_frame() {
-    let mut viewer = selected_point().await;
-    let mut stream = open_batch_point(&mut viewer).await;
+    let (mut viewer, mut stream) = open_batch_point().await;
     viewer.seek(7);
-    let Event::Frame(frame) = reply(&mut viewer, &mut stream).await else {
-        panic!()
-    };
-    let generation = viewer.preview.as_ref().unwrap().generation;
+    let origin = next_frame(&mut viewer, &mut stream).await.origin;
+    let generation = preview(&viewer).generation;
     let repair = viewer.run.applied.preprocess.timestamps.repair;
     let _ = viewer.update(Message::Parameters(parameters::Message::Repair(!repair)));
     let task = viewer.update(Message::Inspector(Action::Apply));
-    assert_ne!(viewer.preview.as_ref().unwrap().generation, generation);
+    assert_ne!(preview(&viewer).generation, generation);
     viewer.inspection_event(generation, Event::Failed("stale".into()));
-    assert!(viewer.preview.as_ref().unwrap().error.is_none());
+    assert!(preview(&viewer).error.is_none());
     let mut reopened = into_stream(task).unwrap();
-    ready(&mut viewer, &mut reopened).await;
-    assert!(matches!(
-        reply(&mut viewer, &mut reopened).await,
-        Event::Located(Some(_))
-    ));
-    assert!(matches!(
-        reply(&mut viewer, &mut reopened).await,
-        Event::Processed(Ok(_))
-    ));
-    assert!(matches!(
-        reply(&mut viewer, &mut reopened).await,
-        Event::Selected(_)
-    ));
-    assert!(
-        matches!(reply(&mut viewer, &mut reopened).await, Event::Frame(f) if f.origin == frame.origin)
-    );
-    assert_eq!(
-        viewer
-            .preview
-            .as_ref()
-            .unwrap()
-            .applied
-            .as_ref()
-            .unwrap()
-            .preprocess
-            .timestamps
-            .repair,
-        !repair
-    );
+    reopened_frame(&mut viewer, &mut reopened, origin).await;
+    let applied = preview(&viewer).applied.as_ref().unwrap();
+    assert_eq!(applied.preprocess.timestamps.repair, !repair);
 }
 
 #[tokio::test]
 async fn retry_after_worker_loss_keeps_the_last_visible_frame() {
-    let mut viewer = selected_point().await;
-    let mut stream = open_batch_point(&mut viewer).await;
+    let (mut viewer, mut stream) = open_batch_point().await;
     viewer.seek(8);
-    let Event::Frame(frame) = reply(&mut viewer, &mut stream).await else {
-        panic!()
-    };
-    let generation = viewer.preview.as_ref().unwrap().generation;
+    let origin = next_frame(&mut viewer, &mut stream).await.origin;
+    let generation = preview(&viewer).generation;
     viewer.inspection_event(generation, Event::Failed("lost worker".into()));
     assert!(viewer.chart.is_none());
     let mut reopened = into_stream(viewer.update(Message::Inspector(Action::Apply))).unwrap();
-    ready(&mut viewer, &mut reopened).await;
-    assert!(matches!(
-        reply(&mut viewer, &mut reopened).await,
-        Event::Located(Some(8))
-    ));
-    assert!(matches!(
-        reply(&mut viewer, &mut reopened).await,
-        Event::Processed(Ok(_))
-    ));
-    assert!(matches!(
-        reply(&mut viewer, &mut reopened).await,
-        Event::Selected(_)
-    ));
-    assert!(
-        matches!(reply(&mut viewer, &mut reopened).await, Event::Frame(f) if f.origin == frame.origin)
-    );
+    assert_eq!(reopened_frame(&mut viewer, &mut reopened, origin).await, 8);
 }
 
 #[tokio::test]
 async fn failed_apply_keeps_the_last_successful_snapshot_for_retry() {
-    let mut viewer = selected_point().await;
-    let mut stream = open_batch_point(&mut viewer).await;
+    let (mut viewer, mut stream) = open_batch_point().await;
     let batch = viewer.run.applied.clone();
     let _ = viewer.update(Message::Parameters(parameters::Message::Bins("0".into())));
     let _ = viewer.update(Message::Inspector(Action::Apply));
-    let p = viewer.preview.as_ref().unwrap();
+    let p = preview(&viewer);
     assert!(p.error.is_some() && !p.navigable() && p.spectrum.is_none());
     assert!(viewer.chart.is_none() && p.log.is_empty());
     let _ = viewer.update(Message::Reset);
-    let _ = viewer.update(Message::Parameters(parameters::Message::AddStep(
-        PreprocessStep::Script {
-            source: "return function(frame) error('failed point') end".into(),
-        },
-    )));
+    add_script(
+        &mut viewer,
+        "return function(frame) error('failed point') end",
+    );
     let _ = viewer.update(Message::Inspector(Action::Apply));
     assert!(
         matches!(reply(&mut viewer, &mut stream).await, Event::Processed(Err(e)) if e.contains("failed point"))
     );
-    let p = viewer.preview.as_ref().unwrap();
+    let p = preview(&viewer);
     assert!(p.spectrum.is_none() && !p.navigable() && p.can_apply());
     assert_eq!(p.applied.as_ref(), Some(&batch));
     let _ = viewer.update(Message::Reset);
     assert_eq!(viewer.parameters.settings().unwrap(), *batch);
     let _ = viewer.update(Message::Inspector(Action::Apply));
-    assert!(matches!(
-        reply(&mut viewer, &mut stream).await,
-        Event::Processed(Ok(_))
-    ));
-    assert!(matches!(
-        reply(&mut viewer, &mut stream).await,
-        Event::Selected(_)
-    ));
-    assert!(matches!(
-        reply(&mut viewer, &mut stream).await,
-        Event::Frame(_)
-    ));
+    processed_frame(&mut viewer, &mut stream).await;
     assert!(viewer.chart.is_some());
-    assert!(viewer.preview.as_ref().unwrap().navigable());
+    assert!(preview(&viewer).navigable());
+}
+
+async fn open_catalog_point(
+    viewer: &mut Viewer,
+) -> impl Stream<Item = iced_runtime::Action<Message>> + Unpin + use<> {
+    let node = viewer.catalog.selected_files()[0].0;
+    let mut stream =
+        into_stream(viewer.update(Message::Catalog(0, catalog::Message::Inspect(node)))).unwrap();
+    ready(viewer, &mut stream).await;
+    stream
 }
 
 #[tokio::test]
 async fn display_changes_keep_the_current_log_and_never_request_a_new_trace() {
     let mut viewer = selected_point().await;
-    let node = viewer.catalog.selected_files()[0].0;
-    let mut stream =
-        into_stream(viewer.update(Message::Catalog(0, catalog::Message::Inspect(node)))).unwrap();
-    ready(&mut viewer, &mut stream).await;
-    assert!(matches!(
-        reply(&mut viewer, &mut stream).await,
-        Event::Processed(Ok(_))
-    ));
-    assert!(matches!(
-        reply(&mut viewer, &mut stream).await,
-        Event::Selected(_)
-    ));
-    assert!(matches!(reply(&mut viewer, &mut stream).await, Event::Frame(f) if f.index == 0));
-    let log = viewer.preview.as_ref().unwrap().log.clone();
+    let mut stream = open_catalog_point(&mut viewer).await;
+    assert_eq!(processed_frame(&mut viewer, &mut stream).await.index, 0);
+    let log = preview(&viewer).log.clone();
     assert!(log.contains("extracted events"));
     viewer.inspector(Action::ToggleLog);
     for layer in [Layer::Pre, Layer::Process, Layer::Post] {
         viewer.inspector(Action::ToggleLayer(layer));
     }
     assert!(viewer.chart.is_none(), "raw must be opt-in");
-    assert_eq!(viewer.preview.as_ref().unwrap().log, log);
+    assert_eq!(preview(&viewer).log, log);
     viewer.inspector(Action::ToggleLayer(Layer::Raw));
     assert!(viewer.chart.is_some());
-    let channels = viewer.preview.as_ref().unwrap().channels.clone();
+    let channels = preview(&viewer).channels.clone();
     assert!(!channels.is_empty());
     for &channel in &channels {
         viewer.inspector(Action::ToggleChannel(channel));
     }
     assert!(viewer.chart.is_none());
-    assert_eq!(viewer.preview.as_ref().unwrap().log, log);
+    assert_eq!(preview(&viewer).log, log);
     viewer.seek(1);
-    assert!(viewer.preview.as_ref().unwrap().log.is_empty());
-    assert!(matches!(reply(&mut viewer, &mut stream).await, Event::Frame(f) if f.index == 1));
+    assert!(preview(&viewer).log.is_empty());
+    assert_eq!(next_frame(&mut viewer, &mut stream).await.index, 1);
     assert_eq!(viewer.waveform.hidden, channels);
     viewer.seek(0);
-    assert!(matches!(reply(&mut viewer, &mut stream).await, Event::Frame(f) if f.index == 0));
+    assert_eq!(next_frame(&mut viewer, &mut stream).await.index, 0);
     assert!(viewer.chart.is_none());
-    assert_eq!(viewer.preview.as_ref().unwrap().log, log);
+    assert_eq!(preview(&viewer).log, log);
     viewer.inspector(Action::ToggleChannel(*channels.first().unwrap()));
     assert!(viewer.chart.is_some());
     let _ = viewer.update(Message::Back);
@@ -885,64 +694,40 @@ fn hiding_a_channel_keeps_unscoped_diagnostics_without_any_signal() {
 
 #[tokio::test]
 async fn inspecting_a_result_processes_once_before_selecting_frames() {
-    let mut viewer = selected_point().await;
-    let batch = viewer.update(Message::Apply);
-    deliver(&mut viewer, batch).await;
-    let _ = viewer.update(Message::Parameters(parameters::Message::AddStep(
-        PreprocessStep::Script {
-            source: "return function(frame) error('unapplied draft') end".into(),
-        },
-    )));
-    let mut stream = into_stream(viewer.update(Message::Sample)).unwrap();
-    assert!(
-        viewer
-            .parameters
-            .differs_from(&viewer.preview.as_ref().unwrap().settings)
+    let mut viewer = applied_point().await;
+    add_script(
+        &mut viewer,
+        "return function(frame) error('unapplied draft') end",
     );
+    let mut stream = into_stream(viewer.update(Message::Inspect)).unwrap();
+    assert!(viewer.parameters.differs_from(&preview(&viewer).settings));
     ready(&mut viewer, &mut stream).await;
-    let Event::Processed(Ok(processed)) = reply(&mut viewer, &mut stream).await else {
-        panic!("expected the applied pipeline, not the Luau draft");
-    };
-    assert_eq!(
-        processed.histogram.channels,
-        viewer.run.files[&0]
-            .result
-            .as_ref()
-            .unwrap()
-            .histogram
-            .channels
-    );
-    assert!(matches!(
-        reply(&mut viewer, &mut stream).await,
-        Event::Selected(_)
-    ));
+    let histogram = processed(&mut viewer, &mut stream).await;
+    let batch = viewer.run.files[&0].result.as_ref().unwrap();
+    assert_eq!(histogram.channels, batch.histogram.channels);
+    selected_events(&mut viewer, &mut stream).await;
     let _ = viewer.update(Message::Back);
 }
 
 #[tokio::test]
 async fn empty_band_keeps_spectrum_and_only_latest_selection_requests_a_frame() {
-    let mut viewer = selected_point().await;
-    let batch = viewer.update(Message::Apply);
-    deliver(&mut viewer, batch).await;
+    let mut viewer = applied_point().await;
     let band = Some(1e20..2e20);
     let _ = viewer.update(Message::HistogramBand(viewer.chart_id, band.clone()));
-    let mut stream = into_stream(viewer.update(Message::Sample)).unwrap();
+    let mut stream = into_stream(viewer.update(Message::Inspect)).unwrap();
     ready(&mut viewer, &mut stream).await;
-    assert!(matches!(
-        reply(&mut viewer, &mut stream).await,
-        Event::Processed(Ok(_))
-    ));
-    assert!(matches!(reply(&mut viewer, &mut stream).await, Event::Selected(s) if s.events == 0));
-    let p = viewer.preview.as_ref().unwrap();
+    processed(&mut viewer, &mut stream).await;
+    assert_eq!(selected_events(&mut viewer, &mut stream).await, 0);
+    let p = preview(&viewer);
     assert_eq!(p.nav.current, None);
-    assert_eq!(p.spectrum.as_ref().unwrap().band(), band);
+    assert!(matches!(&p.spectrum, Some(Ok(chart)) if chart.band() == band));
     assert!(viewer.chart.is_none());
     viewer.inspector(Action::Mode(FrameMode::All));
-    assert!(matches!(reply(&mut viewer, &mut stream).await, Event::Frame(f) if f.index == 0));
+    assert_eq!(next_frame(&mut viewer, &mut stream).await.index, 0);
     assert!(viewer.chart.is_some());
     viewer.inspector(Action::EditMin("NaN".into()));
     viewer.inspector(Action::Set);
-    assert_eq!(viewer.preview.as_ref().unwrap().band, band);
+    assert_eq!(preview(&viewer).band, band);
 
     viewer.inspector(Action::Clear);
     for max in ["3e20", "4e20"] {
@@ -950,82 +735,75 @@ async fn empty_band_keeps_spectrum_and_only_latest_selection_requests_a_frame() 
         viewer.inspector(Action::EditMax(max.into()));
         viewer.inspector(Action::Set);
     }
-    assert!(matches!(reply(&mut viewer, &mut stream).await, Event::Selected(s) if s.events > 0));
+    assert!(selected_events(&mut viewer, &mut stream).await > 0);
     assert!(
-        viewer.preview.as_ref().unwrap().nav.matches.is_empty(),
+        preview(&viewer).nav.matches.is_empty(),
         "obsolete selection published"
     );
     assert!(viewer.chart.is_none());
-    assert!(matches!(reply(&mut viewer, &mut stream).await, Event::Selected(s) if s.events == 0));
-    let p = viewer.preview.as_ref().unwrap();
+    assert_eq!(selected_events(&mut viewer, &mut stream).await, 0);
+    let p = preview(&viewer);
     assert_eq!(p.band, Some(1e20..4e20));
     assert_eq!(p.nav.current, None);
     viewer.inspector(Action::Clear);
-    assert!(matches!(
-        reply(&mut viewer, &mut stream).await,
-        Event::Selected(_)
-    ));
-    assert!(matches!(
-        reply(&mut viewer, &mut stream).await,
-        Event::Frame(_)
-    ));
-    assert_eq!(
-        viewer.preview.as_ref().unwrap().nav.target_position(),
-        Some(0)
-    );
+    selected_events(&mut viewer, &mut stream).await;
+    next_frame(&mut viewer, &mut stream).await;
+    assert_eq!(preview(&viewer).nav.target_position(), Some(0));
     let _ = viewer.update(Message::Back);
     assert_eq!(viewer.chart.as_ref().unwrap().band(), band);
+}
+
+async fn pending_confirmation(
+    viewer: &mut Viewer,
+) -> impl Stream<Item = iced_runtime::Action<Message>> + Unpin + use<> {
+    add_script(
+        viewer,
+        "return function(frame) error('intentional failure') end",
+    );
+    let stream = open_catalog_point(viewer).await;
+    assert!(preview(viewer).phase == Phase::ConfirmScript);
+    stream
 }
 
 #[tokio::test]
 async fn draft_script_needs_confirmation_and_failure_still_allows_raw_navigation() {
     let mut viewer = selected_point().await;
-    let _ = viewer.update(Message::Parameters(parameters::Message::AddStep(
-        PreprocessStep::Script {
-            source: "return function(frame) error('intentional failure') end".into(),
-        },
-    )));
-    let node = viewer.catalog.selected_files()[0].0;
-    let mut stream =
-        into_stream(viewer.update(Message::Catalog(0, catalog::Message::Inspect(node)))).unwrap();
-    ready(&mut viewer, &mut stream).await;
-    assert!(viewer.preview.as_ref().unwrap().phase == Phase::ConfirmScript);
+    let mut stream = pending_confirmation(&mut viewer).await;
     viewer.inspector(Action::Process);
     assert!(
         matches!(reply(&mut viewer, &mut stream).await, Event::Processed(Err(e)) if e.contains("intentional failure"))
     );
     viewer.inspector(Action::Raw);
-    assert!(matches!(reply(&mut viewer, &mut stream).await, Event::Frame(f) if f.index == 0));
+    assert_eq!(next_frame(&mut viewer, &mut stream).await.index, 0);
     viewer.inspector(Action::Step {
         forward: true,
         physical: false,
     });
-    assert!(matches!(reply(&mut viewer, &mut stream).await, Event::Frame(f) if f.index == 1));
+    assert_eq!(next_frame(&mut viewer, &mut stream).await.index, 1);
     assert!(viewer.chart.is_some());
     let _ = viewer.update(Message::Back);
     assert!(stream.next().await.is_none());
 }
+
 #[tokio::test]
 async fn explicit_band_belongs_to_the_histogram_of_one_run() {
-    let mut viewer = selected_point().await;
-    let task = viewer.update(Message::Apply);
-    deliver(&mut viewer, task).await;
+    let mut viewer = applied_point().await;
     let band = Some(1.25..8.5);
     let _ = viewer.update(Message::HistogramBand(viewer.chart_id, band.clone()));
     for mode in [Mode::Ppt, Mode::Ppv] {
         let _ = viewer.update(Message::Mode(mode));
-        let _open = viewer.update(Message::Sample);
-        assert_eq!(viewer.preview.as_ref().unwrap().band, None);
+        let _open = viewer.update(Message::Inspect);
+        assert_eq!(preview(&viewer).band, None);
         let _ = viewer.update(Message::Back);
     }
     let _ = viewer.update(Message::Mode(Mode::Histogram));
     assert_eq!(viewer.chart.as_ref().unwrap().band(), band);
     let node = viewer.run.files[&0].node;
     let _open = viewer.update(Message::Catalog(0, catalog::Message::Inspect(node)));
-    assert_eq!(viewer.preview.as_ref().unwrap().band, None);
+    assert_eq!(preview(&viewer).band, None);
     let _ = viewer.update(Message::Back);
-    let _open = viewer.update(Message::Sample);
-    assert_eq!(viewer.preview.as_ref().unwrap().band, band);
+    let _open = viewer.update(Message::Inspect);
+    assert_eq!(preview(&viewer).band, band);
     let _ = viewer.update(Message::Back);
     let task = viewer.update(Message::Apply);
     deliver(&mut viewer, task).await;

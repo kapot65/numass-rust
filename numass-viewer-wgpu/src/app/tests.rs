@@ -86,7 +86,7 @@ async fn failed_open_returns_to_batch_and_cannot_poison_a_new_inspection() {
     assert!(viewer.chart.is_none());
     let _ = viewer.update(Message::Back);
     assert!(viewer.can_export());
-    let _open = viewer.update(Message::Sample);
+    let _open = viewer.update(Message::Inspect);
     let _ = viewer.update(Message::Inspection(
         failed,
         crate::inspection::Event::Failed("late".into()),
@@ -103,7 +103,7 @@ async fn frame_is_not_exportable_and_cannot_replace_a_later_plot() {
     assert!(!viewer.can_export());
     deliver(&mut viewer, task).await;
     assert!(viewer.can_export());
-    let task = viewer.update(Message::Sample);
+    let task = viewer.update(Message::Inspect);
     let mut stream = into_stream(task).unwrap();
     let mut seen = Vec::new();
     while let Some(action) = stream.next().await {
@@ -131,7 +131,7 @@ async fn frame_is_not_exportable_and_cannot_replace_a_later_plot() {
     let _ = viewer.update(Message::Back);
     assert!(stream.next().await.is_none());
     let _ = viewer.update(Message::Mode(Mode::Ppv));
-    let frame = viewer.update(Message::Sample);
+    let frame = viewer.update(Message::Inspect);
     let _ = viewer.update(Message::Back);
     let _ = viewer.update(Message::Mode(Mode::Ppt));
     deliver(&mut viewer, frame).await;
@@ -155,7 +155,7 @@ async fn show_first_batch_result_before_processing_finishes() {
     assert_eq!(viewer.run.finished(), 1);
     assert!(viewer.chart.is_some(), "first point should be visible");
     assert!(!viewer.can_export());
-    assert!(viewer.sample_path().is_none());
+    assert!(viewer.inspect_path().is_none());
     while let Some(Action::Output(msg)) = stream.next().await {
         let _ = viewer.update(msg);
     }
@@ -179,7 +179,7 @@ async fn tree_checkboxes_hide_and_restore_cached_results_in_all_modes() {
         let check = catalog::Message::Tree(iced_cube::tree::Event::Check(0, true));
         assert_eq!(viewer.update(Message::Catalog(0, check)).units(), 0);
         assert!(viewer.chart.is_some());
-        assert!(viewer.sample_path().is_some());
+        assert!(viewer.inspect_path().is_some());
     }
 }
 
@@ -228,7 +228,7 @@ async fn last_checked_batch_point_shows_channels_without_losing_the_file_legend(
     assert!(viewer.chart.as_ref().unwrap().batch_lines.is_empty());
     assert_eq!(viewer.saved_batch.as_ref().unwrap().batch_lines.len(), 2);
     assert_eq!(
-        viewer.sample_path(),
+        viewer.inspect_path(),
         Some(viewer.run.files[&0].path.as_path())
     );
     let _ = viewer.update(Message::Mode(Mode::Ppv));
@@ -246,7 +246,7 @@ async fn legend_frame_returns_to_batch_and_ignores_late_reply() {
     let mut viewer = cached_batch(2).await;
     let selected = viewer.catalog.selected();
     let id = viewer.run.id;
-    let _request = viewer.update(Message::SampleFile(id, 1));
+    let _request = viewer.update(Message::InspectFile(id, 1));
     let request_id = viewer.chart_id;
     assert_eq!(
         viewer.preview.as_ref().unwrap().path,
@@ -271,7 +271,7 @@ async fn frame_keeps_the_batch_behind_the_channel_plot() {
         0,
         catalog::Message::Tree(iced_cube::tree::Event::Check(node, false)),
     ));
-    let _frame = viewer.update(Message::Sample);
+    let _frame = viewer.update(Message::Inspect);
     assert!(viewer.preview.is_some());
     assert!(viewer.saved_batch.is_some());
     let _ = viewer.update(Message::Back);
@@ -388,7 +388,7 @@ async fn reload_prunes_only_missing_batch_files_including_pending_ones() {
         assert_eq!(viewer.chart_id, chart, "lost the {mode:?} plot");
         assert!(viewer.chart.is_some());
     }
-    assert_eq!(viewer.sample_path(), Some(paths[4].as_path()));
+    assert_eq!(viewer.inspect_path(), Some(paths[4].as_path()));
     fs::remove_file(&paths[4]).unwrap();
     let list = viewer.update(Message::Reload);
     deliver(&mut viewer, list).await;
