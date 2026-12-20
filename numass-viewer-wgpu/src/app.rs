@@ -71,7 +71,7 @@ pub struct Viewer {
     preview: Option<Preview>,
     spectrum_open: bool,
     exporting: bool,
-    canvas: bool,
+    pub(super) canvas: bool,
     first_frame: bool,
     scatter_dirty: bool,
     legend_open: bool,
@@ -105,17 +105,7 @@ impl Viewer {
             restore_legend: None,
             notice: String::new(),
         };
-        let startup = list.map(|m| Message::Catalog(0, m));
-        // iced::system::information uses a native thread, unavailable on wasm.
-        #[cfg(target_arch = "wasm32")]
-        let startup = Task::batch([
-            startup,
-            Task::perform(
-                iced::wgpu::util::is_browser_webgpu_supported(),
-                |supported| Message::Canvas(!supported),
-            ),
-        ]);
-        (viewer, startup)
+        (viewer, list.map(|m| Message::Catalog(0, m)))
     }
 
     fn can_export(&self) -> bool {

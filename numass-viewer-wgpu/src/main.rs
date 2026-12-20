@@ -52,8 +52,8 @@ impl Options {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> iced::Result {
-    #[cfg(not(target_arch = "wasm32"))]
     let (root, source, print) = {
         use clap::{CommandFactory, Parser};
         let opts = Options::parse();
@@ -64,17 +64,32 @@ fn main() -> iced::Result {
         });
         (root, source, opts.printmode)
     };
-    #[cfg(target_arch = "wasm32")]
-    let (root, source, print) = {
-        console_error_panic_hook::set_once();
-        (PathBuf::new(), source::Source::default(), false)
-    };
+    run(root, source, print, false)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    console_error_panic_hook::set_once();
+    wasm_bindgen_futures::spawn_local(async {
+        let webgl = !iced::wgpu::util::is_browser_webgpu_supported().await;
+        run(PathBuf::new(), source::Source::default(), false, webgl).expect("start NUMASS viewer");
+    });
+}
+
+fn run(root: PathBuf, source: source::Source, print: bool, webgl: bool) -> iced::Result {
     numass_processing::print_mode::set(print);
     iced::application(
-        move || app::Viewer::new(root.clone(), source.clone()),
+        move || {
+            let (mut viewer, task) = app::Viewer::new(root.clone(), source.clone());
+            viewer.canvas = webgl;
+            (viewer, task)
+        },
         app::Viewer::update,
         app::Viewer::view,
     )
+    // On WebGL, resolving MSAA after a Canvas shrinks or disappears can leave
+    // the previous waveform visible behind the empty-selection prompt.
+    .antialiasing(!webgl)
     .title("NUMASS · Data viewer")
     .subscription(app::Viewer::subscription)
     .theme(if print {
