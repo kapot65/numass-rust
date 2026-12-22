@@ -56,6 +56,7 @@ pub enum Message {
     Folder(Option<PathBuf>),
     Loaded(u64, usize, Loaded),
     ToggleLegend,
+    ToggleErrors,
     Mode(Mode),
     Plot(u64, Box<PlotUiMessage>),
 }
@@ -259,6 +260,9 @@ impl Viewer {
                     .map(move |m| Message::Catalog(id, m));
             }
             Message::ToggleLegend => self.legend_open = !self.legend_open,
+            Message::ToggleErrors => {
+                self.run.errors_open = !self.run.errors.is_empty() && !self.run.errors_open;
+            }
             Message::LegendScrolled(offset) => self.legend_offset = offset,
             Message::FirstFrame => {
                 self.first_frame = false;

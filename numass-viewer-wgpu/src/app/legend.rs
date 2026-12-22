@@ -75,9 +75,15 @@ impl Viewer {
                     .on_press(Message::ToggleLegend),
             );
         }
-        if total > 0 {
-            center = center.push(controls.wrap());
+        if !errors.is_empty() {
+            let arrow = if self.run.errors_open { "↓" } else { "→" };
+            controls = controls.push(
+                action_button(format!("{arrow} Errors · {}", errors.len()))
+                    .style(button::danger)
+                    .on_press(Message::ToggleErrors),
+            );
         }
+        center = center.push(controls.wrap());
         if self.legend_open && total > 0 {
             // A batch with one visible file keeps the file toggles below its channels.
             let single = self
@@ -128,7 +134,7 @@ impl Viewer {
                 .on_scroll(|viewport| Message::LegendScrolled(viewport.absolute_offset()));
             center = center.push(container(legend).max_height(144).width(Fill));
         }
-        if !errors.is_empty() {
+        if self.run.errors_open && !errors.is_empty() {
             center = center.push(
                 scrollable(column(errors.values().map(|e| text(e).size(13).into()))).height(80),
             );

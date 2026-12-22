@@ -73,6 +73,29 @@ async fn settings_toggle_remains_reachable_in_a_narrow_window() {
     );
 }
 
+#[tokio::test]
+async fn failed_file_details_are_hidden_until_errors_is_opened() {
+    let mut renderer = Renderer::new(Font::DEFAULT, Pixels(16.), Some("tiny-skia"))
+        .await
+        .unwrap();
+    let mut viewer = selected_point().await;
+    let _pending = viewer.update(Message::Apply);
+    let _ = viewer.update(Message::Loaded(viewer.run.id, 0, Err("bad data".into())));
+    assert!(viewer.chart.is_none());
+    let mut cache = Cache::default();
+    assert_eq!(viewer.run.errors.len(), 1);
+    assert!(!viewer.run.errors_open);
+    let before = render(&mut viewer, &mut renderer, &mut cache);
+    let _ = viewer.update(Message::ToggleErrors);
+    let expanded = render(&mut viewer, &mut renderer, &mut cache);
+    assert!(
+        before != expanded,
+        "opening Errors must show the failed file"
+    );
+    let _ = viewer.update(Message::ToggleErrors);
+    assert!(before == render(&mut viewer, &mut renderer, &mut cache));
+}
+
 async fn tracked_renderer() -> (iced::wgpu::Instance, Renderer) {
     use iced::wgpu;
     use iced_wgpu::graphics::{Antialiasing, Shell};

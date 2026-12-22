@@ -48,6 +48,7 @@ pub(super) struct Run {
     // Apply-time indices identify pending messages and curve colors across deletions.
     pub files: BTreeMap<usize, File>,
     pub errors: BTreeMap<usize, String>,
+    pub errors_open: bool,
     pub loading: Option<Handle>,
     pub(super) completed: usize,
 }
@@ -117,6 +118,9 @@ impl Run {
             removed.push(index);
             false
         });
+        if self.errors.is_empty() {
+            self.errors_open = false;
+        }
         self.finish_if_ready();
         removed
     }
