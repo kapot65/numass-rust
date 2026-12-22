@@ -144,7 +144,14 @@ impl Viewer {
         if let Some(preview) = &self.preview {
             return preview.view(self);
         }
-        let toolbar = row![text(concat!("NUMASS · ", env!("CARGO_PKG_VERSION"))).size(18)];
+        let files = self.panes.open(Panel::Catalog);
+        let settings = self.panes.open(Panel::Parameters);
+        let toolbar = row![
+            text(concat!("NUMASS · ", env!("CARGO_PKG_VERSION"))).size(18),
+            action_button(if files { "← Files" } else { "→ Files" })
+                .style(button::secondary)
+                .on_press(Message::ToggleFiles),
+        ];
         #[cfg(not(target_arch = "wasm32"))]
         let toolbar = toolbar.push(
             action_button(if self.catalog.source.is_remote() {
@@ -154,40 +161,58 @@ impl Viewer {
             })
             .on_press(Message::Open),
         );
+        let inspect_path = self.inspect_path();
         let toolbar = toolbar
+            .push(action_button("Reload").on_press(Message::Reload))
+            .push(action_button("Apply").on_press(Message::Apply))
             .push(
-                row![
-                    action_button("Reload").on_press(Message::Reload),
-                    action_button("Apply").on_press(Message::Apply),
-                    action_button("Export TSV")
-                        .on_press_maybe(self.can_export().then_some(Message::Export)),
-                    action_button("Inspect point")
-                        .on_press_maybe(self.inspect_path().map(|_| Message::Inspect)),
-                    text(format!(
-                        "{} / {} · {} failed",
-                        self.run.finished(),
-                        self.run.files.len(),
-                        self.run.errors.len()
-                    )),
-                    iced::widget::checkbox(self.canvas)
-                        .label("Canvas fallback")
-                        .on_toggle(Message::Canvas),
-                ]
-                .spacing(12)
-                .align_y(iced::Center),
+                action_button("Export TSV")
+                    .on_press_maybe(self.can_export().then_some(Message::Export)),
             )
-            .spacing(12)
-            .align_y(iced::Center);
-        let body = PaneGrid::new(&self.panes, |_, panel, _| {
+            .push(
+                action_button("Inspect point")
+                    .on_press_maybe(inspect_path.map(|_| Message::Inspect)),
+            )
+            .push(text(format!(
+                "{} / {} · {} failed",
+                self.run.finished(),
+                self.run.files.len(),
+                self.run.errors.len()
+            )))
+            .push(
+                iced::widget::checkbox(self.canvas)
+                    .label("Canvas fallback")
+                    .on_toggle(Message::Canvas),
+            )
+            .width(Fill)
+            .spacing(10)
+            .align_y(iced::Center)
+            .wrap();
+        let toolbar = row![
+            toolbar,
+            action_button(if settings {
+                "Settings →"
+            } else {
+                "Settings ←"
+            })
+            .style(button::secondary)
+            .on_press(Message::ToggleSettings),
+        ]
+        .spacing(10);
+        let body = PaneGrid::new(&self.panes.grid, |_, panel, _| {
             let content = match panel {
                 Panel::Catalog => self
                     .catalog
                     .view()
                     .map(|m| Message::Catalog(self.catalog_id, m)),
-                Panel::Chart => row![divider(), self.chart_panel(), divider()]
-                    .spacing(5)
-                    .height(Fill)
-                    .into(),
+                Panel::Chart => row![
+                    files.then(divider),
+                    self.chart_panel(),
+                    settings.then(divider)
+                ]
+                .spacing(5)
+                .height(Fill)
+                .into(),
                 Panel::Parameters => {
                     let draft = self.parameters.panel().map(Message::Parameters);
                     if self.run.files.is_empty() {
@@ -221,7 +246,7 @@ impl Viewer {
         .on_resize(6, Message::Resize);
         let detail = if !self.notice.is_empty() {
             self.notice.clone()
-        } else if let Some(path) = self.inspect_path() {
+        } else if let Some(path) = inspect_path {
             path.display().to_string()
         } else if let Some(range) = self.chart.as_ref().and_then(|chart| chart.x_range()) {
             let axis = match self.mode {

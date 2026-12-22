@@ -219,6 +219,40 @@ pub(super) async fn cached_batch(count: usize) -> Viewer {
 }
 
 #[tokio::test]
+async fn side_panels_toggle_independently_without_resetting_the_plot() {
+    let mut viewer = cached_batch(2).await;
+    let id = viewer.chart_id;
+    let mut toggle = |message, expected| {
+        let _ = viewer.update(message);
+        let mut widths = [0.; 3];
+        let grid = &viewer.panes.grid;
+        // Compare width ratios independently of the half-gutter consumed by each split.
+        let regions = grid
+            .layout()
+            .pane_regions(0., 160., iced::Size::new(1256., 700.));
+        for (pane, panel) in grid.iter() {
+            let index = match panel {
+                panels::Panel::Catalog => 0,
+                panels::Panel::Chart => 1,
+                panels::Panel::Parameters => 2,
+            };
+            widths[index] = regions[pane].width;
+        }
+        assert_eq!(widths.map(|width| width > 0.), expected);
+        assert_eq!(viewer.chart_id, id);
+        let _ = viewer.view();
+        widths
+    };
+    let right = toggle(Message::ToggleFiles, [false, true, true]);
+    let full = toggle(Message::ToggleSettings, [false, true, false]);
+    assert_eq!(full[1], 1256.);
+    let left = toggle(Message::ToggleFiles, [true, true, false]);
+    let both = toggle(Message::ToggleSettings, [true, true, true]);
+    assert!((both[0] - left[0]).abs() <= 1.);
+    assert!((both[2] - right[2]).abs() <= 1.);
+}
+
+#[tokio::test]
 async fn last_checked_batch_point_shows_channels_without_losing_the_file_legend() {
     let mut viewer = cached_batch(2).await;
     let node = viewer.run.files[&1].node;

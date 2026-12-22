@@ -43,6 +43,36 @@ fn render(viewer: &mut Viewer, renderer: &mut Renderer, cache: &mut Cache) -> Ve
     renderer.screenshot(size, 1., Color::BLACK)
 }
 
+#[tokio::test]
+async fn settings_toggle_remains_reachable_in_a_narrow_window() {
+    let mut renderer = Renderer::new(Font::DEFAULT, Pixels(16.), Some("tiny-skia"))
+        .await
+        .unwrap();
+    let viewer = selected_point().await;
+    let mut ui = UserInterface::build(
+        viewer.view(),
+        Size::new(800., 600.),
+        Cache::default(),
+        &mut renderer,
+    );
+    let mut messages = Vec::new();
+    let _ = ui.update(
+        &[
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ],
+        mouse::Cursor::Available(iced::Point::new(750., 24.)),
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut messages,
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|m| matches!(m, Message::ToggleSettings))
+    );
+}
+
 async fn tracked_renderer() -> (iced::wgpu::Instance, Renderer) {
     use iced::wgpu;
     use iced_wgpu::graphics::{Antialiasing, Shell};

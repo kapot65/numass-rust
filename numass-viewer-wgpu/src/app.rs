@@ -30,6 +30,8 @@ type Loaded = Result<Arc<PointHistogramResult>, String>;
 #[derive(Debug, Clone)]
 pub enum Message {
     Resize(iced::widget::pane_grid::ResizeEvent),
+    ToggleFiles,
+    ToggleSettings,
     Catalog(u64, catalog::Message),
     Parameters(parameters::Message),
     Apply,
@@ -61,7 +63,7 @@ pub struct Viewer {
     root: PathBuf,
     catalog_id: u64,
     catalog: Catalog,
-    panes: iced::widget::pane_grid::State<panels::Panel>,
+    panes: panels::Panels,
     parameters: Parameters,
     run: Run,
     mode: Mode,
@@ -92,7 +94,7 @@ impl Viewer {
             root,
             catalog_id: 0,
             catalog,
-            panes: panels::initial(),
+            panes: panels::Panels::default(),
             parameters: Parameters::default(),
             run: Run::default(),
             mode: Mode::Histogram,
@@ -205,7 +207,9 @@ impl Viewer {
             return Task::none();
         }
         match msg {
-            Message::Resize(event) => panels::resize(&mut self.panes, event),
+            Message::Resize(event) => self.panes.resize(event),
+            Message::ToggleFiles => self.panes.toggle(panels::Panel::Catalog),
+            Message::ToggleSettings => self.panes.toggle(panels::Panel::Parameters),
             Message::Catalog(id, m) => {
                 if id == self.catalog_id {
                     let before = self.catalog.selection_revision;
