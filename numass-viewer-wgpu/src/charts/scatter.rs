@@ -72,6 +72,7 @@ impl Chart {
             .with_color(color(palette().channels.color(0)))
             .with_label(if origin.is_some() { "PPT" } else { "PPV" });
         let series_id = series.id;
+        let legend = super::LegendLine::new(&series, None);
         let paths: Paths = Arc::new(
             rows.into_iter()
                 .enumerate()
@@ -87,10 +88,11 @@ impl Chart {
                 .collect(),
         );
         let mut chart = Self::build(
-            builder.add_series(series),
+            builder.disable_legend().add_series(series),
             paths,
             if origin.is_some() { 190.0 } else { 72.0 },
         )?;
+        chart.series_lines.push(legend);
         chart.time_origin = origin;
         chart.scatter_tooltips();
         Ok(chart)

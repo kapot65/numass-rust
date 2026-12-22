@@ -15,6 +15,7 @@ use crate::{
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod headless;
+mod legend;
 mod navigation;
 mod panels;
 mod preview;
@@ -111,7 +112,7 @@ impl Viewer {
             canvas: false,
             first_frame: false,
             scatter_dirty: false,
-            legend_open: true,
+            legend_open: false,
             legend_offset: Default::default(),
             restore_legend: None,
             notice: String::new(),
@@ -312,7 +313,7 @@ impl Viewer {
             Message::Inspector(action) => self.inspector(action),
             Message::HistogramBand(id, band) => {
                 if id == self.chart_id && self.mode == Mode::Histogram {
-                    self.run.histogram_band = band.clone();
+                    self.run.set_band(band.clone());
                     if let Some(chart) = &mut self.chart {
                         chart.set_band(band);
                     }

@@ -35,8 +35,9 @@ pub enum Mode {
 pub type Points = BTreeMap<PathBuf, Arc<PointHistogramResult>>;
 type Paths = Arc<HashMap<PointId, PathBuf>>;
 
-pub struct BatchLine {
-    shape: iced_plot::ShapeId,
+pub struct LegendLine {
+    pub shape: iced_plot::ShapeId,
+    pub channel: Option<u8>,
     pub label: String,
     pub color: Color,
     pub visible: bool,
@@ -49,7 +50,8 @@ pub enum BandMessage {
 }
 
 pub struct Chart {
-    pub batch_lines: BTreeMap<usize, BatchLine>,
+    pub batch_lines: BTreeMap<usize, LegendLine>,
+    pub series_lines: Vec<LegendLine>,
     peak: f32,
     plot: PlotWidget,
     annotations: waveform::Annotations,
@@ -84,6 +86,7 @@ impl Chart {
             .map_err(|err| format!("Cannot build plot: {err:?}"))?;
         Ok(Self {
             batch_lines: BTreeMap::new(),
+            series_lines: Vec::new(),
             peak: 1.0,
             plot,
             annotations: Default::default(),
@@ -114,6 +117,14 @@ impl Chart {
     pub fn update(&mut self, msg: PlotUiMessage) {
         if let Some(event) = msg.get_hover_pick_event() {
             self.on_pick(event);
+        }
+        if let PlotUiMessage::ToggleSeriesVisibility(shape) = &msg
+            && let Some(line) = self
+                .series_lines
+                .iter_mut()
+                .find(|line| line.shape == *shape)
+        {
+            line.visible = !line.visible;
         }
         self.plot.update(msg);
     }

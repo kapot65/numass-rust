@@ -253,6 +253,60 @@ async fn side_panels_toggle_independently_without_resetting_the_plot() {
 }
 
 #[tokio::test]
+async fn histogram_legend_starts_collapsed_for_files_and_channels() {
+    for count in [1, 2] {
+        let mut viewer = cached_batch(count).await;
+        assert!(!viewer.legend_open);
+        let chart = viewer.chart.as_ref().unwrap();
+        if count == 1 {
+            assert!(!chart.series_lines.is_empty());
+        } else {
+            assert_eq!(chart.batch_lines.len(), count);
+        }
+        let _ = viewer.update(Message::ToggleLegend);
+        assert!(viewer.legend_open);
+        let _ = viewer.view();
+    }
+}
+
+#[tokio::test]
+async fn legend_counts_each_file_and_channel_in_the_half_open_band() {
+    use numass_processing::histogram::PointHistogram;
+    let mut viewer = cached_batch(2).await;
+    let mut point = viewer.run.files[&0].result.as_deref().unwrap().clone();
+    point.histogram = PointHistogram::new(0.0..3.0, 3);
+    point.histogram.add_batch(0, vec![0.5, 0.5, 1.5]);
+    point.histogram.add_batch(2, vec![0.5, 2.5]);
+    let _pending = viewer.update(Message::Apply);
+    let id = viewer.run.id;
+    let _ = viewer.update(Message::Loaded(id, 0, Ok(Arc::new(point.clone()))));
+    assert_eq!(viewer.run.files[&0].selected_events(None), None);
+    let _ = viewer.update(Message::HistogramBand(viewer.chart_id, Some(0.5..1.5)));
+    assert_eq!(viewer.run.files[&0].selected_events(None), Some(3));
+    point.histogram.add(2, 0.5);
+    let _ = viewer.update(Message::Loaded(id, 1, Ok(Arc::new(point))));
+    assert_eq!(viewer.run.files[&1].selected_events(None), Some(4));
+    let _ = viewer.update(Message::Catalog(
+        0,
+        catalog::Message::Tree(iced_cube::tree::Event::Check(
+            viewer.run.files[&1].node,
+            false,
+        )),
+    ));
+    let chart = viewer.chart.as_ref().unwrap();
+    let counts: Vec<_> = chart
+        .series_lines
+        .iter()
+        .map(|line| viewer.run.files[&0].selected_events(line.channel))
+        .collect();
+    assert_eq!(counts, [Some(2), Some(1)]);
+    let _ = viewer.update(Message::HistogramBand(viewer.chart_id, Some(4.0..5.0)));
+    assert_eq!(viewer.run.files[&0].selected_events(Some(2)), Some(0));
+    let _ = viewer.update(Message::HistogramBand(viewer.chart_id, None));
+    assert_eq!(viewer.run.files[&0].selected_events(None), None);
+}
+
+#[tokio::test]
 async fn last_checked_batch_point_shows_channels_without_losing_the_file_legend() {
     let mut viewer = cached_batch(2).await;
     let node = viewer.run.files[&1].node;

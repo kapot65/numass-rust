@@ -1,12 +1,9 @@
-use super::{Message, Mode, Viewer, catalog, panels::Panel};
+use super::{Message, Mode, Viewer, panels::Panel};
 use crate::action_button;
 use iced::{
     Element, Fill,
-    widget::{
-        PaneGrid, button, checkbox, column, container, pane_grid, row, rule, scrollable, text,
-    },
+    widget::{PaneGrid, button, column, container, pane_grid, row, rule, text},
 };
-use iced_cube::tree::Event;
 
 pub(super) fn divider() -> Element<'static, Message> {
     rule::vertical(2)
@@ -73,71 +70,11 @@ impl Viewer {
         } else {
             tabs
         };
-        let mut center = column![tabs, container(plot).width(Fill).height(Fill)]
+        let center = column![tabs.wrap(), container(plot).width(Fill).height(Fill)]
             .spacing(8)
             .width(Fill)
             .height(Fill);
-        if let Some(chart) = self.saved_batch.as_ref().or(self.chart.as_ref())
-            && !chart.batch_lines.is_empty()
-        {
-            let lines = &chart.batch_lines;
-            let shown = lines.values().filter(|line| line.visible).count();
-            let arrow = if self.legend_open { "↓" } else { "→" };
-            center = center.push(
-                action_button(format!("{arrow} Legend · {shown} / {}", lines.len()))
-                    .style(button::secondary)
-                    .on_press(Message::ToggleLegend),
-            );
-            if self.legend_open {
-                let entries = column(lines.iter().map(|(&index, line)| {
-                    let node = self.run.files[&index].node;
-                    let catalog_id = self.catalog_id;
-                    let color = line.color;
-                    let swatch = container("")
-                        .width(12)
-                        .height(12)
-                        .style(move |_| color.into());
-                    let toggle = checkbox(line.visible)
-                        .label(line.label.as_str())
-                        .text_size(13)
-                        .size(14)
-                        .on_toggle(move |checked| {
-                            Message::Catalog(
-                                catalog_id,
-                                catalog::Message::Tree(Event::Check(node, checked)),
-                            )
-                        });
-                    let frame = action_button("Inspect")
-                        .style(button::secondary)
-                        .on_press_maybe(
-                            self.run
-                                .loading
-                                .is_none()
-                                .then_some(Message::InspectFile(self.run.id, index)),
-                        );
-                    row![frame, swatch, toggle]
-                        .align_y(iced::Center)
-                        .spacing(6)
-                        .into()
-                }))
-                .spacing(4)
-                .padding(2)
-                .width(Fill);
-                let legend = scrollable(entries)
-                    .id("batch-legend")
-                    .on_scroll(|viewport| Message::LegendScrolled(viewport.absolute_offset()));
-                center = center.push(container(legend).max_height(144).width(Fill));
-            }
-        }
-        if !self.run.errors.is_empty() {
-            center = center.push(
-                scrollable(column(
-                    self.run.errors.values().map(|e| text(e).size(13).into()),
-                ))
-                .height(80),
-            );
-        }
-        center.into()
+        self.chart_details(center).into()
     }
 
     pub fn view(&self) -> Element<'_, Message> {

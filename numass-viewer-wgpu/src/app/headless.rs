@@ -178,6 +178,7 @@ async fn scroll_to_last_legend_checkbox_with_wgpu() {
         .await
         .unwrap();
     let mut viewer = super::tests::cached_batch(177).await;
+    let _ = viewer.update(Message::ToggleLegend);
     let mut cache = Cache::default();
     let pixels = render(&mut viewer, &mut renderer, &mut cache);
     // At 1280x800 the bottom of the chart pane contains the scrollable list.

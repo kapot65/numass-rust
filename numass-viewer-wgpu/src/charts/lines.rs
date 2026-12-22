@@ -7,7 +7,19 @@ use numass_processing::{
     viewer::ViewerState,
 };
 
-use super::{BatchLine, Chart, color};
+use super::{Chart, LegendLine, color};
+
+impl LegendLine {
+    pub(super) fn new(series: &Series, channel: Option<u8>) -> Self {
+        Self {
+            shape: series.id,
+            channel,
+            color: series.color,
+            label: series.label.clone().expect("labeled legend series"),
+            visible: true,
+        }
+    }
+}
 
 pub(super) fn line(
     points: Vec<[f64; 2]>,
@@ -92,26 +104,48 @@ impl Chart {
     }
 
     pub fn channels(hist: &PointHistogram, applied: &ViewerState) -> Result<Self, String> {
+        Self::channel_plot(hist, applied, true)
+    }
+
+    pub fn main_channels(hist: &PointHistogram, applied: &ViewerState) -> Result<Self, String> {
+        Self::channel_plot(hist, applied, false)
+    }
+
+    fn channel_plot(
+        hist: &PointHistogram,
+        applied: &ViewerState,
+        inline_legend: bool,
+    ) -> Result<Self, String> {
         if hist.x.is_empty() || hist.channels.is_empty() {
             return Err("No histogram bins to plot".into());
         }
         let mut builder = Self::histogram(applied);
+        let mut legend = Vec::new();
+        if !inline_legend {
+            builder = builder.disable_legend();
+        }
         let mut peak = 1.0_f32;
         for (&channel, counts) in &hist.channels {
             let id = usize::from(channel);
             peak = counts.iter().copied().fold(peak, f32::max);
-            builder = builder.add_series(line(
+            let series = line(
                 steps(hist, counts),
                 format!("ch #{}", id + 1),
                 palette().channels.color(id),
                 LineStyle::solid(),
-            ));
+            );
+            if !inline_legend {
+                legend.push(LegendLine::new(&series, Some(channel)));
+            }
+            builder = builder.add_series(series);
         }
-        Self::build(
+        let mut chart = Self::build(
             builder.with_y_lim(0.0, f64::from(peak)),
             Default::default(),
             64.0,
-        )
+        )?;
+        chart.series_lines = legend;
+        Ok(chart)
     }
 
     pub fn batch(applied: &ViewerState) -> Result<Self, String> {
@@ -139,16 +173,11 @@ impl Chart {
         let label = format!("{} · {name}", index + 1);
         let series = line(
             steps(hist, &counts),
-            label.clone(),
+            label,
             palette().channels.color(index),
             LineStyle::solid(),
         );
-        let entry = BatchLine {
-            shape: series.id,
-            color: series.color,
-            label,
-            visible: true,
-        };
+        let entry = LegendLine::new(&series, None);
         self.plot.autoscale_on_updates(true);
         self.plot
             .add_series(series)

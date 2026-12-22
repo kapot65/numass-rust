@@ -18,6 +18,26 @@ pub(super) struct File {
     pub node: usize,
     pub path: PathBuf,
     pub result: Option<Arc<PointHistogramResult>>,
+    band_events: Option<BTreeMap<u8, usize>>,
+}
+
+impl File {
+    fn count_band(&mut self, band: Option<&std::ops::Range<f32>>) {
+        self.band_events = self.result.as_ref().zip(band).map(|(point, range)| {
+            // events() tests both bin centers strictly; the viewer uses [start, end).
+            point
+                .histogram
+                .events(Some(range.start.next_down()..range.end))
+        });
+    }
+
+    pub fn selected_events(&self, channel: Option<u8>) -> Option<usize> {
+        let counts = self.band_events.as_ref()?;
+        match channel {
+            Some(id) => counts.get(&id).copied(),
+            None => Some(counts.values().sum()),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -53,12 +73,22 @@ impl Run {
             .collect()
     }
 
+    pub fn set_band(&mut self, band: Option<std::ops::Range<f32>>) {
+        for file in self.files.values_mut() {
+            file.count_band(band.as_ref());
+        }
+        self.histogram_band = band;
+    }
+
     pub fn record(&mut self, index: usize, result: super::Loaded) -> bool {
         let Some(file) = self.files.get_mut(&index) else {
             return false;
         };
         match result {
-            Ok(point) => file.result = Some(point),
+            Ok(point) => {
+                file.result = Some(point);
+                file.count_band(self.histogram_band.as_ref());
+            }
             Err(error) => {
                 self.errors
                     .insert(index, format!("{}: {error}", file.path.display()));
@@ -103,6 +133,7 @@ impl Run {
                 node: *node,
                 path: path.clone(),
                 result: None,
+                band_events: None,
             })
             .enumerate()
             .collect();
@@ -178,7 +209,7 @@ impl super::Viewer {
                 let Some((_, point)) = self.run.visible(&self.catalog).next() else {
                     return;
                 };
-                Chart::channels(&point.histogram, &self.run.applied)
+                Chart::main_channels(&point.histogram, &self.run.applied)
             }
             mode => {
                 let points = self.run.points(&self.catalog);
@@ -231,7 +262,7 @@ impl super::Viewer {
         let point = single.and_then(|file| file.result.as_ref());
         if let Some(point) = point {
             if self.saved_batch.is_none() {
-                match Chart::channels(&point.histogram, &self.run.applied) {
+                match Chart::main_channels(&point.histogram, &self.run.applied) {
                     Ok(chart) => {
                         self.chart_id += 1;
                         self.saved_batch = self.chart.take();
