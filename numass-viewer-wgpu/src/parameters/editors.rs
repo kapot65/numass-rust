@@ -1,7 +1,7 @@
 use super::{Message, Parameters};
 use iced::{
     Element, Fill, Font,
-    widget::{button, column, row, scrollable, text, text_editor},
+    widget::{column, row, scrollable, text, text_editor},
 };
 use numass_processing::viewer::ViewerState;
 use std::cell::OnceCell;
@@ -62,15 +62,15 @@ impl Parameters {
                     .wrapping(text::Wrapping::WordOrGlyph)
                     .on_action(Message::Json),
                 row![
-                    button(text("Use in fields").size(13)).on_press(Message::UseJson),
-                    button(text("Discard edits").size(13)).on_press(Message::CancelJson),
+                    crate::action_button("Use in fields").on_press(Message::UseJson),
+                    crate::action_button("Discard edits").on_press(Message::CancelJson),
                 ]
                 .spacing(6),
             ]
         } else {
             column![
                 self.fields_view(),
-                button(text("Advanced: edit JSON").size(13)).on_press(Message::OpenJson),
+                crate::action_button("Advanced: edit JSON").on_press(Message::OpenJson),
             ]
         }
         .spacing(10);

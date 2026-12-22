@@ -22,7 +22,7 @@ pub(super) use client::Client;
 use content::ScriptContent;
 use iced::{
     Element, Fill, Font,
-    widget::{button, column, container, row, scrollable, text, text_editor},
+    widget::{column, container, row, scrollable, text, text_editor},
 };
 use numass_processing::script::typecheck_script;
 use numass_viewer_api::luau::{Answer, Caret, Query};
@@ -202,8 +202,8 @@ impl Editor {
             text("Luau: return function(frame, trace) to edit each frame in place.").size(12),
             self.assist.wrap(id, &self.content, input.into()),
             row![
-                button(text("Check Luau").size(13)).on_press(Action::Check),
-                button(text(label).size(13)).on_press(toggle),
+                crate::action_button("Check Luau").on_press(Action::Check),
+                crate::action_button(label).on_press(toggle),
             ]
             .spacing(6),
         ]

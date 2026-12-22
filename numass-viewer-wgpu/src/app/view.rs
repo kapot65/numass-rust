@@ -1,4 +1,5 @@
 use super::{Message, Mode, Viewer, catalog, panels::Panel};
+use crate::action_button;
 use iced::{
     Element, Fill,
     widget::{
@@ -25,7 +26,7 @@ impl Viewer {
         ]
         .into_iter()
         .map(|(label, mode)| {
-            button(label)
+            action_button(label)
                 .style(if self.mode == mode {
                     button::primary
                 } else {
@@ -66,7 +67,7 @@ impl Viewer {
         };
         let tabs = if let Some(range) = self.chart.as_ref().and_then(|c| c.band()) {
             tabs.push(
-                button(text(format!("Clear [{:.2}, {:.2})", range.start, range.end)).size(13))
+                action_button(format!("Clear [{:.2}, {:.2})", range.start, range.end))
                     .on_press(Message::HistogramBand(self.chart_id, None)),
             )
         } else {
@@ -83,7 +84,7 @@ impl Viewer {
             let shown = lines.values().filter(|line| line.visible).count();
             let arrow = if self.legend_open { "↓" } else { "→" };
             center = center.push(
-                button(text(format!("{arrow} Legend · {shown} / {}", lines.len())).size(13))
+                action_button(format!("{arrow} Legend · {shown} / {}", lines.len()))
                     .style(button::secondary)
                     .on_press(Message::ToggleLegend),
             );
@@ -106,7 +107,7 @@ impl Viewer {
                                 catalog::Message::Tree(Event::Check(node, checked)),
                             )
                         });
-                    let frame = button(text("Inspect").size(12))
+                    let frame = action_button("Inspect")
                         .style(button::secondary)
                         .on_press_maybe(
                             self.run
@@ -146,7 +147,7 @@ impl Viewer {
         let toolbar = row![text(concat!("NUMASS · ", env!("CARGO_PKG_VERSION"))).size(18)];
         #[cfg(not(target_arch = "wasm32"))]
         let toolbar = toolbar.push(
-            button(if self.catalog.source.is_remote() {
+            action_button(if self.catalog.source.is_remote() {
                 "WebDAV → Open local"
             } else {
                 "Open folder"
@@ -156,11 +157,11 @@ impl Viewer {
         let toolbar = toolbar
             .push(
                 row![
-                    button("Reload").on_press(Message::Reload),
-                    button("Apply").on_press(Message::Apply),
-                    button("Export TSV")
+                    action_button("Reload").on_press(Message::Reload),
+                    action_button("Apply").on_press(Message::Apply),
+                    action_button("Export TSV")
                         .on_press_maybe(self.can_export().then_some(Message::Export)),
-                    button("Inspect point")
+                    action_button("Inspect point")
                         .on_press_maybe(self.inspect_path().map(|_| Message::Inspect)),
                     text(format!(
                         "{} / {} · {} failed",
@@ -196,7 +197,8 @@ impl Viewer {
                         column![
                             draft,
                             row![
-                                button("Reset").on_press_maybe(dirty.then_some(Message::Reset)),
+                                action_button("Reset")
+                                    .on_press_maybe(dirty.then_some(Message::Reset)),
                                 text(if dirty {
                                     "Draft differs from batch"
                                 } else {

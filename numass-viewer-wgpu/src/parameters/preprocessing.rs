@@ -39,9 +39,7 @@ impl StepEditor {
         let id = self.id;
         let action = move |a| Message::Step(id, a);
         let command = |label: &'static str, a, enabled: bool| {
-            button(text(label).size(12))
-                .padding([3, 5])
-                .on_press_maybe(enabled.then(|| action(a)))
+            crate::action_button(label).on_press_maybe(enabled.then(|| action(a)))
         };
         let title = match &self.step {
             PreprocessStep::Fir {
@@ -60,8 +58,7 @@ impl StepEditor {
         };
         let indicator = if self.expanded { "-" } else { "+" };
         let header = row![
-            button(text(format!("{indicator} {}. {title}", index + 1)).size(13))
-                .padding([3, 5])
+            crate::action_button(format!("{indicator} {}. {title}", index + 1))
                 .width(Fill)
                 .style(button::secondary)
                 .on_press(action(StepAction::Toggle)),

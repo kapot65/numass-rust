@@ -1,11 +1,12 @@
 use super::{Layout, Options, Panel, Viewer, camera};
+use crate::action_button;
 use crate::app::{
     Message,
     preview::{Action, view::toggle},
 };
 use iced::{
     Center, Element, Fill,
-    widget::{button, checkbox, column, container, row, scrollable, text, text_input, tooltip},
+    widget::{checkbox, column, container, row, scrollable, text, text_input, tooltip},
 };
 
 #[derive(Debug, Clone)]
@@ -90,8 +91,7 @@ impl Options {
             (Layout::Split, "Split"),
         ] {
             modes = modes.push(
-                toggle(text(name).size(14), self.layout == layout)
-                    .on_press(Control::Show(layout).message()),
+                toggle(name, self.layout == layout).on_press(Control::Show(layout).message()),
             );
         }
         modes.into()
@@ -108,9 +108,7 @@ impl Panel {
         options: &'a Options,
     ) -> Element<'a, Message> {
         let group = |each: bool, label: &'static str| {
-            toggle(text(label).size(13), options.each == each)
-                .padding([3, 7])
-                .on_press(Control::Each(each).message())
+            toggle(label, options.each == each).on_press(Control::Each(each).message())
         };
         let hint = |control: Element<'a, Message>, description: String| {
             tooltip(control, text(description).size(13), tooltip::Position::Left)
@@ -124,8 +122,7 @@ impl Panel {
                 "Hardware frames per bin · sum or separate channels".into()
             ),
             hint(
-                button(text("Fit").size(13))
-                    .padding([3, 7])
+                action_button("Fit")
                     .on_press_maybe(self.zoomed().then(|| Control::Fit.message()))
                     .into(),
                 "Full point · Scroll to zoom · Drag to pan · Click an event to select its frame"

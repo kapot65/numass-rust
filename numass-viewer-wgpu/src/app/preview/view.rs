@@ -1,23 +1,21 @@
 use super::timeline::Layout;
 use super::{Action, FrameMode, Layer, Message, Phase, Preview, Viewer, WaveformOptions};
+use crate::action_button as button;
 use Message::Inspector;
 use iced::{
     Center, Element, Fill, FillPortion, Length, Subscription, keyboard,
     widget::{
-        PaneGrid, button, checkbox, column, container, pane_grid, responsive, row, scrollable,
-        slider, text, text_input, tooltip,
+        PaneGrid, checkbox, column, container, pane_grid, responsive, row, scrollable, slider,
+        text, text_input, tooltip,
     },
 };
 use numass_processing::palette::palette;
 
-pub(super) fn toggle<'a>(
-    content: impl Into<Element<'a, Message>>,
-    selected: bool,
-) -> iced::widget::Button<'a, Message> {
+pub(super) fn toggle<'a>(content: &'a str, selected: bool) -> iced::widget::Button<'a, Message> {
     button(content).style(if selected {
-        button::primary
+        iced::widget::button::primary
     } else {
-        button::secondary
+        iced::widget::button::secondary
     })
 }
 
@@ -415,8 +413,7 @@ impl Preview {
             ),
         ] {
             modes = modes.push(tooltip(
-                toggle(text(label).size(14), self.nav.mode == mode)
-                    .on_press(Inspector(Action::Mode(mode))),
+                toggle(label, self.nav.mode == mode).on_press(Inspector(Action::Mode(mode))),
                 text(hint).size(13),
                 tooltip::Position::Top,
             ));

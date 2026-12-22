@@ -6,7 +6,14 @@ mod inspection;
 mod parameters;
 mod source;
 
-use std::path::PathBuf;
+use std::{borrow::Cow, path::PathBuf};
+
+fn action_button<'a, M: 'a>(label: impl Into<Cow<'a, str>>) -> iced::widget::Button<'a, M> {
+    use iced::widget::{button, text};
+    button(text(label.into()).size(13).wrapping(text::Wrapping::None))
+        .padding([5, 8])
+        .clip(true)
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(clap::Parser)]

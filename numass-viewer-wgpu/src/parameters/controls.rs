@@ -3,7 +3,7 @@ use std::{fmt, mem::discriminant};
 use iced::{
     Alignment::Center,
     Element, Fill,
-    widget::{Column, Slider, button, checkbox, column, pick_list, row, slider, text, text_input},
+    widget::{Column, Slider, checkbox, column, pick_list, row, slider, text, text_input},
 };
 use numass_processing::{
     postprocess::{MergeChannelRule, PostProcessStep},
@@ -248,9 +248,7 @@ fn postprocessing(steps: &[PostProcessStep]) -> Column<'static, Message> {
         fields = fields.push(
             row![
                 text(label).size(13).width(Fill),
-                button(text("Remove").size(12))
-                    .padding([3, 6])
-                    .on_press(Message::Remove(index)),
+                crate::action_button("Remove").on_press(Message::Remove(index)),
             ]
             .spacing(4)
             .align_y(Center),

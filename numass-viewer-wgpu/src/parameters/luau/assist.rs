@@ -102,7 +102,7 @@ impl Assist {
                 list = list.push(
                     button(label)
                         .width(iced::Fill)
-                        .padding([3, 7])
+                        .padding([5, 8])
                         .style(if row == state.selected {
                             button::primary
                         } else {

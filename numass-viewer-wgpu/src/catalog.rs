@@ -1,4 +1,4 @@
-use crate::source::Source;
+use crate::{action_button, source::Source};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -322,7 +322,7 @@ impl Catalog {
                         row![
                             checkbox(self.is_checked(id))
                                 .on_toggle(move |checked| Message::Tree(Event::Check(id, checked))),
-                            button(text(path.to_string_lossy()))
+                            action_button(path.to_string_lossy())
                                 .style(button::text)
                                 .width(Fill)
                                 .on_press(Message::Tree(Event::Activate(id))),
@@ -344,12 +344,12 @@ impl Catalog {
                 .map(|warning| text(warning).size(13)),
             text_input("Filter visible paths", &self.filter).on_input(Message::Filter),
             row![
-                button("Select visible").on_press(Message::SelectVisible),
-                button("Deselect all").on_press(Message::Deselect),
+                action_button("Select visible").on_press(Message::SelectVisible),
+                action_button("Deselect all").on_press(Message::Deselect),
             ]
             .spacing(6),
             row![
-                button("Inspect").on_press_maybe(target.map(|(id, _)| Message::Inspect(id))),
+                action_button("Inspect").on_press_maybe(target.map(|(id, _)| Message::Inspect(id))),
                 hint,
             ]
             .spacing(6)
