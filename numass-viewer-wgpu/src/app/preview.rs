@@ -102,10 +102,6 @@ pub(super) struct Preview {
 }
 
 impl Viewer {
-    pub(super) fn inspect(&mut self, path: PathBuf) -> Task<Message> {
-        self.inspect_band(path, None)
-    }
-
     pub(super) fn inspect_band(&mut self, path: PathBuf, band: Band) -> Task<Message> {
         if self.preview.is_some() || self.run.loading.is_some() {
             return Task::none();
@@ -115,6 +111,7 @@ impl Viewer {
             .files
             .values()
             .any(|f| f.path == path && f.result.is_some());
+        let band = band.filter(|_| from_batch);
         let settings = if from_batch {
             self.run.applied.clone()
         } else {

@@ -61,7 +61,12 @@ async fn inspect_unchecked_file_without_a_chart_preserves_batch_state() {
     let mut viewer = selected_point().await;
     let node = viewer.catalog.selected_files()[0].0;
     let _ = viewer.update(Message::Catalog(0, catalog::Message::Deselect));
-    let _open = viewer.update(Message::Catalog(0, catalog::Message::Inspect(node)));
+    assert!(viewer.inspect_path().is_none());
+    let _ = viewer.update(Message::Catalog(
+        0,
+        catalog::Message::Tree(iced_cube::tree::Event::Activate(node)),
+    ));
+    let _open = viewer.update(Message::Inspect);
     assert!(viewer.preview.is_some());
     let _ = viewer.update(Message::Apply);
     let _ = viewer.update(Message::Reload);
@@ -79,7 +84,7 @@ async fn failed_open_returns_to_batch_and_cannot_poison_a_new_inspection() {
     let batch = viewer.update(Message::Apply);
     deliver(&mut viewer, batch).await;
     let dir = tempfile::tempdir().unwrap();
-    let task = viewer.inspect(dir.path().join("missing.df"));
+    let task = viewer.inspect_band(dir.path().join("missing.df"), None);
     let failed = viewer.chart_id;
     deliver(&mut viewer, task).await;
     assert!(viewer.preview.as_ref().unwrap().error.is_some());

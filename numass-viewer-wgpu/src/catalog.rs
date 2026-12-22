@@ -4,9 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use iced::widget::{
-    button, checkbox, column, container, row, scrollable, text, text_input, tooltip,
-};
+use iced::widget::{button, checkbox, column, row, scrollable, text, text_input};
 use iced::{Element, Fill, Task};
 use iced_cube::tree::{self, Event};
 use numass_processing::{error::NumassError, storage::FSRepr};
@@ -14,7 +12,7 @@ use numass_processing::{error::NumassError, storage::FSRepr};
 #[derive(Debug, Clone)]
 pub enum Message {
     Tree(Event<usize>),
-    Inspect(usize),
+
     Filter(String),
     SelectVisible,
     Deselect,
@@ -109,7 +107,6 @@ impl Catalog {
 
     pub fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
-            Message::Inspect(_) => {} // Handled by the parent, not a batch selection change.
             Message::Filter(filter) => self.filter = filter,
             Message::Deselect => {
                 self.clear();
@@ -254,7 +251,7 @@ impl Catalog {
         }
     }
 
-    pub fn file_path(&self, id: usize) -> Option<&Path> {
+    fn file_path(&self, id: usize) -> Option<&Path> {
         match self.entries.get(&id)? {
             Entry::File(path) => Some(path),
             _ => None,
@@ -285,25 +282,20 @@ impl Catalog {
         }
     }
 
-    fn inspect_target(&self, can_inspect: bool) -> Option<(usize, &Path)> {
-        let id = self.tree.highlighted().filter(|_| can_inspect)?;
-        Some((id, self.matching_file(id)?))
+    pub fn highlighted_file(&self) -> Option<&Path> {
+        self.matching_file(self.tree.highlighted()?)
     }
 
-    pub fn view(&self, can_inspect: bool) -> Element<'_, Message> {
-        let target = self.inspect_target(can_inspect);
-        let hint: Element<'_, Message> = match target {
-            Some((_, path)) => tooltip(
-                container(text(label(path)).size(13).wrapping(text::Wrapping::None))
-                    .width(Fill)
-                    .clip(true),
-                text(path.to_string_lossy()),
-                tooltip::Position::Bottom,
-            )
-            .into(),
-            None if can_inspect => text("Select a file name").size(13).into(),
-            None => text("Batch running").size(13).into(),
-        };
+    pub fn only_checked_file(&self) -> Option<&Path> {
+        let mut files = self
+            .entries
+            .keys()
+            .filter_map(|&id| self.file_path(id).filter(|_| self.is_checked(id)));
+        let path = files.next()?;
+        files.next().is_none().then_some(path)
+    }
+
+    pub fn view(&self) -> Element<'_, Message> {
         let content: Element<'_, Message> = if self.filter.is_empty() {
             tree::tree(&self.tree)
                 .height(Fill)
@@ -348,12 +340,6 @@ impl Catalog {
                 action_button("Deselect all").on_press(Message::Deselect),
             ]
             .spacing(6),
-            row![
-                action_button("Inspect").on_press_maybe(target.map(|(id, _)| Message::Inspect(id))),
-                hint,
-            ]
-            .spacing(6)
-            .align_y(iced::Center),
             content,
         ]
         .spacing(6)
@@ -425,7 +411,9 @@ mod tests {
         assert_eq!(catalog.file_path(1), Some(Path::new("a.df")));
         assert_eq!(catalog.file_path(2), Some(Path::new("b.df")));
         assert_eq!(catalog.file_path(3), None);
-        assert_eq!(catalog.update(Message::Inspect(2)).units(), 0);
+        let _ = catalog.update(Message::Tree(Event::Activate(2)));
+        assert_eq!(catalog.highlighted_file(), Some(Path::new("b.df")));
+        assert_eq!(catalog.only_checked_file(), Some(Path::new("a.df")));
         assert_eq!(catalog.selected(), [PathBuf::from("a.df")]);
         assert_eq!(catalog.selection_revision, revision);
     }
@@ -435,17 +423,16 @@ mod tests {
         let (mut catalog, _) = Catalog::new(PathBuf::new(), Source::default());
         let _ = catalog.update(Message::Listed(0, Ok(listing("", vec![Ok(file("p.df"))]))));
         let _ = catalog.update(Message::Tree(Event::Focus(true)));
-        assert_eq!(catalog.inspect_target(true), None); // Root folder.
+        assert_eq!(catalog.highlighted_file(), None); // Root folder.
 
         let press = Event::Press(1, iced::keyboard::Modifiers::empty());
         let _ = catalog.update(Message::Tree(press));
-        assert_eq!(catalog.inspect_target(true), Some((1, Path::new("p.df"))));
-        assert_eq!(catalog.inspect_target(false), None);
+        assert_eq!(catalog.highlighted_file(), Some(Path::new("p.df")));
         assert!(!catalog.is_checked(1));
         assert_eq!(catalog.selection_revision, 0);
 
         let _ = catalog.update(Message::Filter("other".into()));
-        assert_eq!(catalog.inspect_target(true), None);
+        assert_eq!(catalog.highlighted_file(), None);
         assert_eq!(catalog.file_path(1), Some(Path::new("p.df")));
     }
 

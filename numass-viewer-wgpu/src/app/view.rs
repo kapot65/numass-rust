@@ -182,7 +182,7 @@ impl Viewer {
             let content = match panel {
                 Panel::Catalog => self
                     .catalog
-                    .view(self.run.loading.is_none())
+                    .view()
                     .map(|m| Message::Catalog(self.catalog_id, m)),
                 Panel::Chart => row![divider(), self.chart_panel(), divider()]
                     .spacing(5)

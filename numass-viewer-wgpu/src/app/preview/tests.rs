@@ -1,6 +1,6 @@
 use super::*;
 use crate::app::{
-    Mode, catalog, parameters,
+    Mode, parameters,
     tests::{deliver, selected_point},
 };
 use iced::futures::{Stream, StreamExt};
@@ -624,9 +624,7 @@ async fn failed_apply_keeps_the_last_successful_snapshot_for_retry() {
 async fn open_catalog_point(
     viewer: &mut Viewer,
 ) -> impl Stream<Item = iced_runtime::Action<Message>> + Unpin + use<> {
-    let node = viewer.catalog.selected_files()[0].0;
-    let mut stream =
-        into_stream(viewer.update(Message::Catalog(0, catalog::Message::Inspect(node)))).unwrap();
+    let mut stream = into_stream(viewer.update(Message::Inspect)).unwrap();
     ready(viewer, &mut stream).await;
     stream
 }
@@ -827,8 +825,8 @@ async fn explicit_band_belongs_to_the_histogram_of_one_run() {
     }
     let _ = viewer.update(Message::Mode(Mode::Histogram));
     assert_eq!(viewer.chart.as_ref().unwrap().band(), band);
-    let node = viewer.run.files[&0].node;
-    let _open = viewer.update(Message::Catalog(0, catalog::Message::Inspect(node)));
+    let outside = PathBuf::from("outside-batch.df");
+    let _open = viewer.inspect_band(outside, band.clone());
     assert_eq!(preview(&viewer).band, None);
     let _ = viewer.update(Message::Back);
     let _open = viewer.update(Message::Inspect);

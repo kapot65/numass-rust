@@ -126,15 +126,21 @@ impl Viewer {
     }
 
     fn inspect_path(&self) -> Option<&std::path::Path> {
-        let chart = self.chart.as_ref()?;
         if self.preview.is_some() || self.run.loading.is_some() {
             return None;
         }
-        chart.selected().or_else(|| {
-            let mut points = self.run.visible(&self.catalog);
-            let (path, _) = points.next()?;
-            points.next().is_none().then_some(path)
-        })
+        if let Some(path) = self.chart.as_ref().and_then(Chart::selected) {
+            return Some(path);
+        }
+        if let Some(path) = self.catalog.highlighted_file() {
+            return Some(path);
+        }
+        if self.chart.is_none() {
+            return self.catalog.only_checked_file();
+        }
+        let mut points = self.run.visible(&self.catalog);
+        let (path, _) = points.next()?;
+        points.next().is_none().then_some(path)
     }
 
     fn clear_chart(&mut self) {
@@ -199,13 +205,6 @@ impl Viewer {
             return Task::none();
         }
         match msg {
-            Message::Catalog(id, catalog::Message::Inspect(node)) => {
-                if id == self.catalog_id
-                    && let Some(path) = self.catalog.file_path(node)
-                {
-                    return self.inspect(path.to_owned());
-                }
-            }
             Message::Resize(event) => panels::resize(&mut self.panes, event),
             Message::Catalog(id, m) => {
                 if id == self.catalog_id {
